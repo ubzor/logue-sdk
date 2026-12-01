@@ -33,50 +33,71 @@ import {
 // Factories (defaults)
 // ---------------------------------------------------------------------------
 
-// The DEFAULT document is a 16-frame DRONE wavetable (mirrors wte_default_wave
-// in osc_wte_doc.h — keep the two in sync). The A+B voices read it at a shared
-// morph position (frame ~7.5 at rest = the table middle), so the "default
-// sound" is the middle waves and the Wave-LFO sweep moves across the rest.
+// The DEFAULT document is a 16-frame DRONE-GUL wavetable (mirrors kGulRecipe /
+// wte_default_wave in osc_wte_doc.h — keep the two in sync). The A+B voices
+// read it at a shared morph position (frame ~7.5 at rest = the table middle),
+// so the "default sound" is the middle waves and the Wave-LFO sweep moves
+// across the rest.
 //
-// Each wave is a SUM of four sine sources:
-//   [0] fundamental  (h=1)            — the note itself;
-//   [1] organ colour (h=2, type Organ)— top-end openness, 0.10..1.00 across the
-//                                       table (frame 0 -> 15);
-//   [2] FM Sine      (type FM Sine)   — a slow "breathing" wobble that
-//                                       de-correlates the frames so the morph
-//                                       audibly evolves (not a flat crossfade);
-//   [3] subharmonic  (h=0.25 = f/4)   — a quiet sub-octave partial that makes
-//                                       the drone bass-heavy. Its gain swells
-//                                       at the table ENDS (frames 0 & 15) and
-//                                       dips at the middle, so a full LFO sweep
-//                                       "pumps" the low end (organic bass).
-// Gains are divided by a per-frame normalizer so every frame peaks in
-// roughly [-1, +1] (the renderer clips at +/-1) — the morph stays
-// level-stable. f/4 quantizes exactly in the 8-bit wire format (h step =
-// 16/255; 0.25 -> q 4 -> 0.249), so it is bit-stable web-sim -> wasm.
+// DESIGN GOAL: a low, sub-bass-heavy "drone gul". Every frame carries an
+// explicit SUB-BASS source (h=0.25 = f/4 or h=0.5 = f/2) with a dominant gain,
+// plus one or two mid-low character sources (h<=1). The 16 frames are 16
+// DIFFERENT waveform recipes so a full Wave-LFO sweep morphs through distinct
+// low timbres instead of crossfading one shape. Only h = 0.25 / 0.5 / 1 / 2
+// are used: 0.25 and 0.5 quantize EXACTLY in the 8-bit wire format (step
+// 16/255), so they are bit-stable web-sim <-> wasm.
+// Gains are divided by a per-frame normalizer (sum of enabled gains) so every
+// frame peaks in roughly [-1, +1] — the morph stays level-stable.
+type GulSrc = [SourceType, number, number]; // [shape, harmonic, pre-norm gain]
+const GUL_RECIPE: readonly GulSrc[][] = [
+	// 0: deep throb -- fat f/4 + f/2, quiet bell h2 sparkle
+	[['Sine', 0.25, 1.2], ['Triangle', 0.5, 0.7], ['Bell', 2, 0.15]],
+	// 1: breathing bass -- fat f/4, FM wobble f/2, sine h3 shimmer
+	[['Sine', 0.25, 1.1], ['FM Sine', 0.5, 0.5], ['Sine', 3, 0.15]],
+	// 2: rounded moog-ish -- triangle f/2 + parabola h1, fat f/4, sine h2
+	[['Triangle', 0.5, 0.6], ['Parabola', 1, 0.4], ['Sine', 0.25, 0.9], ['Sine', 2, 0.15]],
+	// 3: asymmetric growl -- half-sine f/2, fat f/4, sine h2, sine h4 pinch
+	[['Half Sine', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 2, 0.2], ['Sine', 4, 0.1]],
+	// 4: square-ish drone -- pulse f/2, fat f/4, sine h3
+	[['Pulse', 0.5, 0.45], ['Sine', 0.25, 1.0], ['Sine', 3, 0.15]],
+	// 5: organ drone -- fat f/4, organ h1 (built-in h2/h3), FM f/2
+	[['Sine', 0.25, 1.0], ['Organ', 1, 0.5], ['FM Sine', 0.5, 0.35]],
+	// 6: squared-sine mid-low -- sine^2 f/2, fat f/4, sine h2
+	[['Sine²', 0.5, 0.55], ['Sine', 0.25, 0.85], ['Sine', 2, 0.2]],
+	// 7: ringing low -- triangle f/2, fat f/4, ring sine h2
+	[['Triangle', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Ring Sine', 2, 0.2]],
+	// 8: CLASSIC GUL (resting) -- fat f/4 + f/2 + fundamental + breathing h2
+	[['Sine', 0.25, 1.0], ['Sine', 0.5, 0.7], ['Sine', 1, 0.5], ['FM Sine', 2, 0.2]],
+	// 9: stepped drone -- stairs f/2, fat f/4, bell h2
+	[['Stairs', 0.5, 0.5], ['Sine', 0.25, 0.95], ['Bell', 2, 0.15]],
+	// 10: trapezoid hum -- trap f/2, fat f/4, sine h3
+	[['Trapezoid', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 3, 0.15]],
+	// 11: smooth S -- s-curve f/2, fat f/4, sine h2
+	[['S-Curve', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 2, 0.18]],
+	// 12: saw hint -- sync saw f/2 (buzz), fat f/4, sine h4
+	[['Sync Saw', 0.5, 0.35], ['Sine', 0.25, 1.0], ['Sine', 4, 0.12]],
+	// 13: bumpy low -- two bumps f/2, fat f/4, bell h3
+	[['Two Bumps', 0.5, 0.5], ['Sine', 0.25, 0.95], ['Bell', 3, 0.15]],
+	// 14: pinched -- pinch f/2, fat f/4, sine h2
+	[['Pinch', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 2, 0.18]],
+	// 15: asymmetric close (mirror of 3) -- triangle f/2, fat f/4, FM h3
+	[['Triangle', 0.5, 0.55], ['Sine', 0.25, 0.9], ['FM Sine', 3, 0.15]],
+];
+
 function defaultWaveNorm(index: number): number {
-	const t = index / 15;
-	const organ = 0.1 + 0.9 * t;
-	const fm = 0.25;
-	const end = (index <= 7 ? 7 - index : index - 7) / 7;
-	const sub = 0.18 + 0.37 * end;
-	return 1.0 + organ + fm + sub;
+	let n = 0;
+	for (const [, , g] of GUL_RECIPE[index]) n += g;
+	return n > 0 ? n : 1;
 }
 
-/** The default drone wave at frame `index` (0..15). See the comment above. */
+/** The default drone-gul wave at frame `index` (0..15). See the comment above. */
 export function createDefaultWave(index: number): WaveConfig {
-	const t = index / 15;
-	const organ = 0.1 + 0.9 * t;
-	const fm = 0.25;
-	const end = (index <= 7 ? 7 - index : index - 7) / 7;
-	const sub = 0.18 + 0.37 * end;
 	const norm = defaultWaveNorm(index);
-	const srcs: SourceConfig[] = [
-		{ ...newSource('Sine', true), harmonic: 1, gain: 1.0 / norm },            // fundamental
-		{ ...newSource('Organ', true), harmonic: 2, gain: organ / norm },          // organ colour
-		{ ...newSource('FM Sine', true), harmonic: 1, gain: fm / norm },           // breathing wobble
-		{ ...newSource('Sine', true), harmonic: 0.25, gain: sub / norm },          // f/4 subharmonic
-	];
+	const srcs: SourceConfig[] = GUL_RECIPE[index].map(([type, harmonic, gain]) => ({
+		...newSource(type, true),
+		harmonic,
+		gain: gain / norm,
+	}));
 	while (srcs.length < SOURCES_PER_WAVE) srcs.push(newSource('Sine', false));
 	return {
 		name: `Wave ${index + 1}`,

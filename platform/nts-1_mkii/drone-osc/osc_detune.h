@@ -50,4 +50,20 @@ namespace Detune
   {
     return w0 * factor(cents);
   }
+
+  // Inverse of factor(): the cents that a pitch FACTOR f = 2^(c/1200)
+  // corresponds to. Uses a 4th-order log Taylor series in u = f - 1 (|u| is
+  // tiny for our factors: the unison spread is at most a few cents, so
+  // f is within ~1% of 1.0). log(1+u) = u - u^2/2 + u^3/3 - u^4/4 (relative
+  // error < 1e-7 for |u| < 0.01, far below audibility). No libm (logf would
+  // be an unresolved dynamic symbol on the device). Used to fold the
+  // random-walk detune (in cents) into the cached static unison factor
+  // (osc_mix.h): cents_of(unison_det_f_[i]) recovers the per-osc static cents,
+  // which is then combined with the walk in a single w0_detuned() Taylor.
+  static inline float cents_of(float f)
+  {
+    const float u = f - 1.f;
+    const float lf = u * (1.f - u * (0.5f - u * (1.f / 3.f - u * (1.f / 4.f))));
+    return lf * (1200.f / 0.6931471805599453f); // * 1200 / ln(2)
+  }
 }

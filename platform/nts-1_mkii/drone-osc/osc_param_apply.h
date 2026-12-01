@@ -31,12 +31,18 @@ inline void Osc::apply_edit_param(uint8_t idx, int32_t value)
 {
   switch (idx)
   {
-    // ---- Static symmetric A/B detune (DETUNE) ----
-    // A = +c/2, B = -c/2 (see the DETUNE header comment). The raw value maps
-    // 0..1023 -> -kDetuneMaxCents..+kDetuneMaxCents (511 = 0 cents).
+    // ---- UNISON detune spread (DETUNE) ----
+    // The DETU knob sets the SPREAD of the unison cluster (N = UNISON knob,
+    // idx 57): the N oscillators are placed symmetrically around the base note,
+    // osc i at (i - (N-1)/2) * DETU cents (see update_det_factors in osc.h and
+    // the synthesis loop in osc_mix.h). The raw value maps 0..1023 ->
+    // -kDetuneMaxCents..+kDetuneMaxCents (511 = 0 cents = the whole unison in
+    // tune; the N-1 randomized start phases still decorrelate it). At DETU = 0
+    // and N = 1 the voice is a single clean osc. (The old fixed A = +c/2 /
+    // B = -c/2 dual-phasor split is gone with the A/B architecture.)
     case DETUNE:
       params_.detune_cents = (param_10bit_to_f32(value) * 2.f - 1.f) * kDetuneMaxCents;
-      update_det_factors(); // recompute the shared A/B detune factors (per-voice w0 * factor in the audio path)
+      update_det_factors(); // recompute the per-osc unison detune factors (w0 * factor in the audio path)
       break;
 
     // ---- Shared random-walk depth ceiling (RATE) ----
@@ -212,41 +218,18 @@ inline void Osc::apply_edit_param(uint8_t idx, int32_t value)
       params_.jit_cycles = param_10bit_to_f32(value) * kJitMaxCycles;
       break;
 
-    // ---- Enrichment: A*B ring-mod derived voice (RMOD, MAIN-ducked) ----
-    // The knob maps 0..1023 -> 0..1 (mix depth). The audio path computes
-    // (wav_a * wav_b) * ring_mix * main_level and adds it to the final mix as
-    // a parallel branch (not in the A+B saturator chain, but ducked by MAIN:
-    // MAIN=0 silences the whole main-voice cluster at once). At 0 the
-    // ring-mod is off (regression-safe).
+    // ---- (RMOD / FM_A / FM_B / RFM_A / RFM_B — NO-OPS) -----------------------
+    // These five knobs drove the A*B ring-mod and the A<->B cross-FM — all
+    // removed with the dual-phasor A/B architecture (the voice is now a
+    // UNISON of N identical oscillators, see UNISON below). The raw values
+    // are ignored; the dead fields (params_.ring_mix / fm_a / fm_b / rfm_a /
+    // rfm_b) are no longer written so the enum layout stays stable.
     case RMOD:
-      params_.ring_mix = param_10bit_to_f32(value);
-      break;
-
-    // ---- Enrichment: phase-FM (FM_A / FM_B = STATIC index, RFM_A/B = walk) ----
-    // Classic phase modulation of A by B (FM_A) and B by A (FM_B).
-    // FM_A/FM_B are the STATIC index. The knob stores the RAW normalized
-    // depth (0..1023 -> 0..1); the audio path (osc_mix.h) maps it through the
-    // kFmCurveExp (quadratic) depth curve -> 0..kFmMaxCents and the 0.5
-    // normalization to the peak index in cycles (see the fm_a_curve/fm_b_curve
-    // lines). Unlike the old RW-gated version, the static index is NOT gated
-    // by RATE — turning FM on gives constant sidebands immediately (a classic
-    // FM index), no walk required. RFM_A/RFM_B (0..1) are the random-walk
-    // DEPTH on that index: the audio path adds (rw_[0].dev * rw_amt * rfm *
-    // kFmMaxCents) so the FM "breathes" with the walk on top of the static
-    // sidebands (gated by RATE, like every other walk). At fm=0 & rfm=0 the FM
-    // is fully off.
     case FM_A:
-      params_.fm_a = param_10bit_to_f32(value); // raw 0..1 LOG depth (audio path: 10^(x*5-5)*0.2 cycles)
-      break;
     case FM_B:
-      params_.fm_b = param_10bit_to_f32(value); // raw 0..1 LOG depth (audio path: 10^(x*5-5)*0.2 cycles)
-      break;
     case RFM_A:
-      params_.rfm_a = param_10bit_to_f32(value); // raw 0..1 LINEAR depth (audio path: *0.2 cycles)
-      break;
     case RFM_B:
-      params_.rfm_b = param_10bit_to_f32(value); // raw 0..1 LINEAR depth (audio path: *0.2 cycles)
-      break;
+      break; // no-op (the dual-phasor A/B features are gone)
 
     // ---- Enrichment-2: formant vowel position (FORM) + dry/wet (FVOL) ----
     // FORM maps 0..1023 -> 0..1 (vowel morph position across A-E-I-O-U). The
@@ -472,6 +455,27 @@ inline void Osc::apply_edit_param(uint8_t idx, int32_t value)
     case PMORPH:
     case PLEV:
       break; // superseded: WTE table is the main voice (morph = Wave LFO 1, level = MAIN)
+
+    // ---- UNISON: number of unison oscillators per voice (1..kUnisonMax) ------
+    // The voice is a cluster of N IDENTICAL oscillators (N = 1..kUnisonMax = 6)
+    // that all read the same WTE wavetable at the same morph position. The raw
+    // value maps LINEARLY to an integer count: N = 1 + int(raw/1023 * 5.999)
+    // (raw 0 = 1 osc, raw 1023 = 6 oscs; the default kUnisonDefRaw = 255 -> N =
+    // 2). Changing N re-computes the per-osc detune factors (update_det_factors)
+    // because the spread (i - (N-1)/2) * DETU depends on N. N = 1 = a single
+    // osc (the old A/B pair is gone); N > 1 = a widening, chorus-like spread.
+    // The per-voice unison_count cache is updated on noteOn (voiceStart), so
+    // changing N here only takes full effect on the NEXT noteOn; the detune
+    // factors (shared, K-rate) update immediately for the in-flight voices.
+    case UNISON:
+    {
+      int32_t n = (int32_t)(param_10bit_to_f32(value) * (float)(kUnisonMax - 1U) + 0.5f) + 1;
+      if (n < 1) n = 1;
+      if (n > (int32_t)kUnisonMax) n = (int32_t)kUnisonMax;
+      params_.unison_count = (uint8_t)n;
+      update_det_factors(); // recompute the (i - (N-1)/2) * DETU factors for the new N
+      break;
+    }
 
     default:
       break;

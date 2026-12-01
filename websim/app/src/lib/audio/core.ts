@@ -16,7 +16,7 @@ import { bus } from './bus';
 
 // ============================ Constants (1:1 legacy) ========================
 
-export const EDIT_PARAM_COUNT = 57; // 57 = RATE..PLEV (см. legacy, osc.h kEditParamCount)
+export const EDIT_PARAM_COUNT = 58; // 58 = RATE..UNISON (см. legacy, osc.h kEditParamCount)
 
 export const EDIT_PARAM_NAMES = [
   "Rate", "Detune",
@@ -39,9 +39,10 @@ export const EDIT_PARAM_NAMES = [
   "FM Mod Rate", "FM Mod Wave", "FM Mod Depth", "FM Teeth", "FM Teeth Depth", "FM Amount",
   "Cutoff 24dB",
   "Proc Morph", "Proc Level",
+  "Unison",
 ];
 if (EDIT_PARAM_NAMES.length !== EDIT_PARAM_COUNT) {
-  throw new Error('EDIT_PARAM_NAMES.length must equal EDIT_PARAM_COUNT (57)');
+  throw new Error('EDIT_PARAM_NAMES.length must equal EDIT_PARAM_COUNT (58)');
 }
 
 export interface ParamGroup {
@@ -69,20 +70,25 @@ export interface ParamGroup {
 // 56) are GONE from the UI — they are DSP no-ops now (see osc_param_apply.h).
 export const PARAM_GROUPS: ParamGroup[] = [
   // ---- Column 0 ----
-  { title: "",           col: 0, items: [10, 11, 12, 27, 28, 25, 26, 0], divider: true },
+  // (Ring Mod 26 / FM A 27 / FM B 28 / FM A Bre 29 / FM B Bre 30 are GONE from
+  //  the UI: the A*B ring-mod and the A<->B cross-FM are no-ops now -- the voice
+  //  is a UNISON of N identical oscillators (Unison 57) that differ only in
+  //  detune phase. Their raw indices stay in EDIT_PARAM_NAMES/DEFAULT_RAW
+  //  (stable 58-param layout) but no slider is rendered.)
+  { title: "",           col: 0, items: [10, 11, 12, 25, 0], divider: true },
   { title: "FORMANT",    col: 0, items: [31, 32] },
   // ---- Column 1 ----
   { title: "WANDER",     col: 1, items: [1, 2, 3, 4, 5, 6, 7] },
-  { title: "WANDER TGT", col: 1, items: [16, 21, 17, 18, 29, 30] },
+  { title: "WANDER TGT", col: 1, items: [16, 21, 17, 18] },
   // ---- Column 2 ----
   // (Sub 1 / Sub 2 (8,9) and Sub Bass Bre (34) are GONE from the VOLUME group:
   //  the sub-octave sub voices + their breath/duck were removed -- the low end
   //  now lives INSIDE the WTE wavetable as subharmonic partials. Their raw
-  //  indices stay in EDIT_PARAM_NAMES/DEFAULT_RAW (stable 57-param layout) but
+  //  indices stay in EDIT_PARAM_NAMES/DEFAULT_RAW (stable 58-param layout) but
   //  no slider is rendered and they are excluded from randomization/reset.)
   { title: "VOLUME",     col: 2, items: [15, 22, 23, 24] },
   { title: "FILTER",     col: 2, items: [19, 20, 54] },
-  { title: "CLUSTER",    col: 2, items: [33] },
+  { title: "CLUSTER",    col: 2, items: [33, 57] }, // 33 Comb Res, 57 Unison (1..6 oscs)
   { title: "FM MOD",     col: 2, items: [49, 48, 50, 51, 52, 53] },
 ];
 
@@ -270,6 +276,12 @@ export function formatParamValue(idx: number, raw: number): string {
     // PROC LEVEL: 0..100% (raw/1023 -> 0..100).
     return Math.round((raw * 100) / 1023) + "%";
   }
+  if (idx === 57) {
+    // UNISON: number of unison oscillators per voice, 1..6 (mirrors the
+    // UNISON case in osc_param_apply.h: N = 1 + round(raw/1023 * 5)).
+    const n = Math.min(6, 1 + Math.round((raw / 1023) * 5));
+    return String(n);
+  }
   // Every other index formats as 0..100%:
   // 0..7 (RATE, SPD1..SMT3), 8..9 (SUB1/SUB2), 12 (FOLD), 15 (MAIN),
   // 16..18 (RWAV/RDRV/RFLD), 21 (RWFC), 22..24 (Breath), 25 (JIT), 26 (RMOD),
@@ -339,10 +351,10 @@ export const DEFAULT_RAW = [
   0, 0, 0, 511, 511, 0, 0, 0, 0, 0,
   0, 511, 0, 0, 307, 0, 1023, 0, 1023, 511,
   0, 511, 0, 511, 0, 1023, 0, 511, 0, 0,
-  0, 0, 1023, 1023, 0, 511, 0,
+  0, 0, 1023, 1023, 0, 511, 0, 255,
 ];
 if (DEFAULT_RAW.length !== EDIT_PARAM_COUNT) {
-  throw new Error('DEFAULT_RAW.length must equal EDIT_PARAM_COUNT (57)');
+  throw new Error('DEFAULT_RAW.length must equal EDIT_PARAM_COUNT (58)');
 }
 
 // ============================ Randomize (1:1 legacy) =========================
@@ -398,12 +410,11 @@ export function randomizeAllRaw(): number[] {
   set("Breath Rate", r1023());
   set("Breath Smooth", r1023());
   // ---- Enrichment params ----------------------------------------------------
+  // (Ring Mod / FM A / FM B / FM A Bre / FM B Bre are no-ops now -- the A*B
+  //  ring-mod and A<->B cross-FM are gone with the dual-phasor A/B, so the
+  //  randomizer no longer re-rolls 26..30; their raws keep the base default.)
   set("Jitter", rRange(0, 153));        // 0..15%
-  set("Ring Mod", rRange(0, 256));      // 0..25%
-  set("FM A", rRange(0, 307));          // 0..30%
-  set("FM B", rRange(0, 307));
-  set("FM A Bre", rRange(0, 511));      // 0..50%
-  set("FM B Bre", rRange(0, 511));
+  set("Unison", rRange(0, 1023));       // 1..6 oscs (full range)
   set("Formant Vowel", r1023());        // any vowel
   set("Formant Level", rRange(0, 512)); // 0..50%
   set("Comb Res", rRange(0, 307));      // 0..30%

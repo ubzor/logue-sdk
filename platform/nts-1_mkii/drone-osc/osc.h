@@ -165,18 +165,20 @@ public:
     RW_LVL,         // breath: per-voice level swing depth on the MAIN voice (0..100%, default 0% = off, INDEPENDENT of RATE)
     RW_LSP,         // breath stream period (0..100% -> 0.1 s..10 s, log, default 50%) — how often each voice's breath target is redrawn
     RW_LSM,         // breath stream time constant (0..100% -> 10 ms..1.5 s, log, default 50%)
-    // ---- Enrichment: jitter, ring-mod, phase-FM ----
+    // ---- Enrichment: jitter (RMOD / FM_A / FM_B / RFM_A / RFM_B are NO-OPS) ----
     // (CHSAT / CHFLD / CINT2 were removed — the chord/interval concept is gone.)
-    JIT,            // random phase jitter on A/B (0..100% -> 0..kJitMaxCycles peak, default 0 = off)
-    RMOD,           // A*B ring-mod derived voice, ducked by MAIN (0..100%, default 0 = off)
-    FM_A,           // STATIC phase-FM on osc A (B modulates A): raw 0..1 depth, quadratic curve -> 0..kFmMaxCents/2 cycles (no RATE needed)
-    FM_B,           // STATIC phase-FM on osc B (A modulates B): raw 0..1 depth, quadratic curve -> 0..kFmMaxCents/2 cycles (no RATE needed)
-    // RFM_A / RFM_B: random-walk DEPTH on the FM index (the "откуда гулять" knob,
-    // like RDRV on SATU or RWAV on WAV1). The walk deviation (rw_[0]) scales
-    // RFM and is gated by the shared RATE ceiling, so RFM adds a "breathing"
-    // on top of the static FM index. RFM=0 -> pure static FM (no wandering).
-    RFM_A,          // random-walk depth on FM A index (0..100%, RATE-gated)
-    RFM_B,          // random-walk depth on FM B index (0..100%, RATE-gated)
+    JIT,            // random phase jitter on the unison oscs (0..100% -> 0..kJitMaxCycles peak, default 0 = off)
+    // (RMOD / FM_A / FM_B / RFM_A / RFM_B were REMOVED with the dual-phasor
+    //  A/B architecture: the A*B ring-mod and the A<->B cross-FM need TWO
+    //  independent voices, but the voice is now a UNISON of N identical
+    //  oscillators (UNISON knob, idx 57) that differ only in detune phase.
+    //  The enum values stay for the parameter/preset layout; their
+    //  apply_edit_param cases are no-ops and the UI no longer renders them.)
+    RMOD,           // (no-op, removed: A*B ring-mod — the dual-phasor A/B is gone, see UNISON)
+    FM_A,           // (no-op, removed: static cross-FM A by B — the dual-phasor A/B is gone, see UNISON)
+    FM_B,           // (no-op, removed: static cross-FM B by A — the dual-phasor A/B is gone, see UNISON)
+    RFM_A,          // (no-op, removed: random-walk depth on FM A index — FM_A is gone)
+    RFM_B,          // (no-op, removed: random-walk depth on FM B index — FM_B is gone)
     // ---- Enrichment-2 (formant / comb) --------------------------------------
     // (CHSAT2 / CHFLD2 were removed — the chord/interval concept is gone.)
     // All default to OFF (transparent), so the stock sound is bit-identical
@@ -285,12 +287,23 @@ public:
     // apply_edit_param cases are no-ops and the UI no longer renders them.
     PMORPH,         // (no-op, superseded: the WTE table is the main voice, morph = Wave LFO 1)
     PLEV,           // (no-op, superseded: the WTE table's level = MAIN)
+    // ---- UNISON (replaces the old fixed A/B dual-phasor) --------------------
+    // The voice is a cluster of N identical oscillators (N = 1..kUnisonMax =
+    // 6) that all read the same WTE wavetable at the same morph position. The
+    // N phasors share the voice's base rate; their pitch spread is set by the
+    // DETUNE knob (osc i sits at (i - (N-1)/2) * DET cents, see osc_mix.h /
+    // the UNISON case in osc_param_apply.h). N = 1 = a single osc (a clean
+    // mono drone); N > 1 = a widening, chorus-like spread. The old fixed
+    // A/B split, the RMOD ring-mod and the FM_A/FM_B cross-FM are GONE (the
+    // enum values below stay for the parameter/preset layout; their apply
+    // cases are no-ops and the UI does not render them).
+    UNISON,         // number of unison oscillators per voice (1..6, default 2)
     NUM_PARAMS
   };
 
   // ---- Multiplexer constants -----------------------------------------------
-  // Number of editable DSP parameters (RATE_AMT..PLEV).
-  static constexpr uint8_t kEditParamCount = 57; // RATE_AMT..PLEV
+  // Number of editable DSP parameters (RATE_AMT..UNISON).
+  static constexpr uint8_t kEditParamCount = 58; // RATE_AMT..UNISON
   // The first editable enum value. The UI (header.c PARAM slot, 0..33) expects
   // this order (select_ index -> parameter), 34 parameters total:
   //   0 RATE (RATE_AMT, shared depth ceiling)  1 DET (DETUNE)
@@ -305,12 +318,12 @@ public:
   //   21 WFC  (RW_FC: random-walk depth on SVF cutoff)
   //   22 BRT  (RW_LVL: breath depth on voice levels)
   //   23 BRR  (RW_LSP: breath stream period)  24 SMT (RW_LSM: breath smooth)
-  //   25 JIT (random phase jitter on A/B)
-  //   26 RMOD (A*B ring-mod derived voice, MAIN-ducked)
-  //   27 FM1 (FM_A: STATIC phase-FM on A by B)
-  //   28 FM2 (FM_B: STATIC phase-FM on B by A)
-  //   29 FMAB (RFM_A: random-walk depth on FM A, RATE-gated)
-  //   30 FMBB (RFM_B: random-walk depth on FM B, RATE-gated)
+  //   25 JIT (random phase jitter on the unison oscs)
+  //   26 RMOD (NO-OP: the A*B ring-mod is gone with the dual-phasor A/B)
+  //   27 FM1  (NO-OP: static cross-FM A by B is gone with the dual-phasor A/B)
+  //   28 FM2  (NO-OP: static cross-FM B by A is gone with the dual-phasor A/B)
+  //   29 FMAB (NO-OP: random-walk depth on FM A, FM_A is gone)
+  //   30 FMBB (NO-OP: random-walk depth on FM B, FM_B is gone)
   //   31 FMVT (formant vowel position)  32 FLVL (formant dry/wet)
   //   33 COMB (comb resonator)
   //   34 SUBB (NO-OP: the shared sub bass is removed; the low end is in the WTE wavetable)
@@ -327,9 +340,10 @@ public:
   //   45 WMXD (WMIX_LFO_DEPTH: wave-mix LFO swing depth, 0..100%)
   //   46 WMXS (WMIX_LFO_SHAPE: wave-mix LFO shape, 0=SIN/1=S/2=WALK)
   //   47 WMXG (WMIX_LFO_GAP: wave-mix WALK mean gap, log 1..300 s)
+  //   57 UNISON (unison oscillators per voice, 1..6, default 2)
   // PARAM_SEL / PARAM_VAL are the two multiplexer knobs (not editable params).
-  // kEditParamCount = 57 = (PLEV - RATE_AMT + 1);
-  // select_ 0..56 -> RATE_AMT..PLEV.
+  // kEditParamCount = 58 = (UNISON - RATE_AMT + 1);
+  // select_ 0..57 -> RATE_AMT..UNISON.
   // kEditParamFirst = RATE_AMT so RATE leads the multiplexer (select_ 0).
   static constexpr uint8_t kEditParamFirst = RATE_AMT;
   // ---- Runtime DSP parameter struct (see osc_params.h) ---------------------
@@ -359,7 +373,7 @@ public:
   // LFO 1, level = MAIN).
   // Order = select_ order (kEditParamFirst = RATE_AMT): index 0 = RATE (0 =
   // off), index 1 = DET (511 = 0 c). RATE leads the multiplexer.
-  // 57 values (kEditParamCount = 57, RATE_AMT..PLEV): 13 (WAV1) = 0 / 14 (WAV2)
+  // 58 values (kEditParamCount = 58, RATE_AMT..UNISON): 13 (WAV1) = 0 / 14 (WAV2)
   // = 128 (vestigial, no-op); 35 (WLFR) = 0, 36 (WLFD) = 1023 (the live WTE
   // morph LFO); 37..47 (stream 2 / WAVE_MIX / wave-mix LFO) = vestigial
   // no-ops; 40 (WLFS) = 0 (Sin, default WTE-morph shape); 41 (WLFG) = 511
@@ -373,7 +387,7 @@ public:
   // the WTE table is the main voice, see above). At the factory preset the
   // WTE table is static (Wave LFO OFF) at frame 7.5 and FM modulator C is
   // OFF (rate = 0).
-  int32_t edit_value_[kEditParamCount] = {0, 511, 511, 511, 511, 511, 511, 511, 511, 410, 341, 511, 0, 0, 128, 1023, 0, 0, 0, 921, 0, 0, 0, 511, 511, 0, 0, 0, 0, 0, 0, 511, 0, 0, 307, 0, 1023, 0, 1023, 511, 0, 511, 0, 511, 0, 1023, 0, 511, 0, 0, 0, 0, 1023, 1023, 0, 511, 0};
+  int32_t edit_value_[kEditParamCount] = {0, 511, 511, 511, 511, 511, 511, 511, 511, 410, 341, 511, 0, 0, 128, 1023, 0, 0, 0, 921, 0, 0, 0, 511, 511, 0, 0, 0, 0, 0, 0, 511, 0, 0, 307, 0, 1023, 0, 1023, 511, 0, 511, 0, 511, 0, 1023, 0, 511, 0, 0, 0, 0, 1023, 1023, 0, 511, 0, 255};
 
   // Last STABLE state (RndM = ORBI reference): a raw-value snapshot of the
   // sound that every ORBI re-roll develops from. It is set by init() (factory
@@ -384,7 +398,7 @@ public:
   // PARAM/VALUE edits do NOT affect it (a manual tweak is not a "stable
   // state" until an All/Part re-roll or reset confirms it). Keep the default
   // list in sync with edit_value_ above.
-  int32_t stable_value_[kEditParamCount] = {0, 511, 511, 511, 511, 511, 511, 511, 511, 410, 341, 511, 0, 0, 128, 1023, 0, 0, 0, 921, 0, 0, 0, 511, 511, 0, 0, 0, 0, 0, 0, 511, 0, 0, 307, 0, 1023, 0, 1023, 511, 0, 511, 0, 511, 0, 1023, 0, 511, 0, 0, 0, 0, 1023, 1023, 0, 511, 0};
+  int32_t stable_value_[kEditParamCount] = {0, 511, 511, 511, 511, 511, 511, 511, 511, 410, 341, 511, 0, 0, 128, 1023, 0, 0, 0, 921, 0, 0, 0, 511, 511, 0, 0, 0, 0, 0, 0, 511, 0, 0, 307, 0, 1023, 0, 1023, 511, 0, 511, 0, 511, 0, 1023, 0, 511, 0, 0, 0, 0, 1023, 1023, 0, 511, 0, 255};
 
   // Currently selected parameter (0..kEditParamCount-1), i.e.
   // edit_value_[select_] is what PARAM_VAL edits. 0 = RATE (default, the
@@ -639,15 +653,22 @@ public:
   // soft-clip) so the kVoiceCount notes read as one blended drone, not kVoice
   // independent instruments.
   static constexpr uint8_t kVoiceCount = 6U;
+  // ---- Per-voice UNISON state ------------------------------------------------
+  // The voice is a UNISON of N identical oscillators (N = 1..kUnisonMax = 6,
+  // set by the UNISON knob, idx 57). All N phasors advance with the SAME rate
+  // (v.w0 * the per-osc static detune factor unison_det_f_[i], see the UNISON
+  // case in osc_param_apply.h); the N-1 phases are RANDOMIZED on noteOn
+  // (voiceStart, osc_lifecycle.h) so the cluster does not stack in-phase (the
+  // inter-osc beat is what makes the unison "spread"). ph_[0] is the
+  // reference osc (in-tune at DET = 0). The old fixed A/B dual-phasor (ph_a /
+  // ph_b), its FM lookback caches (prev_wav_a/b) and phase-FM LPF states
+  // (fm_smooth_a/b) are GONE with the ring-mod / cross-FM features.
   struct Voice
   {
-    float   w0 = 0.f;         // current base phase increment (glide removed: always fixed per note)
-    float   ph_a = 0.f;       // main osc A phasor
-    float   ph_b = 0.f;       // main osc B phasor
-    float   prev_wav_a = 0.f; // FM lookback cache (A)
-    float   prev_wav_b = 0.f; // FM lookback cache (B)
-    float   fm_smooth_a = 0.f; // phase-FM index LPF state (A)
-    float   fm_smooth_b = 0.f; // phase-FM index LPF state (B)
+    float   w0 = 0.f;              // current base phase increment (fixed per note)
+    float   ph[kUnisonMax] = {};   // unison phasors, osc 0..N-1 (phase 0..1)
+    float   jit[kUnisonMax] = {};  // per-osc phase jitter offsets (JIT knob)
+    uint8_t  unison_count = 0U;    // cached N (0 = idle); set from params_ on noteOn
     float   breath_dev = 0.f;    // per-voice breath deviation [-1, +1] (tracks breath_target)
     float   breath_target = 0.f; // per-voice breath target (redrawn on rw_[3] tick)
     AhEnvelope eg;            // per-voice A-H-R envelope
@@ -720,14 +741,19 @@ public:
   float getWteMorph() const { return sim_wte_morph_; }
 #endif
   Voice voice_[kVoiceCount];
-  // Shared K-rate static-detune FACTORS (the DETU knob, applied per-voice in
-  // the audio path as w0_a = v.w0 * det_f_a_). These are pure factors
-  // (Detune::factor(±c/2)) and do NOT depend on the pitch, so they are
-  // recomputed only when the DETU knob changes (apply_edit_param), never per
-  // voice / per sample. This keeps the per-voice audio cost to two multiplies
-  // when the random walk is off (regression-cheap).
-  float det_f_a_ = 1.f; // GRIMM-style asymmetric: A stays at f (no shift)
-  float det_f_b_ = 1.f; // GRIMM-style asymmetric: B = f * 2^(detune_cents/1200)
+  // Shared K-rate UNISON detune FACTORS (the DETU knob, applied per-voice in
+  // the audio path as w0_i = v.w0 * unison_det_f_[i]). unison_det_f_[i] is the
+  // pure pitch factor (Detune::factor of the per-osc offset in cents) for
+  // unison oscillator i: it depends only on (N = params_.unison_count, DETU),
+  // never on the pitch, so it is recomputed only when either knob changes
+  // (apply_edit_param, UNISON / DETUNE cases), not per voice / per sample. The
+  // per-osc offset is (i - (N-1)/2) * DETU (i = 0..N-1, see osc_mix.h / the
+  // UNISON case in osc_param_apply.h): the N oscs are spread SYMMETRICALLY
+  // around the base note (at DETU = 0 all factors are 1.0 and the unison is
+  // in-phase / a single osc). This keeps the per-voice audio cost to N
+  // multiplies (N <= kUnisonMax = 6). (The old fixed A/B factor pair
+  // det_f_a_ / det_f_b_ is GONE with the dual-phasor architecture.)
+  float unison_det_f_[kUnisonMax] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
   // (GLIDE / portamento removed: no per-sample step coefficient, no gl_want_
   //  glide distance.) last_note_ tracks the cluster's most recent note for the
   //  next one (kept for noteOn bookkeeping / toggle-off semantics).
@@ -766,21 +792,29 @@ public:
   // rw_lvl / (n_active - 1), preserving the sum of all levels.
   uint8_t breath_focus_ = 0;
 
-  // Recompute the shared static-detune factors from the DETU knob (K-rate).
-  // Called from apply_edit_param(DETUNE). The per-voice w0_a / w0_b are then
-  // v.w0 * det_f_a_ / det_f_b_ in the audio path (two multiplies, no Taylor
-  // when the walk is off).
+  // Recompute the shared UNISON detune factors from the UNISON + DETU knobs
+  // (K-rate). Called from apply_edit_param(UNISON) and apply_edit_param(DETUNE).
+  // The per-voice, per-osc phase increments are then w0_i = v.w0 *
+  // unison_det_f_[i] in the audio path (N multiplies, no Taylor when the walk
+  // is off). The N oscillators are spread SYMMETRICALLY around the base note:
+  // osc i sits at (i - (N-1)/2) * DETU cents (i = 0..N-1). At DETU = 0 every
+  // factor is 1.0 (the whole unison is in-tune; only the randomized start
+  // phases decorrelate it). The inter-osc beat between neighbors is
+  // 2 * DETU * f / 1200 (the neighbors are 2 * DETU cents apart), which is
+  // what makes the unison "spread" audibly with the DETU knob. (The old
+  // GRIMM-style A/B asymmetric pair is GONE with the dual-phasor architecture.)
   void update_det_factors()
   {
-    // GRIMM-style ASYMMETRIC detune: OSC1 (A) stays at f, OSC2 (B) is shifted
-    // UP by detune_cents (f * 2^(det/1200)). This is unlike the old symmetric
-    // detune (A = f * 2^(+det/2), B = f * 2^(-det/2)), which centered both
-    // oscillators around f. The asymmetric approach matches GRIMM's VA engine
-    // (analog.c: inc2 = cents_inc(p16, det, ...), where OSC2 is det cents above
-    // OSC1). The beat frequency is |f_B - f_A| = f * (2^(det/1200) - 1), which
-    // for small det is ~f * det * ln(2) / 1200 (e.g. ~0.8 Hz at 440 Hz for 10c).
-    det_f_a_ = 1.0f; // A stays at f (no shift)
-    det_f_b_ = Detune::factor(params_.detune_cents); // B = f * 2^(det/1200)
+    const uint8_t N = params_.unison_count;
+    const float det = params_.detune_cents; // DETU knob, -10..+10 c (0 = in-tune)
+    const float half = 0.5f * (float)(N - 1U); // (N-1)/2 (may be a .5 for odd N)
+    for (uint8_t i = 0; i < kUnisonMax; ++i)
+    {
+      if (i < N)
+        unison_det_f_[i] = Detune::factor(((float)i - half) * det); // (i-(N-1)/2) * DETU cents
+      else
+        unison_det_f_[i] = 1.0f; // unused (beyond N)
+    }
   }
   // Start (or re-target) one cluster voice on a note, arming its per-voice
   // Starts (or re-targets) one cluster voice on a note. The body lives in

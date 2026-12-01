@@ -1,11 +1,12 @@
 # DRONE
 
-A dual wavetable drone generator for the **NTS-1 mkII** (Logue SDK).
+A unison wavetable drone generator for the **NTS-1 mkII** (Logue SDK).
 
-The unit is a single-voice evolving drone: two detuned wavetable voices at the
-base note (the wavetable carries the low end as subharmonic partials), an
-asymmetric saturator + wavefolder, an internal 12 dB/oct SVF, and four
-independent random-walk "wandering" streams that make the tone, timbre,
+The unit is a single-voice evolving drone: each voice is a **UNISON of up to 6
+identical wavetable oscillators** (UNISON knob, 1..6) spread around the base
+note by the DETU knob (the wavetable carries the low end as subharmonic
+partials), an asymmetric saturator + wavefolder, an internal 12 dB/oct SVF, and
+four independent random-walk "wandering" streams that make the tone, timbre,
 density and voice levels breathe over time. There is no per-sample branching on
 audio data and no dynamic allocation -- all state lives inside the Osc class.
 
@@ -13,30 +14,34 @@ audio data and no dynamic allocation -- all state lives inside the Osc class.
 
 ## Sound path
 
-The drone is now a **polyphonic 6-voice CLUSTER** (Osc::process, osc_mix.h).
-Every MIDI note gets its own lightweight voice in a cluster of `kVoiceCount = 6`;
+The drone is a **polyphonic 6-voice CLUSTER** (Osc::process, osc_mix.h).
+Every MIDI note gets its own voice in a cluster of `kVoiceCount = 6`;
 LATCH is ALWAYS ON (notes are held; re-pressing the SAME note toggles it off; a
-7th note steals the OLDEST voice). The
-6 voices are **identically configured** (same wavetables, DETU, SATU/ASYM/FOLD,
-random walks, SVF, formant, comb, duck); only their pitch (w0), random start
-phasors, sub-voice states and A-H-R envelope differ. (The old GRIMM-style
-exponential GLIDE/portamento knob was removed: each note now starts at its own
-fixed random phase to de-correlate the inter-voice detune beats, which is what
-keeps 2-6 held notes from summing into a low-frequency "howl".)
+7th note steals the OLDEST voice). Each of the 6 voices is a **UNISON of N
+identical oscillators** (N = UNISON knob, 1..6), identically configured
+(same WTE wavetable, DETU spread, SATU/ASYM/FOLD, random walks, SVF, formant,
+comb); what differs per voice is ONLY the pitch (w0), the per-osc random start
+phases, the A-H-R envelope and (across the whole unison) the DETU spread. The
+oscillators of a voice start at random phases (voiceStart) so the unison does
+not stack in-phase; the DETU knob spreads them by (i - (N-1)/2) * DETU cents,
+which is what makes the unison "widen" / beat (a chorus-like spread) instead of
+summing into a single comb. (The old fixed A/B dual-phasor, the A*B ring-mod
+and the A<->B cross-FM were REMOVED with the unison model: they needed two
+independent voices, which no longer exist — RMOD/FM1/FM2/FMAB/FMBB are no-ops.)
 
 Per sample the path (1) runs each voice's
-lightweight source (A/B phasors + wavetables + ring-mod), summing them into
-shared accumulators, then (2) computes the ONE shared sub bass (the cluster's
-env-weighted ANCHOR note — see below), then (3) applies the SINGLE common
+lightweight source (N unison phasors + wavetables, the N samples averaged),
+summing them into a shared accumulator, then (2) applies the SINGLE common
 post-stage (so 6 notes read as one blended drone, not 6 instruments):
 
 ```
 WTE WAVETABLE MORPH (ONE internal wave-LFO; see osc_lfo_sim.h + osc_wte.h):
-  The A+B voices read the 16x256 EDITOR wavetable (wte_.frames_ — the 16
-  morph frames rendered from the /editor document, or the 16-wave default on
-  hardware) as their SOLE wavetable source. The morph position across the 16
-  frames is driven by the ONE internal wave-LFO 1 (lfo_sim_, WLFR/WLFD/WLFS/
-  WLFG):
+  Every unison oscillator reads the 16x256 EDITOR wavetable (wte_.frames_ — the
+  16 morph frames rendered from the /editor document, or the 16-wave default on
+  hardware) as its SOLE wavetable source (all N of a voice read the SAME table at
+  the SAME morph position; they differ only in phasor / detune). The morph
+  position across the 16 frames is driven by the ONE internal wave-LFO 1
+  (lfo_sim_, WLFR/WLFD/WLFS/WLFG):
     lfo_      = lfo_sim_.process()  (SIN/S/WALK shape * WLFD; phase advances by WLFR Hz)
     wte_morph = 7.5 + lfo_ * 7.5    (CENTERED on the table middle, full 0..15 sweep at 100%)
   The old TWO-stream 2D morph (stream 1 = WAVE bank, stream 2 = WAV2 bank,
@@ -48,21 +53,33 @@ WTE WAVETABLE MORPH (ONE internal wave-LFO; see osc_lfo_sim.h + osc_wte.h):
         is a NO-OP (setShapeLfo() is a stub); the WTE-table morph is driven
         ENTIRELY by the ONE internal wave-LFO 1 (WLFR / WLFD / WLFS / WLFG).
 
-PER VOICE (x kVoiceCount = 6):
-  phasor A  ->  wavA = WteTable::lookup(wte_.frames_, wte_morph, ph_a)
-  phasor B  ->  wavB = WteTable::lookup(wte_.frames_, wte_morph, ph_b)
-                   (the 16x256 editor wavetable, bilinear crossfade of the two
-                    adjacent frames @ wte_morph and the two adjacent phase points)
-               [ DETU, FM1, FMAB, JIT, S(static teeth, shape=FM Mod Wave), FM C(vibrato) (both scaled by FMAM), + walk detune ]
-  -> sum_main += (wavA*lvlA + wavB*lvlB)   (lvl = per-voice breath level)
-  -> sum_ring += wavA*wavB
-      (shared per-sample: the random walks, FM index, JIT are ONE drone; the
-       A/B wavetables are the SHARED WTE table @ the SHARED morph (wte_morph);
+PER VOICE (x kVoiceCount = 6), each a UNISON of N oscillators (N = UNISON):
+  phasor i (i = 0..N-1)  ->  wav_i = WteTable::lookup(wte_.frames_, wte_morph, ph[i])
+                    (the 16x256 editor wavetable, bilinear crossfade of the two
+                     adjacent frames @ wte_morph and the two adjacent phase points;
+                     ph[i] advances at w0 * unison_det_f_[i] + rw_dev_cents + jit[i]
+                     + FM-C/S offsets — see the UNISON detune below)
+  -> unison = (wav_0 + wav_1 + ... + wav_{N-1}) / N   (AVERAGE: level-independent of N)
+  -> sum_main += unison * lvl * eg   (lvl = per-voice breath level, eg = A-H-R env)
+      (shared per-sample: the random walk, JIT and FM-C/S modulators are ONE drone;
+       the N wavetables are the SHARED WTE table @ the SHARED morph (wte_morph);
        the low end is carried by the WTE table's subharmonic partials — there
        is NO separate sub-bass branch any more, see the "EDITOR WAVETABLE"
        block below)
 
-EDITOR WAVETABLE (osc_wte.h, osc_wte_doc.h, osc_wte_render.h; the A+B voices' SOLE wavetable source):
+UNISON DETUNE (replaces the old fixed A/B split; see update_det_factors, osc.h):
+  The DETU knob sets the SPREAD of the N unison oscillators, placed symmetrically
+  around the base note: osc i sits at (i - (N-1)/2) * DETU cents (i = 0..N-1).
+  The per-osc factor unison_det_f_[i] is cached at K-rate (recomputed when DETU
+  or UNISON changes) and applied per-osc in the audio path (w0_i = w0 *
+  unison_det_f_[i]). At DETU = 0 the whole unison is in-tune (only the random
+  start phases decorrelate it); raising DETU widens the cluster (a chorus-like
+  beat). The random-walk detune (rw_dev_cents, RATE-gated) shifts the WHOLE
+  cluster uniformly (all N oscs wander together, keeping their static spacing).
+  N = 1 -> a single clean osc (the old A/B pair is gone); N = 6 -> the widest
+  spread (the per-osc factors span +/-2.5 * DETU cents).
+
+EDITOR WAVETABLE (osc_wte.h, osc_wte_doc.h, osc_wte_render.h; the unison oscillators' SOLE wavetable source):
   A 16 morph-frame × 256-point wavetable bank (16-bit int16, 8 KB) generated
   from the /editor document: each of the 16 waves is a WaveConfig recipe (4
   sources × 30 shapes + warp stacks + combine + modifiers) — the FULL /editor
@@ -72,33 +89,44 @@ EDITOR WAVETABLE (osc_wte.h, osc_wte_doc.h, osc_wte_render.h; the A+B voices' SO
   wte_.set_doc, dirty flag) and the 16×256 frames are re-rendered at K-rate in
   blockPrepass (wteRegen, never in the audio path; sub-millisecond on the
   STM32H725 hard-FPU).
-  This table IS the main voice: the A+B voices read it DIRECTLY at their own
-  per-voice phasors (WteTable::lookup in the per-voice loop, see the "WTE
+  This table IS the main voice: the unison oscillators read it DIRECTLY at their
+  own per-osc phasors (WteTable::lookup in the per-voice loop, see the "WTE
   wavetable morph" block above), with the SHARED morph position driven by the
-  wave-LFO 1. Its level is the MAIN knob (the A+B voice level) — the old
+  wave-LFO 1. Its level is the MAIN knob (the unison voice level) — the old
   separate parallel "editor voice" (its own proc_ph phasor + the PLEV level
   knob) was removed: PMORPH (frame position) and PLEV (voice level) are
   NO-OPS now (superseded: morph = Wave LFO 1, level = MAIN).
 
-  DEFAULT WAVETABLE (wte_default_doc / wte_default_wave in osc_wte_doc.h; the
-  on-hardware / pre-document recipe, mirrored 1:1 in the web editor's
-  createDefaultWave, store.svelte.ts). The 16 frames are NOT 16 bare sines:
-  each frame is a SUM of four sine sources, normalized per frame so the table
-  peaks in ~[-1, +1] (level-stable across the morph):
-    [0] fundamental  (harmonic 1,        Sine)  — the note itself, gain 1/norm
-    [1] organ colour (harmonic 2,        Organ) — top-end openness, gain
-        (0.10 + 0.90*t)/norm, t = frame/15 (0.10 at frame 0 -> 1.00 at frame 15)
-    [2] breathing    (harmonic 1,        FM Sine) — a slow wobble that
-        de-correlates the frames so the morph audibly evolves, gain 0.25/norm
-    [3] SUBHARMONIC  (harmonic 0.25 = f/4, Sine) — the LOW END. gain
-        (0.18 + 0.37*end)/norm, where end = |frame-7.5|/7.5 (1 at frames 0/15,
-        0 at the middle). A full Wave-LFO sweep therefore PUMPS the low end
-        (swells at the table ends, dips at the middle) — organic bass movement
-        under the static note.
-  This is the whole reason the SUB1/SUB2 "sub voices" were REMOVED: the drone's
-  low end now lives INSIDE the wavetable as a subharmonic partial of the same
-  note (f/4 quantizes exactly in the 8-bit wire format, step 16/255 -> 0.249,
-  bit-stable web-sim <-> wasm). The editor's harmonic control allows < 1 (min
+  DEFAULT WAVETABLE — FAT-BASS DRONE GUL (kGulRecipe / wte_default_wave in
+  osc_wte_doc.h; the on-hardware / pre-document recipe, mirrored 1:1 in the web
+  editor's GUL_RECIPE / createDefaultWave, store.svelte.ts). Design goal: a
+  FATTY, SUB-BASS-HEAVY "drone gul" with 16 DISTINCT waveform recipes so a
+  full Wave-LFO sweep morphs through different low timbres. Every frame has a
+  DOMINANT sub-bass source (f/4 or f/2, gain >= 0.8 pre-norm) plus character
+  sources with HIGHER harmonics (h=2..4) for top-end sparkle. Per-frame
+  normalizer keeps the table level-stable in ~[-1, +1]:
+    frame 0  deep throb       Sine f/4 (1.2) + Triangle f/2 + Bell h2 (sparkle)
+    frame 1  breathing bass   Sine f/4 (1.1) + FM Sine f/2 + Sine h3 shimmer
+    frame 2  moog-ish low     Triangle f/2 + Parabola h1 + Sine f/4 (0.9) + Sine h2
+    frame 3  asymmetric growl Half Sine f/2 + Sine f/4 (0.9) + Sine h2 + Sine h4 pinch
+    frame 4  square-ish       Pulse f/2 + Sine f/4 (1.0) + Sine h3
+    frame 5  organ drone      Sine f/4 (1.0) + Organ h1 (built-in h2/h3) + FM Sine f/2
+    frame 6  squared-sine     Sine² f/2 + Sine f/4 (0.85) + Sine h2
+    frame 7  ringing low      Triangle f/2 + Sine f/4 (0.9) + Ring Sine h2
+    frame 8  CLASSIC GUL (resting frame, morph 7.5 sits between 7 and 8):
+             Sine f/4 (1.0) + Sine f/2 (0.7) + Sine h1 (0.5) + FM Sine h2 (breathing)
+    frame 9  stepped drone    Stairs f/2 + Sine f/4 (0.95) + Bell h2
+    frame 10 trapezoid hum    Trapezoid f/2 + Sine f/4 (0.9) + Sine h3
+    frame 11 smooth S         S-Curve f/2 + Sine f/4 (0.9) + Sine h2
+    frame 12 saw hint         Sync Saw f/2 (buzz) + Sine f/4 (1.0) + Sine h4
+    frame 13 bumpy low        Two Bumps f/2 + Sine f/4 (0.95) + Bell h3
+    frame 14 pinched          Pinch f/2 + Sine f/4 (0.9) + Sine h2
+    frame 15 asymmetric close Triangle f/2 + Sine f/4 (0.9) + FM Sine h3 (mirror of 3)
+  Harmonics used: 0.25 / 0.5 / 1 / 2 / 3 / 4. All quantize EXACTLY in the 8-bit
+  wire format (step 16/255: 0.25->0.249, 0.5->0.502, integers exact), bit-stable
+  web-sim <-> wasm. This is the whole reason the SUB1/SUB2 "sub voices" were
+  REMOVED: the drone's low end lives INSIDE the wavetable as subharmonic
+  partials of the same note. The editor's harmonic control allows < 1 (min
   0.25, step 0.25) so any source can be a subharmonic.
 
 PER-VOICE ENVELOPE + POLYPHONIC LOUDNESS (osc_mix.h, osc_constants.h):
@@ -112,20 +140,19 @@ PER-VOICE ENVELOPE + POLYPHONIC LOUDNESS (osc_mix.h, osc_constants.h):
   env_comp = one-pole smoothed (tau ~5 ms, kClusterCompAlpha) of
              1 / env_sum   (floored at 1 -> a single note is never
              attenuated; N=1 -> 1 exactly, N=6 -> ~0.167)
-  The SUMMED PER-VOICE signals (sum_main / sum_ring) are each multiplied by
-  env_comp BEFORE the shared post-stage, so N notes read at ~one note's
-  loudness instead of N times louder (the kMix* budget is designed for one
-  note; without this, a full cluster feeds fold/saturate at ~x4 and the
-  fastertanh2f soft-clip pegs -> "shouting / clipping").
-  NOTE: the sub voices are ONE SHARED pair (not N per-voice voices), so they
-  are NOT env_comp scaled — a single note -> exactly the old single-note
-  sub level; N notes -> one stable fundamental under the cluster (no N-fold
-  low-end growth, no "muddy" N incoherent subs).
+  The SUMMED PER-VOICE signal (sum_main — each term is a voice's unison AVERAGE)
+  is multiplied by env_comp BEFORE the shared post-stage, so N notes read at
+  ~one note's loudness instead of N times louder (the kMix* budget is designed
+  for one note; without this, a full cluster feeds fold/saturate at ~x4 and the
+  fastertanh2f soft-clip pegs -> "shouting / clipping"). NOTE: the unison
+  AVERAGE makes a voice's level independent of its own oscillator count N
+  (1..6) — only the cluster's NOTE count (env_sum) drives the 1/N makeup.
 
 COMMON POST-STAGE (once, on the compensated, per-voice-enveloped sums):
   mix  = kMixOsc * (sum_main * env_comp)
-  (sum_main is the per-voice A+B sum reading the EDITOR wavetable directly — see the
-   "WTE wavetable morph" block; there is no separate editor-voice term any more)
+  (sum_main is the per-voice UNISON AVERAGE reading the EDITOR wavetable directly
+   — see the "WTE wavetable morph" block; there is no separate editor-voice term
+   any more)
   -> FLD (wavefolder, FLD)
   -> SAT/ASYM (asymmetric tanh saturator, SAT + ASYM + DWDR walk)   [ x kMixOsc ]
   -> SVF 12 dB/oct LPF (CUT/RES + WFC cutoff walk, dry/wet)
@@ -133,23 +160,28 @@ COMMON POST-STAGE (once, on the compensated, per-voice-enveloped sums):
   -> COMB (IIR resonator, COMB feedback, fixed delay)
   = y_main
 
-out = tanh( kOutSat * kOutDrive * ( y_main*MAIN
-            + (sum_ring*env_comp)*RMOD*MAIN ) )
+out = tanh( kOutSat * kOutDrive * ( y_main*MAIN ) )
   where the per-voice envelopes are already folded into the sums (each
-        sum_main/ring term was multiplied by that voice's v.eg.env in the
-        loop). There is NO separate sub/sub2 low-end branch and NO sidechain
-        DUCK any more (both were removed with the SUB1/SUB2 sub voices — the
-        low end is now inside the WTE wavetable, see the "DEFAULT WAVETABLE"
-        block). There is NO common output envelope: N notes each fade in/out
-        on their own; the cluster reads as one blended drone whose level is
-        the sum of the individually-enveloped voices.
+        sum_main term was multiplied by that voice's v.eg.env in the loop).
+        There is NO ring-mod branch any more (RMOD is a no-op — the A*B ring-mod
+        was removed with the dual-phasor A/B, see the "UNISON DETUNE" block).
+        There is NO separate sub/sub2 low-end branch and NO sidechain DUCK any
+        more (both were removed with the SUB1/SUB2 sub voices — the low end is
+        now inside the WTE wavetable, see the "DEFAULT WAVETABLE" block). There
+        is NO common output envelope: N notes each fade in/out on their own;
+        the cluster reads as one blended drone whose level is the sum of the
+        individually-enveloped voices.
 
 Mono-exactness: with 1 note, that voice's env gates its own contribution and
 env_comp = 1/1 = 1, so the single-note path is numerically identical to the
 pre-cluster mono unit EXCEPT the old SUB1/SUB2 sub voices + SUBB breath +
-sidechain duck (all removed — the low end now lives inside the WTE wavetable).
-Per-voice envelope + 1/N loudness are what make the polyphonic cluster both
-level-independent of note count AND free of the 1->2 note boundary dip.
+sidechain duck + the fixed A/B dual-phasor / ring-mod / cross-FM (all removed —
+the voice is now a UNISON of N identical oscillators, default N = 2, the low end
+now lives inside the WTE wavetable). With the factory UNISON = 2 and DET = 0 the
+two unison oscs are in-tune (only their random start phases decorrelate them);
+UNISON = 1 restores a single clean osc. Per-voice envelope + 1/N loudness are
+what make the polyphonic cluster both level-independent of note count AND free
+of the 1->2 note boundary dip.
 ```
 
 The CPU cost scales ~linearly with the number of ACTIVE notes, not with
@@ -177,9 +209,11 @@ comparison, which is what matters for the voice-count trade-off.)
 
 (SUB1 / SUB2 / ANCHOR / SUBB-breath / DUCK: REMOVED — the separate sub-octave
 sub voices and the constant sidechain duck are gone. The low end now lives
-INSIDE the WTE wavetable as a subharmonic partial (f/4), and the main + RMOD
-mix is un-ducked. See the "DEFAULT WAVETABLE" block above.)
-RING voice : (wavA * wavB) * RMOD * MAIN   (A*B ring-mod, ducked by MAIN)
+INSIDE the WTE wavetable as a subharmonic partial (f/4). See the
+"DEFAULT WAVETABLE" block above.)
+UNISON voice : (wav_0 + ... + wav_{N-1}) / N   (the N unison oscillators, AVERAGED
+   so the level is independent of N; the A*B ring-mod branch is GONE — RMOD is a
+   no-op, the A*B product needed the removed dual-phasor A/B.)
 
 The A-H-R envelope (2 s / 2 s) gates each voice in the accumulation loop
 (note attack/release). There is no separate low-end branch to gate any more.
@@ -187,22 +221,20 @@ The A-H-R envelope (2 s / 2 s) gates each voice in the accumulation loop
 
 Key facts about the path:
 
-* **Detune (DET)** is applied *per voice* **asymmetrically (GRIMM-style)**:
-  A stays exactly at the note (factor 1.0), B is shifted UP by the full DET
-  cents (B = f * 2^(DET/1200)). The beat is |f_B - f_A| ~ f * DET * ln2/1200
-  per voice, and it is applied BEFORE the A/B sum so every note keeps its own
-  beating pair. The sub bass stays on the cluster's env-weighted ANCHOR
-  (one stable fundamental under the whole drone — see the "SHARED SUB BASS"
-  block in the Sound path above).
-* **Phase-FM** (FM_A / FM_B) modulates the carrier *phasors* (classic Bessel
-  sidebands). The modulator is the *other* voice's wavetable output, one sample
-  delayed. The static index is **not** gated by RATE; RFM_A / RFM_B add a
-  random-walk "breathing" on top (RATE-gated).
-* **JIT** adds per-sample white-noise phase to each of A and B (smears the
-  carrier into a dense partial; full knob = ~0.5% peak phase deviation).
-* The **SUB2** voice bypasses the main soft-clip on purpose (a low-frequency
-  sine through tanh would be heavily attenuated) and is gated closed below
-  ~120 Hz base pitch (f/4 < 30 Hz).
+* **Unison (UNISON)** sets the number of identical oscillators per voice
+  (N = 1..6). **Detune (DET)** spreads them symmetrically around the note:
+  osc i sits at (i - (N-1)/2) * DET cents (per-osc factors unison_det_f_[i],
+  cached at K-rate). N = 1 is a single clean osc (the old A/B pair is gone);
+  N > 1 widens the cluster into a chorus-like beat. The random-walk detune
+  (RATE-gated) shifts the WHOLE cluster uniformly.
+* **Ring-mod / Cross-FM (RMOD / FM1 / FM2 / FMAB / FMBB) are NO-OPS now**: the
+  A*B ring-mod and the A<->B cross-FM needed the two independent A/B phasors
+  of the removed dual-phasor architecture, which the unison model has no
+  (the N oscillators differ only in detune phase). Their raw values are
+  ignored; the enum indices stay for the parameter/preset layout.
+* **JIT** adds per-sample white-noise phase to EACH unison oscillator (smears
+  the whole unison into a dense partial; full knob = ~0.5% peak phase
+  deviation per osc).
 * **No pitch glide (removed)**: a new note starts at its exact pitch with a
   random per-voice start phase (the GRIMM-style de-correlation that kills the
   polyphonic "howl"); there is no portamento between notes. (The old linear
@@ -337,8 +369,8 @@ The randomization is a **two-slot multiplexer** (edit-menu, device-only):
     the result is recognizably the *same* sound, developed. Per fire it:
     * nudges **2..4** parameters (vs Part's 2..6);
     * picks each from **ONE weighted family** -- *core* (harmonic core: detune,
-      subs, A/B wavetables), *timbre* (color: saturation,
-      fold, filter, ring-mod, comb), *motion* (movement: RATE, the wander
+      subs, unison wavetables), *timbre* (color: saturation,
+      fold, filter, comb), *motion* (movement: RATE, the wander
       streams, walk depths, breath, FM) or *extra* (enrichment layers, default
       OFF -- a low-weight "surprise") -- so a single fire develops one "sphere"
       of the sound rather than reaching across all 36 parameters (a small
@@ -423,13 +455,13 @@ multiplexer on the two physical knobs:
 * **Slot 4 RndM** (edit-menu) -- randomization TYPE (All / Part / ORBI), see above.
 * **Slot 5 Rnd** (edit-menu) -- randomization TRIGGER (0..15, debounced), see above.
 
-All 57 editable DSP parameters (select_ index -> name), with range, factory
+All 58 editable DSP parameters (select_ index -> name), with range, factory
 default and effect:
 
 | # | Name | Display | Range | Default | Effect |
 |---|------|---------|-------|---------|--------|
 | 0 | RATE | % | 0..100% (quadratic) | 0% (off) | Shared ceiling for every random-walk stream. 0 = all wandering off. (First in the multiplexer -- the most-edited chaos lever.) |
-| 1 | DET | +/-c | -10..+10 c | 0 c | Static ASYMMETRIC detune (GRIMM-style): A stays at f, B = f * 2^(DET/1200) (shifted UP). |
+| 1 | DET | +/-c | -10..+10 c | 0 c | UNISON detune SPREAD: the N oscillators of each voice are placed symmetrically around the note, osc i at (i - (N-1)/2) * DET cents (per-osc factors unison_det_f_[i], K-rate). 0 c = the whole unison in-tune (random start phases still decorrelate it); non-zero widens the cluster (a chorus-like beat). Replaces the old fixed A/B split. |
 | 2 | SPD1 | % | 0..100% -> 0.1 s..10 s (log) | 50% | **Tone** stream period (mean target-update gap). |
 | 3 | SM1 | % | 0..100% -> 10 ms..1.5 s (log) | 50% | **Tone** stream time constant. |
 | 4 | SPD2 | % | 0..100% -> 0.1 s..10 s (log) | 50% | **Timbre** stream period. |
@@ -438,12 +470,12 @@ default and effect:
 | 7 | SM3 | % | 0..100% -> 10 ms..1.5 s (log) | 50% | **Density** stream time constant. |
 | 8 | SUB1 | (no-op) | — | — | **REMOVED**: the SUB1 f/2 sub-octave sine voice is gone. The low end now lives INSIDE the WTE wavetable as a subharmonic partial (the f/4 source in the default recipe — see the "DEFAULT WAVETABLE" block). The raw index is kept so the parameter layout is stable; the knob no longer drives any DSP and is not rendered in the web UI. |
 | 9 | SUB2 | (no-op) | — | — | **REMOVED**: the SUB2 f/4 sub-2 voice is gone (low end is in the WTE wavetable). Raw index kept for a stable parameter layout; no DSP, not rendered. |
-| 10 | SAT | 0..300 | 0..3.0 drive | 100 (1.0x) | Main A+B saturator drive. |
+| 10 | SAT | 0..300 | 0..3.0 drive | 100 (1.0x) | Main unison saturator drive. |
 | 11 | ASYM | +/-% | -100..+100% | 0% | Saturator asymmetry (even harmonics; >0 = positive half harder). |
 | 12 | FLD | % | 0..100% | 0% (off) | Pre-drive wavefolder depth (metallic edge). |
-| 13 | WAVE | (legacy) A | (legacy) | *No-op* (superseded by the WTE editor wavetable — the A+B voices read the 16x256 editor table directly, see rows 35/36 and the "WTE wavetable morph" block). The stock A..F banks are gone; the param keeps its layout slot, the display still shows a bank letter. |
+| 13 | WAVE | (legacy) A | (legacy) | *No-op* (superseded by the WTE editor wavetable — the unison oscillators read the 16x256 editor table directly, see rows 35/36 and the "WTE wavetable morph" block). The stock A..F banks are gone; the param keeps its layout slot, the display still shows a bank letter. |
 | 14 | WA2 | (legacy) A | (legacy) | *No-op* (superseded by the WTE editor wavetable): the old stream-2 wave bank / 2D-morph y-axis is gone with the stock banks. Keeps its layout slot. |
-| 15 | MAIN | % | 0..100% | 100% | Main (A+B) voice level (also ducks the ring-mod voice). The A+B voices ARE the editor wavetable (WTE) now, so MAIN is the level of the editor texture as well (the old separate PLEV editor-voice level is a no-op — see row 55). MAIN = 0 mutes the A+B + RMOD cluster. |
+| 15 | MAIN | % | 0..100% | 100% | Main unison voice level. The unison oscillators ARE the editor wavetable (WTE) now, so MAIN is the level of the editor texture as well (the old separate PLEV editor-voice level is a no-op — see row 56). MAIN = 0 mutes the whole unison cluster. |
 | 16 | TWDR | % | 0..100% | 0% (off) | *No-op* (was: random-walk depth on the wavetable morph). The WTE-table morph is now driven by the wave-LFO 1 (WLFR / WLFD / WLFS / WLFG, rows 35/36/40/41), not by the random-walk Timbre stream (which now drives only the SVF cutoff, row 21). |
 | 17 | DWDR | % | 0..100% | 0% (off) | Walk depth on saturator drive (+/-0.5). |
 | 18 | FWDR | % | 0..100% | 0% (off) | Walk depth on wavefolder depth (+/-0.5). |
@@ -452,15 +484,15 @@ default and effect:
 | 21 | WFC | % | 0..100% | 0% (off) | Walk depth on SVF cutoff (+/-1 half-octave). The SAME (wandered) cutoff feeds both stages in unison. |
 
 **SVF cascade (24 dB/oct)**: a second `Svf::State` (`svf2_`) is cascaded after the 1st, with its own dry/wet (`svf_wet2`, default 0 = transparent) exposed as the **FCUT2** edit parameter (the "Cutoff 24dB" slider in the web sim). At the factory preset the cascade is off (12 dB/oct, bit-identical); raising FCUT2 morphs the response 12 -> 24 dB/oct, giving a steeper top-end roll-off for taming FM upper sidebands (the "FM complex but not screechy" recipe). Both stages share the SAME (random-walk-wandered) cutoff and resonance (CUT / RES), so they track in unison. The 2nd stage is always full-wet as an LPF of the 1st stage's output (no separate dry/wet inside the cascade) — FCUT2 alone controls the 12 <-> 24 dB/oct morph.
-| 22 | BRT | % | 0..100% | 0% (off) | **Breath** depth: per-voice level swing on the MAIN (A+B) voice. INDEPENDENT of RATE — turns on with BRT > 0 even at RATE = 0. Only the main voice breathes; SUB1/SUB2 stay static. |
+| 22 | BRT | % | 0..100% | 0% (off) | **Breath** depth: per-voice level swing on the MAIN (unison) voice. INDEPENDENT of RATE — turns on with BRT > 0 even at RATE = 0. Only the main voice breathes; SUB1/SUB2 stay static. |
 | 23 | BRR | % | 0..100% -> 0.1 s..10 s (log) | 50% | **Breath** stream period: how often each note's breath target is redrawn. |
 | 24 | SMT | % | 0..100% -> 10 ms..1.5 s (log) | 50% | **Breath** stream time constant: how quickly each note's level tracks its target. |
-| 25 | JIT | % | 0..100% -> 0..0.5% phase | 0% (off) | Random phase jitter on A/B (smears the carrier). |
-| 26 | RMOD | % | 0..100% | 0% (off) | A*B ring-mod parallel voice (ducked by MAIN). |
-| 27 | FM1 | 0.XXX | LOG 0..0.2 cycles (raw 0 = OFF, raw 1023 = 0.2) | 0% (off) | Static phase-FM of osc A by B (not RATE-gated). LOG scale: 1e-5..0.2 cycles. |
-| 28 | FM2 | 0.XXX | LOG 0..0.2 cycles (raw 0 = OFF, raw 1023 = 0.2) | 0% (off) | Static phase-FM of osc B by A (not RATE-gated). LOG scale: 1e-5..0.2 cycles. |
-| 29 | FMAB | % | 0..100% | 0% (off) | Walk depth on the FM-A index ("breathing" FM, RATE-gated). |
-| 30 | FMBB | % | 0..100% | 0% (off) | Walk depth on the FM-B index ("breathing" FM, RATE-gated). |
+| 25 | JIT | % | 0..100% -> 0..0.5% phase | 0% (off) | Random phase jitter on EACH unison oscillator (smears the whole unison into a dense partial). |
+| 26 | RMOD | (no-op) | — | — | **REMOVED**: the A*B ring-mod is gone with the dual-phasor A/B (the voice is a UNISON of N identical oscillators, see row 57). Raw index kept for a stable parameter layout; the knob drives no DSP and is not rendered. |
+| 27 | FM1 | (no-op) | — | — | **REMOVED**: static cross-FM of osc A by B is gone with the dual-phasor A/B (no second independent voice to cross-modulate). Raw index kept; no DSP, not rendered. |
+| 28 | FM2 | (no-op) | — | — | **REMOVED**: static cross-FM of osc B by A is gone with the dual-phasor A/B. Raw index kept; no DSP, not rendered. |
+| 29 | FMAB | (no-op) | — | — | **REMOVED**: walk depth on the FM-A index; FM-A is gone with the dual-phasor A/B. Raw index kept; no DSP, not rendered. |
+| 30 | FMBB | (no-op) | — | — | **REMOVED**: walk depth on the FM-B index; FM-B is gone with the dual-phasor A/B. Raw index kept; no DSP, not rendered. |
 | 31 | FMVT | A/E/I/O/U | 0..100% -> 5 vowels (A-E-I-O-U morph) | 50% (mid) | Formant vowel position: morphs BOTH comb delays (the vowel's F1+F2 pair). The stage is OFF until FLVL>0, so this dials the vowel silently. |
 | 32 | FLVL | % | 0..100% | 0% (off) | Formant stage level: shared feedback (0..0.9) + parallel-add gain of the two comb resonators (F1 peak 135..365 Hz, F2 peak 435..1145 Hz, gain 1.0). 0 = transparent. |
 | 33 | COMB | % | 0..100% -> 0..0.9 fb (fixed ~190 Hz delay) | 0% (off) | Comb resonator: IIR feedback peak + harmonics (wooden/cavernous tint). |
@@ -478,15 +510,16 @@ default and effect:
 | 45 | WMXD | (legacy) 100% | (legacy) | *No-op* (superseded by the WTE editor wavetable): the wave-mix LFO swing depth is gone with the 2D morph. Keeps its layout slot. |
 | 46 | WMXS | (legacy) SIN | (legacy) | *No-op* (superseded by the WTE editor wavetable): the wave-mix LFO shape is gone with the 2D morph. Keeps its layout slot. |
 | 47 | WMXG | (legacy) N s | (legacy) | *No-op* (superseded by the WTE editor wavetable): the wave-mix LFO WALK gap is gone with the 2D morph. Keeps its layout slot. |
-| 48 | FMCR | 0 H / 0.NNN H / 0.N H / 1 H | LOG 0..1 Hz (raw 0 = OFF) | 0 H (OFF) | **FM modulator C frequency**: an INDEPENDENT low-frequency oscillator (the modulator) that phase-FMs the (A+B) sum (the carrier). C is NOT heard by itself -- it only bends the sum's phase for vibrato / motion colour on top of the (untouched) cross-FM A+B timbre. raw 0 = OFF (the sum is unmodulated, regression-safe). The log scale (3 decades) gives fine control near 0; 1 Hz is the ceiling (above it a SAW/SQR modulator would be heard as its own tone on a low note). |
+| 48 | FMCR | 0 H / 0.NNN H / 0.N H / 1 H | LOG 0..1 Hz (raw 0 = OFF) | 0 H (OFF) | **FM modulator C frequency**: an INDEPENDENT low-frequency oscillator (the modulator) that phase-FMs the unison sum (the carrier). C is NOT heard by itself -- it only bends the sum's phase for vibrato / motion colour on top of the unison timbre. raw 0 = OFF (the sum is unmodulated, regression-safe). The log scale (3 decades) gives fine control near 0; 1 Hz is the ceiling (above it a SAW/SQR modulator would be heard as its own tone on a low note). |
 | 49 | FMCW | SIN / TRI / SAW / SQR / NOISE | raw band (0..341 / 342..511 / 512..682 / 683..853 / 854..1023) | SIN | **FM modulator C wave shape**: the C oscillator's waveform (SIN = smooth vibrato, **TRI = triangle — the "soft" shape, harmonics fall off as 1/n² (vs 1/n for SIN/SAW) so it draws the fewest upper sidebands → the go-to "FM complex but not screechy" choice**, SAW = metallic, SQR = hard/robotic, NOISE = chaotic tremolo). The same wave drives BOTH the C (vibrato) and S (static teeth) modulators. |
-| 50 | FMCD | % | 0..100% (LINEAR) -> 0..0.05 cycles phase peak | 0% (OFF) | **FM modulator C depth**: how strongly C bends the (A+B) sum's phase (0.05 cycles = 5% of the carrier at 100%). 0 = OFF. |
-| 51 | FMST | 0.05..16 (teeth) / OFF | LOG 0.05..16 teeth per carrier cycle (raw 0 = OFF) | OFF | **FM static teeth (rate)**: the NUMBER of teeth of the S modulator per (A+B) carrier cycle. S is a carrier-LOCKED FM oscillator (the static counterpart of C's free-running vibrato): its phasor advances at FMST × the A rate, so it draws FMST teeth of phase deviation per note cycle — a STATIC harmonic comb that stays in tune with the note. LOG scale (4 decades; raw 0 = OFF, raw 1 = 0.05 teeth, 1023 = 16 teeth). **Teeth < 1 = sub-octave** (fm/fc < 1, the modulator runs slower than the carrier — a deep organ-like comb with sidebands that dip below the note); **1 tooth = in-tune** (fm/fc = 1); 0 = OFF (bit-identical). |\
-| 52 | FMSA | % | 0..100% (LINEAR) -> 0..0.05 cycles peak | 100% | **FM static depth (tooth size)**: the AMPLITUDE (peak swing) of each S tooth — how strongly each tooth bends the (A+B) sum's phase. The effective per-tooth offset is FMSA × 0.05 cycles (5% of the carrier at full scale). The tooth SHAPE is shared with the C modulator (FM Mod Wave / FMCW: SIN/TRI/SAW/SQR/NOISE). 0 = no static FM (bit-identical); 100% (default) = full tooth size. |
-| 53 | FMAM | % | 0..100% (LINEAR) | 100% | **FM MOD amount (global master)**: how strongly the WHOLE FM MOD block is applied — a single multiplier on BOTH the C (vibrato) and S (static teeth) phase offsets before they are added to the A/B phasors. 100% (default) = full C+S exactly as set by FMCD/FMSA (bit-identical regression-safe); 0% = the whole FM MOD block is OFF (both offsets are exactly 0, the (A+B) sum is unmodulated) regardless of the individual C/S settings. It scales the DEVIATION only, never the C/S rates (FMCR/FMST) or shapes (FMCW) — turning FMAM down fades the modulation out smoothly while the modulator keeps running in phase. |
+| 50 | FMCD | % | 0..100% (LINEAR) -> 0..0.05 cycles phase peak | 0% (OFF) | **FM modulator C depth**: how strongly C bends the unison sum's phase (0.05 cycles = 5% of the carrier at 100%). 0 = OFF. |
+| 51 | FMST | 0.05..16 (teeth) / OFF | LOG 0.05..16 teeth per carrier cycle (raw 0 = OFF) | OFF | **FM static teeth (rate)**: the NUMBER of teeth of the S modulator per unison carrier cycle. S is a carrier-LOCKED FM oscillator (the static counterpart of C's free-running vibrato): its phasor advances at FMST × the carrier rate, so it draws FMST teeth of phase deviation per note cycle — a STATIC harmonic comb that stays in tune with the note. LOG scale (4 decades; raw 0 = OFF, raw 1 = 0.05 teeth, 1023 = 16 teeth). **Teeth < 1 = sub-octave** (fm/fc < 1, the modulator runs slower than the carrier — a deep organ-like comb with sidebands that dip below the note); **1 tooth = in-tune** (fm/fc = 1); 0 = OFF (bit-identical). |\
+| 52 | FMSA | % | 0..100% (LINEAR) -> 0..0.05 cycles peak | 100% | **FM static depth (tooth size)**: the AMPLITUDE (peak swing) of each S tooth — how strongly each tooth bends the unison sum's phase. The effective per-tooth offset is FMSA × 0.05 cycles (5% of the carrier at full scale). The tooth SHAPE is shared with the C modulator (FM Mod Wave / FMCW: SIN/TRI/SAW/SQR/NOISE). 0 = no static FM (bit-identical); 100% (default) = full tooth size. |
+| 53 | FMAM | % | 0..100% (LINEAR) | 100% | **FM MOD amount (global master)**: how strongly the WHOLE FM MOD block is applied — a single multiplier on BOTH the C (vibrato) and S (static teeth) phase offsets before they are added to the unison phasors. 100% (default) = full C+S exactly as set by FMCD/FMSA (bit-identical regression-safe); 0% = the whole FM MOD block is OFF (both offsets are exactly 0, the unison sum is unmodulated) regardless of the individual C/S settings. It scales the DEVIATION only, never the C/S rates (FMCR/FMST) or shapes (FMCW) — turning FMAM down fades the modulation out smoothly while the modulator keeps running in phase. |
 | 54 | FCUT2 | % | 0..100% (LINEAR) | 0% (12 dB/oct) | **Cascaded 2nd-stage SVF wet** (the "Cutoff 24dB" slider in the web sim): the dry/wet of the SECOND (cascaded) `Svf::State` (`svf2_`). It shares the SAME cutoff (CUT) and resonance (RES) as the 1st stage — only the wet amount is settable. 0% (default) = the 2nd stage is transparent → a single 12 dB/oct SVF (bit-identical to the factory preset); 100% = a full 2nd-stage LPF → 24 dB/oct total. Raising FCUT2 gives a steeper top-end roll-off for taming FM upper sidebands (the "FM complex but not screechy" recipe). |
-| 55 | PLEV | (legacy) 0% | (legacy) | *No-op* (superseded): the separate editor-wavetable VOICE (its own phasor + level) was removed — the WTE table IS the main A+B voice now, so its level is MAIN (row 15). Keeps its layout slot. |
+| 55 | PLEV | (legacy) 0% | (legacy) | *No-op* (superseded): the separate editor-wavetable VOICE (its own phasor + level) was removed — the WTE table IS the main unison voice now, so its level is MAIN (row 15). Keeps its layout slot. |
 | 56 | PMORPH | (legacy) 7.5 | (legacy) | *No-op* (superseded): the editor-wavetable MORPH position is now driven by the internal wave-LFO 1 (WLFR / WLFD, rows 35/36), centered on frame 7.5 (this old default). Keeps its layout slot. |
+| 57 | UNISON | 1..6 | 1..6 oscillators (LINEAR: N = 1 + round(raw/1023 * 5)) | 2 | **Unison oscillators per voice**: the number of identical wavetable oscillators a voice sums (all read the same WTE table @ the same morph; they differ only in phasor / detune). N = 1 = a single clean osc; N > 1 = a widening, chorus-like spread set by DET (row 1). The N samples are AVERAGED, so the voice level is independent of N (no +6 dB climb / clipping as N grows). Replaces the old fixed A/B dual-phasor (rows 26..30 are no-ops). |
 
 (FOLD2 — second cascaded wavefolder — and DCK — sidechain-duck amount — were
 removed. DCK is now a CONSTANT: see "Non-editable (fixed) behaviour" /
@@ -494,7 +527,7 @@ removed. DCK is now a CONSTANT: see "Non-editable (fixed) behaviour" /
 delay and the SVF cutoff, driven by the shared FM-B index — was also removed:
 it proved inaudible in practice. It was replaced by the FM modulator C above
 (FMCR/FMCW/FMCD) — a dedicated, always-running modulator that phase-FMs the
-(A+B) sum, which is the "post-oscillator FM" the FM bus was removed for.)
+unison sum, which is the "post-oscillator FM" the FM bus was removed for.)
 
 ### The four random-walk streams
 
@@ -506,10 +539,10 @@ Each stream is independent (own period, own time constant) and its targets are
 
 | Stream | Period / Smooth | Target knob(s) | Drives | RATE-gated |
 |--------|-----------------|----------------|--------|------------|
-| **Tone** | SPD1 / SM1 | (depth from RATE) | A/B detune (+/-10 c) + FM index breathing | yes |
+| **Tone** | SPD1 / SM1 | (depth from RATE) | unison-cluster detune (shifts the whole cluster, RATE-gated) | yes |
 | **Timbre** | SPD2 / SM2 | WFC | SVF cutoff (+/-1 half-oct) | yes |
 | **Density** | SPD3 / SM3 | DWDR, FWDR | saturator drive (+/-0.5) + wavefolder depth (+/-0.5) | yes |
-| **Breath** | BRR / SMT | BRT | per-note MAIN (A+B) voice level (each note breathes independently) | **no** |
+| **Breath** | BRR / SMT | BRT | per-note MAIN (unison) voice level (each note breathes independently) | **no** |
 
 Each stream's targets are drawn from an **exponential distribution** (Poisson
 process) with the period value as the mean, so the cadence "breathes" instead
@@ -524,7 +557,7 @@ decrease by BRT / (n_active - 1), so the SUM of all levels stays constant (the
 overall loudness does not pump). The transition is SMOOTH: each voice's level
 tracks its target with the SMT time constant (exponential, non-linear). With
 only 1 note, breathing is off (level stays at 1.0). The per-voice BREATH
-(BRT) breathes only the MAIN (A+B) voice level. (The old SHARED sub bass
+(BRT) breathes only the MAIN (unison) voice level. (The old SHARED sub bass
 (SUB1/SUB2) + its independent **SUBB** "sub-bass breath" are REMOVED — the
 low end now lives INSIDE the WTE wavetable as a subharmonic partial, and a
 full Wave-LFO sweep pumps it; see the "DEFAULT WAVETABLE" block.)
@@ -534,13 +567,13 @@ full Wave-LFO sweep pumps it; see the "DEFAULT WAVETABLE" block.)
 | Behaviour | Value | Notes |
 |-----------|-------|-------|
 | Attack / release | 2 s / 2 s | Exponential A-H-R, own envelope (platform EG open). |
-| Low end | inside the WTE wavetable (f/4 subharmonic) | The old SUB1 (f/2) / SUB2 (f/4) sub voices, the env-weighted ANCHOR, the SUBB breath, and the constant sidechain duck are all REMOVED. The drone's low end is now the f/4 subharmonic partial of the note carried by the default wavetable recipe (see the "DEFAULT WAVETABLE" block); it is read out of the table by the A+B voices, so it is gated per-voice like the rest of the table. |
+| Low end | inside the WTE wavetable (f/4 + f/2 subharmonics, every frame) | The old SUB1 (f/2) / SUB2 (f/4) sub voices, the env-weighted ANCHOR, the SUBB breath, and the constant sidechain duck are all REMOVED. The drone's low end is now carried by the DRONE-GUL default wavetable: EVERY one of the 16 frames has an explicit sub-bass source at harmonic 0.25 (f/4) or 0.5 (f/2) with the dominant gain (see the "DEFAULT WAVETABLE — DRONE GUL" block); it is read out of the table by the unison oscillators, so it is gated per-voice like the rest of the table. |
 | WTE table morph | centered on frame 7.5, full 0..15 sweep at WLFD = 100% | The editor-wavetable morph position is the wave-LFO 1 (WLFR/WLFD/WLFS/WLFG): `wte_morph = 7.5 + lfo * 7.5` (at 100% depth the LFO sweeps all 16 frames; at 0 depth the table is static at the middle). |
 | Platform shape-LFO | NO-OP | The platform's OSC-button RATE/SHAPE knobs (delivered via `setShapeLfo()`) are IGNORED — the callback is a stub. The WTE editor-wavetable morph is driven ENTIRELY by the ONE INTERNAL wave-LFO 1 (edit params WLFR / WLFD / WLFS / WLFG; see the Edit parameters table above and `osc_lfo_sim.h`). The old two-stream 2D morph (W2LR / W2LD / WMIX / the wave-mix LFO) is gone with the stock banks (those params are no-ops now). (The old +/-5 c sub-octave FM on the SUB1 phasor is GONE with the sub voices.) |
 | Output makeup | kOutDrive (~+8 dB) then tanh (kOutSat) | Saturates to 1.0; tune kOutDrive, not the mix budget. |
 | Formant stops | A 730/1090, E 530/1840, I 270/2290, O 450/1020, U 300/870 Hz | F1/F2 per vowel; two one-pole IIR combs (delay = sr/(2*f) -> peaks at 135..365 / 435..1145 Hz), shared feedback by FLVL, parallel-add gain 1.0; morphed by FMVT. |
 | Comb delay | 250 smp (~190 Hz peak) | Fixed IIR-comb delay length; feedback (0..0.9) by the COMB knob. |
-| Duck (sidechain) | constant 0.5, floor 0.7, 75 ms tau | One-pole abs-peak follower of \|SUB1+SUB2\|; constantly ducks the MAIN voice (A+B + RMOD) by kDuckConstant (0.5), floored at 0.7. The low end is the drone's anchor; the main tone sinks. (Formerly the DCK knob — now a constant.) |
+| Duck (sidechain) | REMOVED | The constant sidechain duck (one-pole abs-peak follower of the sub voices) is gone with the SUB1/SUB2 sub voices and the RMOD ring-mod (both removed — the low end is now inside the WTE wavetable, the unison is a single averaged source). No duck stage remains. |
 
 ---
 
@@ -561,8 +594,9 @@ OSC (mono)  ->  FILTER (low-pass / high-pass / band-pass, with Cutoff and Resona
 
 DRONE's own internal 12 dB/oct SVF (CUT/RES) is **in addition to** (not a
 replacement for) the platform's FILTER block: the unit's SVF shapes the main
-A+B voice before the subs are mixed in, while the platform filter and the
-downstream MOD / DELAY / REVERB FX apply to the whole DRONE output.
+unison voice (the low end is already inside the WTE wavetable, so there is no
+separate sub branch to mix in), while the platform filter and the downstream
+MOD / DELAY / REVERB FX apply to the whole DRONE output.
 
 ---
 
@@ -579,7 +613,7 @@ downstream MOD / DELAY / REVERB FX apply to the whole DRONE output.
 | osc_rnd.h | Rnd re-roll + morph engine: rndArm/rndTick (0.5 s debounce), rndMorphStart/rndMorphTick (BPM-synced morph), RndM mode state, web-sim request channels. |
 | osc_lifecycle.h | init/reset/noteOn/noteOff/allNoteOff/setPitch -- unit lifecycle; polyphonic cluster voice allocation (steal oldest), LATCH toggle-off; setPitch is a no-op. |
 | osc_mix.h | process() -- the per-sample audio path; blockPrepass() -- the K-rate per-block prepass (edit/Rnd request consumption, rndTick, rndMorphTick). |
-| osc_waves.h | Legacy stock-bank wavetable scanning + pitch-shifted morph (vestigial — the A+B voices now read the WTE editor wavetable directly, see `osc_wte.h`). |
+| osc_waves.h | Legacy stock-bank wavetable scanning + pitch-shifted morph (vestigial — the unison oscillators now read the WTE editor wavetable directly, see `osc_wte.h`). |
 | osc_saturator.h | Stateless wavefolder (fold) + asymmetric tanh saturator (saturate). |
 | osc_svf.h | 12 dB/oct state-variable low-pass (cutoff/resonance/dry-wet + stability clamps). |
 | osc_random_walk.h | RandomWalk -- multi-channel wandering (exponential target cadence). |

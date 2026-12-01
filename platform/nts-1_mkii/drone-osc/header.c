@@ -29,7 +29,7 @@ const __unit_header unit_header_t unit_header = {
         // See common/runtime.h for type enum and unit_param_t structure
 
         // ---- Fixed/direct UI parameters (slots 0/1) ----
-        // A knob (PARAM, slot 0): parameter selector, 0..54 (kEditParamCount-1 = 54; the display
+        // A knob (PARAM, slot 0): parameter selector, 0..56 (kEditParamCount-1 = 56; the display
         // shows the name of the selected parameter via unit_get_param_str_value()).
         // Turning the B knob (VALUE, slot 1) then edits that parameter's raw value.
         //
@@ -65,12 +65,12 @@ const __unit_header unit_header_t unit_header = {
         //   22: BRT  - breath (voice-level wander) depth on the MAIN (A+B) voice (0..100%), default 0 (off)
         //   23: BRR  - breath stream period (log), default 511
         //   24: SMT  - breath stream time constant (log), default 511
-        //   25: JIT  - random phase jitter on A/B (0..100% -> 0..0.5% cycle peak), default 0 (off)
-        //   26: RMOD - A*B ring-mod parallel voice (0..100%), default 0 (off)
-        //   27: FM1  - STATIC phase-FM on osc A by B (0..100% -> 0..0.2 c peak), default 0 (off)
-        //   28: FM2  - STATIC phase-FM on osc B by A (0..100% -> 0..0.2 c peak), default 0 (off)
-        //   29: FMAB - random-walk depth on FM A index (0..100%, RATE-gated), default 0 (pure static)
-        //   30: FMBB - random-walk depth on FM B index (0..100%, RATE-gated), default 0 (pure static)
+        //   25: JIT  - random phase jitter on the unison oscs (0..100% -> 0..0.5% cycle peak), default 0 (off)
+        //   26: RMOD - (NO-OP, removed: the A*B ring-mod is gone with the dual-phasor A/B; the voice is a UNISON, see 57)
+        //   27: FM1  - (NO-OP, removed: static cross-FM A by B is gone with the dual-phasor A/B)
+        //   28: FM2  - (NO-OP, removed: static cross-FM B by A is gone with the dual-phasor A/B)
+        //   29: FMAB - (NO-OP, removed: random-walk depth on FM A index; FM_A is gone)
+        //   30: FMBB - (NO-OP, removed: random-walk depth on FM B index; FM_B is gone)
         //   31: FMVT - formant vowel position (A-E-I-O-U morph), default 511 (mid, but stage OFF until FLVL>0)
         //   32: FLVL - formant stage dry/wet (0..100%), default 0 (off / transparent)
         //   33: COMB - comb resonator feedback (0..100% -> 0..0.9 fb), default 0 (off)
@@ -81,12 +81,13 @@ const __unit_header unit_header_t unit_header = {
         //     0; default 341 = 0.1 Hz). Drives the WAVE-bank intra-bank morph.
         //   36: WLFD - internal wave-LFO morph depth (LINEAR 0..100%; default
         //     512 = 50%, a half-bank sweep). 0 = static wave (LFO off).
-        //   37..54: W2LR/W2LD/WMIX, wave-LFO shape/gap (WLFS/WLFG/W2FS/W2FG/
+        //   37..56: W2LR/W2LD/WMIX, wave-LFO shape/gap (WLFS/WLFG/W2FS/W2FG/
         //     WMXS/WMXG/WMXR/WMXD), FM modulator C (FMCR/FMCW/FMCD), FM static
-        //     teeth (FMST/FMSA), FMAM (global FM MOD amount), and FCUT2 (the
-        //     2nd-stage SVF wet, 12 -> 24 dB/oct). The full list + defaults
-        //     lives in the README parameter table; the display names come from
-        //     Osc::getParameterStrValue (osc_param_display.h).
+        //     teeth (FMST/FMSA), FMAM (global FM MOD amount), FCUT2 (the
+        //     2nd-stage SVF wet, 12 -> 24 dB/oct), and UNISON (the number of
+        //     unison oscillators per voice, 1..6, default 2). The full list +
+        //     defaults lives in the README parameter table; the display names
+        //     come from Osc::getParameterStrValue (osc_param_display.h).
         // NOTE: WA3/CHRD/INT (chord wavetable / chord level / chord interval),
         // CH2D/CFLD/INT2 (second chord), and FLD2 (second cascaded wavefolder)
         // were REMOVED — the chord/interval concept is gone; DCK (sidechain-duck
@@ -95,7 +96,7 @@ const __unit_header unit_header_t unit_header = {
         // NOTE: the hardware's OSC-button RATE/SHAPE knobs (the platform
         // shape-LFO) are NO-OPs (setShapeLfo() is a stub); the wavetable morph
         // is driven by the INTERNAL wave-LFO (WLFR / WLFD) above instead.
-        {0, 54, 0, 0, k_unit_param_type_strings, 0, 0, 0, {"PARAM"}},
+        {0, 56, 0, 0, k_unit_param_type_strings, 0, 0, 0, {"PARAM"}},
 
         // B knob (VALUE, slot 1): raw 10-bit value (0..1023) of the selected
         // parameter. Each selected parameter maps 0..1023 onto its own range
@@ -114,8 +115,8 @@ const __unit_header unit_header_t unit_header = {
         // visible, and lets the web simulator render the PARAM/VALUE pair
         // through the standard edit-parameter UI.
         //
-        // Slot 2 (PARAM): parameter selector, 0..36. Identical to slot 0.
-        {0, 54, 0, 0, k_unit_param_type_strings, 0, 0, 0, {"PARAM"}},
+        // Slot 2 (PARAM): parameter selector, 0..56. Identical to slot 0.
+        {0, 56, 0, 0, k_unit_param_type_strings, 0, 0, 0, {"PARAM"}},
 
         // Slot 3 (VALUE): raw 10-bit value (0..1023) of the selected parameter.
         // Identical to slot 1.

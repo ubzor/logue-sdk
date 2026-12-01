@@ -150,11 +150,11 @@ static RndWindow rnd_window_for(uint8_t idx)
     case 20: w.kind=0; w.lo=0;    w.hi=669;  w.div=0; break; // RES   0.5..1.8 Q
     case 22: w.kind=0; w.lo=204;  w.hi=818;  w.div=0; break; // BRT   20..80% breath
     case 25: w.kind=0; w.lo=0;    w.hi=153;  w.div=0; break; // JIT   0..15% smear
-    case 26: w.kind=0; w.lo=0;    w.hi=256;  w.div=0; break; // RMOD  0..25% ring
-    case 27: w.kind=0; w.lo=0;    w.hi=307;  w.div=0; break; // FM1   0..30% color
-    case 28: w.kind=0; w.lo=0;    w.hi=307;  w.div=0; break; // FM2   0..30% color
-    case 29: w.kind=0; w.lo=0;    w.hi=511;  w.div=0; break; // FMAB  0..50% FM breath
-    case 30: w.kind=0; w.lo=0;    w.hi=511;  w.div=0; break; // FMBB  0..50% FM breath
+    // (case 26 RMOD / 27 FM1 / 28 FM2 / 29 FMAB / 30 FMBB removed -- the A*B
+    //  ring-mod and the A<->B cross-FM are no-ops now (the voice is a UNISON of
+    //  N identical oscillators); re-rolling them is pointless, so they fall
+    //  through to the default (full range, harmless no-op raw).)
+    case 57: w.kind=0; w.lo=0;    w.hi=1023; w.div=0; break; // UNISON 1..6 oscs
     // (CH2D2/CH2F were removed — the chord/interval concept is gone.)
     case 32: w.kind=0; w.lo=0;    w.hi=512;  w.div=0; break; // FLVL  0..50% formant
     case 33: w.kind=0; w.lo=0;    w.hi=307;  w.div=0; break; // COMB  0..30% resonance
@@ -259,14 +259,19 @@ static constexpr uint8_t  kRndOrbiFamilyW[kRndOrbiFamilyCount] = {50U, 20U, 20U,
 // wavetable, so the CORE family keeps only the live core params and the MOTION
 // family only the live wave-LFO 1 (the WTE morph). The no-ops keep their full
 // 0..1023 random windows via the default case; re-rolling them is harmless.)
-static const uint8_t kRndOrbiFamCore[5]    = {1, 8, 9, 15, 26};
+// (UNISON 57 replaces RMOD 26 in the CORE family: it is the harmonic-core
+//  knob now -- the number of unison oscillators per voice. The old RMOD /
+//  FM1 / FM2 / FMAB / FMBB (26..30) are no-ops and are NOT re-rolled.)
+static const uint8_t kRndOrbiFamCore[5]    = {1, 8, 9, 15, 57};
 static const uint8_t kRndOrbiFamTimbre[6]  = {10, 11, 12, 19, 20, 33};
 // WAVE_LFO_RATE (35) / WAVE_LFO_DEPTH (36) are MOTION (the internal wave-LFO
 // 1 that drives the WTE editor-wavetable morph across the 16 frames): a
 // re-roll varies how fast / how far the table drifts. WAVE_LFO_SHAPE (40) /
 // WAVE_LFO_GAP (41) are MOTION too (the LFO trajectory shape / walk density).
 static const uint8_t kRndOrbiFamMotion[18] = {0, 2, 3, 4, 5, 6, 7, 16, 17, 18, 21, 22, 35, 36, 40, 41};
-static const uint8_t kRndOrbiFamExtra[3]   = {9, 29, 31};
+// (RFMA 29 is a no-op now -- the cross-FM is gone; the extra family keeps only
+//  SUBB 9 (vestigial) and FORM 31.)
+static const uint8_t kRndOrbiFamExtra[2]   = {9, 31};
 
 // The family's parameter list + length for an Orbit fire (family 0..3).
 static const uint8_t *rnd_orbi_family(uint8_t fam, uint32_t &n)

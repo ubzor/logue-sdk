@@ -67,7 +67,9 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
   // the former PMORPH default): at depth = 0 the position is static at 7.5,
   // and at depth = +/-100% it sweeps the full 0..15 range. PMORPH/PLEV are
   // no-ops (superseded: the table is the main voice, level = MAIN, morph =
-  // the LFO). The A/B DETUNE (det_f_a_/det_f_b_) still provides the width.
+  // the LFO). The UNISON detune (unison_det_f_[], N = UNISON knob) provides
+  // the width: the N oscillators of each voice are spread around the note by
+  // (i - (N-1)/2) * DETU cents (see the per-voice loop below).
   if (rw_active)
   {
     // Recompute each stream's interval / tracking from its own SPDx/SMTx
@@ -113,43 +115,19 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
   //  at the "WTE wavetable morph" block below.)
   const bool rw_drv_active = rw_active && p.rw_drv > 0.f;
   const bool rw_fld_active = rw_active && p.rw_fld > 0.f;
-  // ---- Phase-FM (FM1/FM2 = STATIC index + RFM walk): per-block cache ----
-  // FM_A / FM_B are the STATIC FM index (peak phase deviation, cycles, after
-  // the 0.5 normalization): the knob value (already 0..kFmMaxCents) times 0.5.
-  // The static index is NOT gated by RATE — turning FM on gives constant
-  // sidebands immediately. RFM_A / RFM_B add a random-walk
-  // "breathing" on top: the walk depth (dev * rw_amt * rfm) is gated by RATE,
-  // like every other walk. Precomputed once per block (knobs are L-rate); the
-  // per-sample raw index (prev_wav * 0.5 * eff_index) is in the loop below.
-  // At fm=0 & rfm=0 the FM is fully off (regression-safe).
-  //
-  // The knob stores the RAW normalized depth (p.fm_a/p.fm_b are 0..1, see
-  // apply_edit_param) and the audio path maps it through the kFmCurveExp
-  // (quadratic) depth curve -> 0..kFmMaxCents, then the 0.5 normalization to
-  // the peak index in cycles. The low end of the knob is a near-silent
-  // "breathing" (curve ~ x^2 is tiny) and the harsh sidebands only open up
-  // near the top, so the FM is a smooth, usable timbre knob instead of
-  // "slight turn = screech".
-  // kFmCurveExp is 2.0f (see osc_constants.h), so the quadratic depth curve is
-  // just x^2. We do NOT call libm powf(): it is emitted as a dynamic UND
-  // symbol that the NTS-1 mkII runtime cannot resolve at load.
-  const float fm_a_curve  = fasterpowf(10.f, 5.f * p.fm_a - 5.f) * 0.2f; // LOG: 1e-5..0.2 cycles
-  const float fm_b_curve  = fasterpowf(10.f, 5.f * p.fm_b - 5.f) * 0.2f; // LOG: 1e-5..0.2 cycles
-  const float fm_a_static = fm_a_curve;  // static peak index (cycles) (no 0.5 normalization: the log curve already maps to 0.2 max)
-  const float fm_b_static = fm_b_curve;  // static peak index (cycles) (no 0.5 normalization: the log curve already maps to 0.2 max)
-  const bool fm_a_wander = rw_active && p.rfm_a > 0.f;  // walk on FM A (RATE-gated)
-  const bool fm_b_wander = rw_active && p.rfm_b > 0.f;  // walk on FM B (RATE-gated)
-  const float fm_a_wander_depth = p.rfm_a * 0.2f;  // walk peak (cycles) (LINEAR: 0..0.2)
-  const float fm_b_wander_depth = p.rfm_b * 0.2f;  // walk peak (cycles) (LINEAR: 0..0.2)
+  // ---- (Phase-FM FM1/FM2 + RFM walk: REMOVED) --------------------------------
+  // The old A<->B cross-FM (FM_A / FM_B static index + RFM_A / RFM_B walk)
+  // needed the two INDEPENDENT A/B phasors of the dual-phasor architecture; the
+  // voice is now a UNISON of N identical oscillators (UNISON knob, idx 57)
+  // that differ only in detune phase, so the cross-FM is gone (RMOD/FM_A/FM_B/
+  // RFM_A/RFM_B are no-ops in osc_param_apply.h and the dead fields in
+  // osc_params.h are no longer read). No per-block FM constants remain.
   // ---- JIT: per-block cache (the per-sample white() draws are in the loop) ----
   // The knob is L-rate; cache the > 0 gate so the loop's branch is a simple
   // const test. At 0 (default) the jitter is off and the phasor update is
-  // identical to the stock sound.
+  // identical to the stock sound. (JIT now smears the whole unison: every
+  // oscillator of each voice draws its own jitter, so the cluster "blurs".)
   const bool jit_active = p.jit_cycles > 0.f;
-  // ---- RMOD: per-block cache (the per-sample wav_a*wav_b is in the loop) ----
-  // The knob is L-rate; cache the > 0 gate so the loop's ring-mod branch is a
-  // simple const test. At 0 (default) the ring-mod is off.
-  const bool rmod_active = p.ring_mix > 0.f;
   // SVF: the internal 12 dB/oct low-pass is engaged when the dry/wet (svf_wet)
   // is non-zero. When svf_wet == 0 (the default) the filter is transparent
   // and its state update is skipped (regression-safe). The walk-modified
@@ -179,24 +157,26 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
     // are multiplied by p.rw_amount (0..1, quadratic-mapped from the knob)
     // at each point of use, so RATE = 0 means no wandering at all.
     const float rw_amt = p.rw_amount;
-    float rw_dev_a_cents = 0.f;
-    float rw_dev_b_cents = 0.f;
-
+    // Tone-stream random-walk detune in CENTS (per-sample, RATE-gated). With
+    // the UNISON model this is a SINGLE value that shifts the WHOLE unison
+    // cluster uniformly (the N oscillators keep their static (i-(N-1)/2)*DETU
+    // spacing and wander TOGETHER) — the old asymmetric/symmetric A/B
+    // branching (rw_dev_a_cents / rw_dev_b_cents) is gone.
+    float rw_dev_cents = 0.f;
 
     if (rw_active)
     {
       // Advance all three streams (each draws its own random targets on its
       // own period, so they are not phase-locked). The Tone stream (rw_[0])
-      // drives detune + cross-FM; Timbre (rw_[1]) drives wavetable morph +
-      // SVF cutoff; Density (rw_[2]) drives drive + wavefolder.
+      // drives the unison-cluster detune; Timbre (rw_[1]) drives wavetable
+      // morph + SVF cutoff; Density (rw_[2]) drives drive + wavefolder.
       rw_[0].advance(p.rw_amount, osc_white);
       rw_[1].advance(p.rw_amount, osc_white);
       rw_[2].advance(p.rw_amount, osc_white);
-      // Per-sample scaled Tone-stream walk values (dev_a/b change every sample).
-      rw_dev_a_cents = rw_[0].dev_a * rw_amt * kRwDetuneScaleCents;
-      rw_dev_b_cents = rw_[0].dev_b * rw_amt * kRwDetuneScaleCents;
-      // (w0_a / w0_b are now computed PER-VOICE in the loop below from each
-      //  voice's own w0 + the shared det_f_a_/det_f_b_ factors + these walks.)
+      // Per-sample scaled Tone-stream walk value (dev_a changes every sample).
+      rw_dev_cents = rw_[0].dev_a * rw_amt * kRwDetuneScaleCents;
+      // (The per-voice, per-osc w0_i are computed in the loop below from each
+      //  voice's w0 + the shared unison_det_f_[i] factors + this walk.)
     }
     // Timbre stream (rw_[1]): the wavetable-morph target (RW_WAV) is now
     // handled by the wave-LFO (the WTE-table sweep, see wte_morph below). The
@@ -357,26 +337,22 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
     sim_wte_morph_ = wte_morph;
 #endif
 
-    // ---- Per-voice loop: phasors, wavetables, ring-mod -----------------------
-    // Each of the kVoiceCount cluster voices runs the SAME DSP chain with its
-    // own w0 (possibly gliding). The A/B detune uses the SHARED static factors
-    // (det_f_a_/det_f_b_) + the SHARED random-walk detune (rw_dev_a/b_cents);
-    // the FM index, JIT, morph and walk are all SHARED (one drone); only the
-    // phasors, FM-lookback and A-H-R are per-voice. (The sub phasors and the
-    // sub-2 voice are now SHARED by the whole cluster — see the "Shared sub
-    // bass" block below this loop, computed from the env-weighted anchor.)
-    // Accumulators feed the single common post-stage below.
-    float sum_main = 0.f;   // sum over voices of (wav_a*lvl + wav_b*lvl) — per-voice breath lvl
-    float sum_ring = 0.f;   // sum over voices of (wav_a * wav_b)
-    // (The old SHARED sub-bass anchor state -- anchor_w_num / sub_env_focus /
-    // sub_anchor_w0 -- is GONE with the SUB1/SUB2 sub voices: the low end now
-    // lives inside the WTE wavetable as subharmonic partials, so there is no
-    // separate env-weighted-anchor bass branch any more.)
-    // Shared per-sample FM index (advance once, use for all voices).
-    const float fm_a_wander = fm_a_wander ? (rw_[0].dev_b * rw_amt * fm_a_wander_depth) : 0.f;
-    const float fm_b_wander = fm_b_wander ? (rw_[0].dev_a * rw_amt * fm_b_wander_depth) : 0.f;
-    const float fm_a_eff = fm_a_static + fm_a_wander;  // effective index (cycles)
-    const float fm_b_eff = fm_b_static + fm_b_wander;  // effective index (cycles)
+    // ---- Per-voice loop: unison phasors, wavetables, unison sum --------------
+    // Each of the kVoiceCount cluster voices is a UNISON of N identical
+    // oscillators (N = p.unison_count, 1..kUnisonMax, UNISON knob). Every osc i
+    // of a voice reads the SAME WTE wavetable at the SAME morph position
+    // (wte_morph) and advances at the voice's base rate times its static detune
+    // factor (unison_det_f_[i]) plus the SHARED random-walk detune
+    // (rw_dev_cents, which shifts the whole cluster uniformly). The N phasors
+    // were randomized on noteOn (voiceStart), so the unison beats / "spreads"
+    // with the DETU knob. The (A+B) cross-FM / ring-mod are GONE (dual-phasor
+    // A/B features). Accumulators feed the single common post-stage below.
+    float sum_main = 0.f;   // sum over voices of (unison sum * lvl) — per-voice breath lvl
+    // (The ring-mod sum_ring accumulator is GONE with the dual-phasor A/B; the
+    //  shared sub-bass anchor state -- anchor_w_num / sub_env_focus /
+    //  sub_anchor_w0 -- is GONE with the SUB1/SUB2 sub voices: the low end now
+    //  lives inside the WTE wavetable as subharmonic partials, so there is no
+    //  separate env-weighted-anchor bass branch any more.)
     // ---- FM modulator C: independent oscillator, phase-FMs the (A+B) SUM ----
     // C is the modulator, (A+B) is the carrier. C is NOT heard by itself -- it
     // only bends the sum's phase (a sample-and-hold re-timed by C), producing
@@ -435,26 +411,23 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
     // updated inside the loop after the phasor advances.
     float fm_s_offset = 0.f;   // S phase offset on the sum (cycles), per sample
     {
-      // Per-voice JIT: each voice draws its OWN white() so the notes are not
-      // phase-locked (a shared draw would beat them together). (Plain arrays,
-      // not const — they are written inside the loop below.)
-      float jit_a[kVoiceCount];
-      float jit_b[kVoiceCount];
+      // Per-voice, per-osc JIT: each oscillator of each voice draws its OWN
+      // white() so the unison does not beat together in phase (a shared draw
+      // would smear the whole cluster identically). jit[vi][i] is the per-sample
+      // phase jitter (cycles) for oscillator i of voice vi. (Plain arrays, not
+      // const — they are written inside the loop below.)
+      float jit[kVoiceCount][kUnisonMax];
       if (jit_active)
       {
         for (uint8_t vi = 0; vi < kVoiceCount; vi++)
-        {
-          jit_a[vi] = (osc_white() - 0.5f) * p.jit_cycles;
-          jit_b[vi] = (osc_white() - 0.5f) * p.jit_cycles;
-        }
+          for (uint8_t ui = 0; ui < kUnisonMax; ui++)
+            jit[vi][ui] = (osc_white() - 0.5f) * p.jit_cycles;
       }
       else
       {
         for (uint8_t vi = 0; vi < kVoiceCount; vi++)
-        {
-          jit_a[vi] = 0.f;
-          jit_b[vi] = 0.f;
-        }
+          for (uint8_t ui = 0; ui < kUnisonMax; ui++)
+            jit[vi][ui] = 0.f;
       }
 
       for (uint8_t vi = 0; vi < kVoiceCount; vi++)
@@ -466,24 +439,28 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
         if (!v.active && v.eg.phase == AhEnvelope::kIdle)
           continue;
 
-        // Current base phase increment (glide removed: always v.w0, the fixed
-        // per-note rate).
-        float vw0 = v.w0;
-
-        // Per-voice detuned A/B increments. Walk active: combine static + walk
-        // cents in one Taylor (shared by all voices); walk off: cached static
-        // factors det_f_a_/det_f_b_ (0 Taylor cost).
-        float w0_a, w0_b;
+        // Current base phase increment (always v.w0, the fixed per-note rate).
+        const float vw0 = v.w0;
+        // This voice's unison count (cached on noteOn; 0 = idle, treated as 1
+        // so a stale/edge voice still produces one osc instead of none).
+        uint8_t N = v.unison_count;
+        if (N < 1U) N = 1U;
+        if (N > kUnisonMax) N = kUnisonMax;
+        // Per-osc detune for this voice: the static unison spread
+        // (unison_det_f_[i] = (i-(N-1)/2)*DETU factor, K-rate) plus the SHARED
+        // random-walk detune rw_dev_cents (shifts the WHOLE cluster uniformly).
+        // Walk active: one Taylor per osc (static cents + walk in one call);
+        // walk off: cached static factors (0 Taylor cost, one multiply per osc).
+        float w0_u[kUnisonMax];
         if (rw_active)
         {
-          const float half_det = 0.5f * p.detune_cents;
-          w0_a = Detune::w0_detuned(vw0, +half_det + rw_dev_a_cents);
-          w0_b = Detune::w0_detuned(vw0, -half_det + rw_dev_b_cents);
+          for (uint8_t ui = 0; ui < N; ui++)
+            w0_u[ui] = Detune::w0_detuned(vw0, Detune::cents_of(unison_det_f_[ui]) + rw_dev_cents);
         }
         else
         {
-          w0_a = vw0 * det_f_a_;
-          w0_b = vw0 * det_f_b_;
+          for (uint8_t ui = 0; ui < N; ui++)
+            w0_u[ui] = vw0 * unison_det_f_[ui];
         }
 
         // ---- FM modulator S: advance the carrier-locked phasor + S wave -----
@@ -496,7 +473,7 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
         // across the whole cluster (every voice's A+B is modulated in phase).
         if (p.fm_static > 0.f && p.fm_static_amp > 0.f)
         {
-          fm_s_ph += p.fm_static * w0_a;
+          fm_s_ph += p.fm_static * vw0;
           fm_s_ph -= fast_floorf(fm_s_ph); // wrap to [0,1)
           // The tooth SHAPE is shared with the C modulator (p.fm_c_wave, edit
           // FM_CW / FM Mod Wave): 0=SIN, 1=SAW, 2=SQR, 3=NOISE. This lets the
@@ -525,46 +502,41 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
           fm_s_offset = 0.f; // S OFF: no offset, phasor holds (bit-identical)
         }
 
-        // ---- Phase-FM (shared index, per-voice lookback state) --------------
-        const float fm_a_raw = v.prev_wav_b * fm_a_eff;
-        const float fm_b_raw = v.prev_wav_a * fm_b_eff;
-        v.fm_smooth_a += kFmSmoothAlpha * (fm_a_raw - v.fm_smooth_a);
-        v.fm_smooth_b += kFmSmoothAlpha * (fm_b_raw - v.fm_smooth_b);
+        // ---- (A<->B cross-FM: REMOVED) ----------------------------------------
+        // The old per-voice FM lookback state (prev_wav_a/b) and phase-FM LPF
+        // states (fm_smooth_a/b) are gone with the dual-phasor A/B: the voice is
+        // a UNISON of N identical oscillators, so there is no second oscillator
+        // to cross-modulate against. (RMOD/FM_A/FM_B/RFM_A/RFM_B are no-ops.)
 
-        // ---- Advance A/B phasors (+FM smoothed +JIT +C), wrap to [0,1) -----
-        // (The modular fast_floorf wrap handles the signed FM/JIT/C offsets so
-        //  the phasor stays in [0,1) for any finite input — see the original
-        //  wrap comment; one fast_floorf per phasor per sample.)
-        // FM modulator C: the SHARED c phase offset (fm_c_offset, cycles) is
-        // added to BOTH A and B phasors. Because A and B are summed to form
-        // the carrier, offsetting both by the same amount re-times the SUM --
-        // this is the C vibrato on the (A+B) carrier. When fm_c_offset == 0
-        // (C OFF) this is a no-op and the phasors are bit-identical to the
-        // pre-FM-C sound. (C is a single shared modulator, so the same offset
-        // is applied to every voice -- the cluster moves as one drone.)
-        // fm_s_offset is the S (static teeth) phase offset (a carrier-locked
-        // harmonic comb); fm_c_offset is C's free-running vibrato. Both are
-        // added to A and B, so the (A+B) sum carries the static comb plus the C
-        // vibrato on top. When both are 0 the phasors are bit-identical to the
-        // pre-FM sound. (Both are single shared modulators, so the same offset
-        // is applied to every voice -- the cluster moves as one drone.)
-        v.ph_a += w0_a + v.fm_smooth_a + jit_a[vi] + fm_c_offset + fm_s_offset;
-        v.ph_b += w0_b + v.fm_smooth_b + jit_b[vi] + fm_c_offset + fm_s_offset;
-        v.ph_a -= fast_floorf(v.ph_a);
-        v.ph_b -= fast_floorf(v.ph_b);
+        // ---- Advance the N unison phasors (+JIT +C +S), wrap to [0,1) --------
+        // Each osc i advances at its own detuned rate (w0_u[i]) plus the per-osc
+        // jitter (jit[vi][i]) and the SHARED C-vibrato (fm_c_offset) and
+        // S-static-teeth (fm_s_offset) phase offsets. Offsetting every osc of a
+        // voice by the same C/S amount re-times the WHOLE unison together (the
+        // cluster moves as one drone); the per-osc detune + jitter is what makes
+        // it "spread". (The modular fast_floorf wrap keeps each phasor in [0,1)
+        //  for any finite input — one fast_floorf per osc per sample.)
+        for (uint8_t ui = 0; ui < N; ui++)
+        {
+          v.ph[ui] += w0_u[ui] + jit[vi][ui] + fm_c_offset + fm_s_offset;
+          v.ph[ui] -= fast_floorf(v.ph[ui]);
+        }
 
         // ---- Wavetable samples (WTE: the editor wavetable, LFO-morphed) -------
-        // Each A/B phasor reads the 16x256 EDITOR wavetable (wte_.frames_) at
-        // its own phase and the SHARED morph position wte_morph (driven by the
-        // internal wave-LFO 1, computed above): bilinear crossfade of the two
-        // adjacent frames (by the fractional part of wte_morph) and the two
-        // adjacent phase points (see WteTable::lookup). The A/B detune
-        // (w0_a/w0_b, computed above) provides the width; the LFO provides the
-        // timbre movement across the whole table.
-        const float wav_a = WteTable::lookup(wte_.frames_, wte_morph, v.ph_a);
-        const float wav_b = WteTable::lookup(wte_.frames_, wte_morph, v.ph_b);
-        v.prev_wav_a = wav_a; // FM lookback cache (next sample's modulator)
-        v.prev_wav_b = wav_b;
+        // Each of the N unison phasors reads the 16x256 EDITOR wavetable
+        // (wte_.frames_) at its own phase and the SHARED morph position
+        // wte_morph (driven by the internal wave-LFO 1, computed above):
+        // bilinear crossfade of the two adjacent frames (by the fractional part
+        // of wte_morph) and the two adjacent phase points (see WteTable::
+        // lookup). The per-osc detune (w0_u[ui], the unison spread) provides the
+        // width; the LFO provides the timbre movement across the whole table.
+        // The N samples are SUMMED and NORMALIZED by N (the unison's average),
+        // so the voice level is independent of N (no +6 dB climb as N grows —
+        // the post-stage soft-clip never sees a bigger peak from more oscs).
+        float unison_sum = 0.f;
+        for (uint8_t ui = 0; ui < N; ui++)
+          unison_sum += WteTable::lookup(wte_.frames_, wte_morph, v.ph[ui]);
+        const float unison_avg = unison_sum * (1.f / (float)N);
 
         // ---- Accumulate the common-post-stage inputs (per-voice Breath lvl) --
         // PER-VOICE ENVELOPE: each voice is gated by its OWN A-H-R envelope
@@ -592,10 +564,12 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
         // and lvl=1.0 (static, regression-safe).
         const float lvl = breath_active ? v.breath_dev : 1.f;
         const float lvl_c = (lvl < 0.f) ? 0.f : (lvl > 2.f) ? 2.f : lvl;
-        sum_main += (wav_a * lvl_c + wav_b * lvl_c) * eg;
-        sum_ring += (wav_a * wav_b) * eg;
-        // (The shared sub-bass anchor bookkeeping -- anchor_w_num += eg*vw0 and
+        // The voice's unison AVERAGE (level-independent of N) feeds the common
+        // post-stage, gated by the per-voice A-H-R envelope and Breath level.
+        // (The ring-mod sum_ring accumulation is GONE with the dual-phasor A/B;
+        //  the shared sub-bass anchor bookkeeping -- anchor_w_num += eg*vw0 and
         //  sub_env_focus = max(eg) -- is GONE with the SUB1/SUB2 sub voices.)
+        sum_main += unison_avg * lvl_c * eg;
       }
     }
 
@@ -632,7 +606,10 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
     // internal wave-LFO 1 (wte_morph). PMORPH/PLEV are no-ops (superseded).)
     float mix  = kMixOsc * (sum_main * env_comp_);
     // RMOD: A*B ring-mod DERIVED voice (summed per-voice), MAIN-ducked.
-    const float ring_out = rmod_active ? (sum_ring * env_comp_) * p.ring_mix * p.main_level : 0.f;
+    // (The RMOD ring_out line is GONE with the dual-phasor A/B: the A*B ring-mod
+    //  needs the two independent A/B phasors, which no longer exist (the voice
+    //  is a UNISON of N identical oscillators, see the loop above). sum_main
+    //  carries each voice's unison AVERAGE, so `mix` is the plain unison sum.)
 
     // (The SHARED SUB BASS block -- SUB1 (f/2) + SUB2 (f/4) phasors, the
     //  env-weighted ANCHOR, the SUBB breath gain, and the Sub2Voice -- is
@@ -877,8 +854,12 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
     // MAIN ducks ONLY the A+B voice (y_filt, which now IS the editor wavetable)
     // and its RMOD byproduct (the RMOD is a DERIVED voice of A+B, so it sinks
     // with MAIN -- see the RMOD comment above).
-    const float raw = (y_filt * p.main_level
-                     + ring_out * kMixRing * p.main_level) * kOutDrive;
+    // (The RMOD ring_out branch -- ring_out * kMixRing * p.main_level -- is
+    //  GONE with the dual-phasor A/B: the A*B ring-mod needs the two independent
+    //  A/B phasors, which no longer exist (the voice is a UNISON of N identical
+    //  oscillators; see the loop above). The output is now just the unison
+    //  branch (y_filt through folder/saturator/SVF, level = MAIN).)
+    const float raw = (y_filt * p.main_level) * kOutDrive;
     out[0] = clip1m1f(fastertanh2f(kOutSat * raw));
   }
 }

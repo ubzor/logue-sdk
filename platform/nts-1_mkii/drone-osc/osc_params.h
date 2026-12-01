@@ -111,29 +111,18 @@ struct OscParamsData
   // to each voice's phasor increment, so the carrier "smears" into a dense
   // partial. At 0 (default) the jitter is off and the stock sound is unchanged.
   float jit_cycles;   // 0.f .. kJitMaxCycles, edit JIT (peak phase deviation)
-  // RMOD: A*B ring-mod derived voice (parallel, MAIN-ducked). The knob maps
-  // 0..1023 -> 0..1 (mix depth). The audio path computes (wav_a * wav_b) *
-  // ring_mix * main_level and adds it to the final mix (parallel branch: not
-  // in the A+B saturator chain, but ducked by MAIN like A+B itself). At 0
-  // (default) the ring-mod is off and the stock sound is unchanged.
-  float ring_mix;     // 0.f .. 1.f, edit RMOD (A*B ring-mod level)
-  // FM1/FM2 (FM_A/FM_B): phase modulation of A by B and vice versa. The knob
-  // stores the RAW normalized depth (0..1023 -> 0..1); the audio path maps it
-  // through the kFmCurveExp (quadratic) curve -> 0..kFmMaxCents (peak phase
-  // deviation, in cycles, before the 0.5 normalization). So the low end is a
-  // near-silent "breathing" and the sidebands open up smoothly near the top.
-  // At 0 (default) the FM is off and the stock sound is unchanged.
-  float fm_a;         // 0.f .. 1.f raw depth (curve in the audio path), edit FM1 (STATIC phase-FM on A by B)
-  float fm_b;         // 0.f .. 1.f raw depth (curve in the audio path), edit FM2 (STATIC phase-FM on B by A)
-  // RFM1/RFM2 (RFM_A/RFM_B): random-walk DEPTH on the FM index (the
-  // "откуда гулять" knob, like RDRV on SATU or RWAV on WAV1). The audio path
-  // adds (rw_[0].dev * rw_amt * rfm * kFmMaxCents) to the static fm_a/fm_b
-  // index, so the FM "breathes" with the random walk on top of the static
-  // sidebands. Gated by the shared RATE ceiling (rw_amt). At rfm=0 (default)
-  // the FM is purely static (no wandering); at fm=0 & rfm>0 & RATE>0 it is
-  // purely "breathing".
-  float rfm_a;        // 0.f .. 1.f, edit RFMA (random-walk depth on FM A)
-  float rfm_b;        // 0.f .. 1.f, edit RFMB (random-walk depth on FM B)
+  // RMOD / FM1 / FM2 / RFM1 / RFM2 (ring_mix / fm_a / fm_b / rfm_a / rfm_b)
+  // were REMOVED with the dual-phasor A/B architecture: the A*B ring-mod and
+  // the A<->B cross-FM needed TWO independent voices (A and B), but the voice
+  // is now a UNISON of N identical oscillators (unison_count, UNISON knob,
+  // idx 57) that differ only in detune phase. These fields are DEAD (kept for
+  // struct layout / the 58-param edit_value_ cache mirror); never read by the
+  // audio path any more.
+  float ring_mix;     // DEAD (removed: A*B ring-mod — the dual-phasor A/B is gone, see unison_count)
+  float fm_a;         // DEAD (removed: static cross-FM A by B — the dual-phasor A/B is gone, see unison_count)
+  float fm_b;         // DEAD (removed: static cross-FM B by A — the dual-phasor A/B is gone, see unison_count)
+  float rfm_a;        // DEAD (removed: random-walk depth on FM A index — FM_A is gone)
+  float rfm_b;        // DEAD (removed: random-walk depth on FM B index — FM_B is gone)
   // ---- FM modulator C: an INDEPENDENT oscillator that phase-FMs the (A+B)
   //  SUM (the drone carrier). Classic FM: C is the modulator, A+B the carrier.
   //  C is NOT heard by itself -- it only bends the sum's phase for vibrato /
@@ -192,6 +181,15 @@ struct OscParamsData
   // struct layout); they are never read by the audio path any more.
   float proc_morph;   // DEAD (superseded): the old PMORPH frame position (0..15)
   float proc_level;   // DEAD (superseded): the old PLEV editor-voice level (0..1)
+
+  // ---- UNISON cluster (replaces the fixed A/B dual-phasor) ------------------
+  // Number of unison oscillators per voice (N = 1..kUnisonMax = 6, UNISON
+  // knob, idx 57). All N phasors share the voice's base rate and the WTE
+  // wavetable read; their pitch spread is set by detune_cents (osc i sits at
+  // (i - (N-1)/2) * detune_cents, see unison_det_f_[] in osc.h / osc_mix.h).
+  // N = 1 = a single osc (the old A/B pair is gone). Default 2 (kUnisonDefRaw
+  // maps to N = 2, the "wide drone" factory sound).
+  uint8_t unison_count = 2U;
 
   // (GLIDE removed: no glide_raw field)
 
@@ -268,6 +266,7 @@ struct OscParamsData
       // vestigial (never read by the audio path).
       proc_morph   = 7.5f;   // vestigial (the live morph = Wave LFO 1)
       proc_level   = 1.f;    // vestigial (the live level = MAIN)
+       unison_count = 2U;     // default: 2-osc unison (the "wide drone" sound)
   }
 
   OscParamsData() { reset(); }

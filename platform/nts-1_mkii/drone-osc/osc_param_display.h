@@ -44,7 +44,7 @@ inline const char *Osc::getParameterStrValue(uint8_t id, int32_t value) const
       "W2FS", "W2FG",
       "WMXR", "WMXD", "WMXS", "WMXG",
       "FMCR", "FMCW", "FMCD", "FMST", "FMSA", "FMAM", "FCUT2",
-      "PMORPH", "PLEV"};
+      "PMORPH", "PLEV", "UNISON"};
   const bool is_param_sel = (id == PARAM_SEL || id == PARAM_SEL + 2U);
   const bool is_param_val = (id == PARAM_VAL || id == PARAM_VAL + 2U);
   if (is_param_sel)
@@ -389,6 +389,16 @@ inline const char *Osc::getParameterStrValue(uint8_t id, int32_t value) const
     // PMORPH: frame position 0..15 (the 16 editor frames). Show the frame
     // index (raw/1023 * 15, rounded) as a bare number "N".
     v = (int)(param_10bit_to_f32(raw) * 15.f + 0.5f);
+  else if (k == UNISON)
+    // UNISON: number of unison oscillators per voice (1..kUnisonMax = 6).
+    // Show the bare count (mirrors the UNISON case in osc_param_apply.h:
+    // N = 1 + int(raw/1023 * (kUnisonMax-1) + 0.5)).
+  {
+    int un = (int)(param_10bit_to_f32(raw) * (float)(kUnisonMax - 1U) + 0.5f) + 1;
+    if (un < 1) un = 1;
+    if (un > (int)kUnisonMax) un = (int)kUnisonMax;
+    v = un;
+  }
   else
     v = (int)((raw * 100) / kRawMax);
 

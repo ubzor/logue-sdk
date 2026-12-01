@@ -132,7 +132,7 @@
 	<!-- ================= TOP ROW: controls + keyboard/scope ================ -->
 	<div class="flex flex-row gap-2 top-row">
 		<!-- Left column: title + all global controls + theme switch -->
-		<div class="flex flex-col gap-2 shrink-0 w-72">
+		<div class="flex flex-col gap-2 shrink-0 w-68">
 			<div class="flex items-center gap-2">
 				<span
 					id="DroneIcon"

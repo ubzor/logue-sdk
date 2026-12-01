@@ -244,6 +244,17 @@
   // WAV1 (WAVE) is shown as the bank letter A..F. WAV2 (deprecated) shows 0.
   static constexpr float    kDetuneMaxCents = 10.f;  // sum-voice detune: +/-10 c
   static constexpr float    kSatuMax        = 3.f;   // 0..3.0 drive level
+  // ---- Unison cluster (replaces the old fixed A/B dual-phasor) -------------
+  // The voice is now a UNISON of N identical oscillators (N = 1..kUnisonMax,
+  // UNISON knob, idx 57). The N phasors share the voice's base rate and are
+  // spread by the DETUNE knob: osc i sits at (i - (N-1)/2) * DET cents around
+  // the base note (see the UNISON case in osc_param_apply.h and the synthesis
+  // loop in osc_mix.h). N = 1 = a single osc (the old A/B pair is gone: no
+  // more fixed A = +c/2 / B = -c/2 split, no ring-mod, no cross-FM). The
+  // per-osc detune factor is cached in K-rate (unison_det_f_[kUnisonMax]) and
+  // the per-osc phasor phases are randomized on noteOn (osc_lifecycle.h).
+  static constexpr uint8_t  kUnisonMax      = 6U;    // max oscillators per voice
+  static constexpr int32_t  kUnisonDefRaw   = 255;   // UNISON default raw (N = 2)
   static constexpr int32_t  kRawMid         = 511;   // raw 10-bit value == 0%
   static constexpr int32_t  kRawMax         = 1023;  // raw 10-bit value == 100%
 

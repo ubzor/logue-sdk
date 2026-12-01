@@ -40,12 +40,9 @@ inline void Osc::init(float *)
     {
       Voice &v = voice_[vi];
       v.w0 = 0.f;
-      v.ph_a = 0.f;
-      v.ph_b = 0.f;
-      v.prev_wav_a = 0.f; // FM lookback cache: start at 0 (first sample is a no-op)
-      v.prev_wav_b = 0.f;
-      v.fm_smooth_a = 0.f; // phase-FM index LPF state (no FM on the first sample)
-      v.fm_smooth_b = 0.f;
+      for (uint8_t ui = 0; ui < kUnisonMax; ui++)
+        v.ph[ui] = 0.f; // unison phasors: start at 0 (idle voice is silent)
+      v.unison_count = 0U; // idle (set from params_ on noteOn)
       v.breath_dev = 1.f;
       v.breath_target = 1.f;
       v.note = 0;
@@ -64,7 +61,7 @@ inline void Osc::init(float *)
     // PARAM SEL / PARAM VAL display agree on startup (the header's "init"
     // value of PARAM_VAL already matches edit_value_[0], but this keeps the
     // two in sync if either side is edited independently later). This also
-    // recomputes det_f_a_/det_f_b_ (DETUNE).
+    // recomputes the unison detune factors (DETUNE / UNISON).
     select_ = 0;
     for (uint8_t i = 0; i < kEditParamCount; i++)
       apply_edit_param(kEditParamFirst + i, edit_value_[i]);
@@ -145,8 +142,9 @@ inline void Osc::reset()
     for (uint8_t vi = 0; vi < kVoiceCount; vi++)
     {
       Voice &v = voice_[vi];
-      v.ph_a = 0.f;
-      v.ph_b = 0.f;
+      for (uint8_t ui = 0; ui < kUnisonMax; ui++)
+        v.ph[ui] = 0.f; // unison phasors: zero on stop
+      v.unison_count = 0U;
       v.breath_dev = 1.f;
       v.breath_target = 1.f;
       v.active = false;
@@ -196,33 +194,32 @@ inline void Osc::reset()
     v.gen = ++gen_counter_; // monotonically increasing (steal ordering)
     v.w0 = w0;
     // (glide removed: no glide_to / glide_from / glide_dist / glide_active)
-    // ---- Polyphonic-cluster DISCORD-avoidance (random phases + detune jitter) ----
-    // (1) RANDOM PHASES (GRIMM analog: va_begin sets ph[1]=ph[0]+0x40000000, and
-    //     SUPERSAW's saws start at random phases via xorshift32). Starting every
-    //     voice at ph=0 makes all voices' A/B phasors PHASE-LOCKED, so their
-    //     DETUNE beats (A−B, ~0.8-1 Hz per voice) add COHERENTLY when 2+ notes
-    //     are held -> a harsh low-frequency "howl" (~16-19 Hz = A2−B1 / B2−A1).
-    //     Random per-voice phases de-correlate the beats (they still exist per
-    //     voice, but no longer sum coherently across voices).
-    // (2) PER-VOICE DETUNE JITTER (GRIMM analog: SUPERSAW spreads 7 saws by
-    //     DETUNE; the spread smears the beat spectrum). A fixed random ±2-cent
-    //     offset (drawn once, stored in v.det_jitter_cents / _factor) shifts BOTH
-    //     A and B of this voice in OPPOSITE directions (GRIMM-style asymmetry),
-    //     so its A−B SPREAD = DETU + walk + 2*jitter (asymmetric, per-voice).
-    //     This de-correlates the inter-voice beat spectra MUCH more strongly
-    //     than a common offset: with 2-3 notes the A2−B1 / B2−A1 differences
-    //     (the ~16-19 Hz "howl") are now spread by up to 8 cents per voice-pair
-    //     (~2.9 Hz at 440 Hz), so the howl is SMOOTHED across a band. The mono
-    //     timbre (1 note) is unchanged (jitter=0..4c on A/B is inaudible; the
-    //     A−B spread stays within DETU+walk+8c, which reads as a slightly
-    //     thicker drone).
-    v.ph_a = osc_white(); // random [0,1)
-    v.ph_b = v.ph_a + 0.25f; // +1/4 cycle (GRIMM's ph[1]=ph[0]+0x40000000)
-    if (v.ph_b >= 1.f) v.ph_b -= 1.f; // wrap
-    v.prev_wav_a = 0.f;
-    v.prev_wav_b = 0.f;
-    v.fm_smooth_a = 0.f;
-    v.fm_smooth_b = 0.f;
+    // ---- UNISON: cache this voice's oscillator count + RANDOM PHASES ---------
+    // The voice is a UNISON of N identical oscillators (N = params_.unison_count,
+    // 1..kUnisonMax, UNISON knob). Cache N on the voice so the audio path can
+    // iterate 0..N-1 without re-reading params_ every sample. (The old fixed
+    // A/B dual-phasor + its cross-FM / ring-mod state is gone.)
+    v.unison_count = params_.unison_count;
+    if (v.unison_count < 1U) v.unison_count = 1U;
+    if (v.unison_count > kUnisonMax) v.unison_count = kUnisonMax;
+    // (1) RANDOM PER-OSC PHASES: every oscillator of the unison starts at its
+    //     OWN random phase (osc_white() in [0,1)). Starting all N phasors at 0
+    //     would make them PHASE-LOCKED and in-phase (a single comb-tooth at
+    //     DETU=0); the random phases de-correlate them so the unison "spreads"
+    //     even at DETU=0 (the inter-osc beats are what make it a chorus, not a
+    //     single osc). This is the GRIMM/SUPERSAW analog (saws start at random
+    //     phases) carried over to the unison.
+    // (2) The inter-osc SPREAD itself comes from the static unison detune
+    //     (unison_det_f_[i] = (i-(N-1)/2)*DETU, K-rate) + the shared random-walk
+    //     detune (rw_dev_cents, shifts the whole cluster). No per-voice detune
+    //     jitter is drawn any more (the old GRIMM-style A/B asymmetric jitter
+    //     was tied to the two-phasor model).
+    for (uint8_t ui = 0; ui < kUnisonMax; ui++)
+    {
+      float w = osc_white(); // [-1, 1)
+      if (w < 0.f) w += 1.f; // fold to [0, 1) (no libm fabs needed)
+      v.ph[ui] = w;
+    }
     v.breath_dev = 1.f;     // per-voice breath: start at neutral level (1.0)
     v.breath_target = 1.f;  // will be set by the rotating-focus on the first tick
     // (The old shared sub bass -- sub_ph / sub_ph2 / Sub2Voice -- is GONE with
