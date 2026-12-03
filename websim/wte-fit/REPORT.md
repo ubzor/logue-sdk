@@ -1163,3 +1163,131 @@ On 00 the baseline error is tiny (0.0043) so 5%·rmsErr = 2.2e-4 — BELOW the
 INSIDE the stage-0 budget by construction; the other six drops cost ≤ 9.3e-4
 and sit under their own 5%·rmsErr tolerances (counted "same"). No frame
 regressed outside the minimality budget.
+
+## 15. Stage 1 — the 8-voice mechanism: wire v3 + 8 source slots (full-stack, 2026-12-03)
+
+Stage 0 made recipes use the FEWEST voices they need; stage 1 widens the
+mechanism to at most EIGHT voices everywhere, including the device. Fitter
+k=1..8 and the variable-voice UI are stage 2 (next); this package changes no
+fit quality and no UI — it is pure mechanism.
+
+### 15.1 Wire v3 layout
+
+```
+per wave (16): combine(3) | invert(1) | mirror(1)
+  src_count(4)                        # v3: packed, 0..8 — REPLACES the per-slot
+                                      # 1-bit enabled flag (16 bits/wave-set -> 4)
+  per ENABLED source (0..count-1):    # type(5) h(8) p(8) g(8) b(8)
+      psr_count(3) + per-warp type(4) enabled(1) mask(16) + q12/param
+  out_count(4) + per-warp (same warp encoding)
+```
+
+- magic `57 54 03`, version byte 0x03; the decoder rejects v1/v2 (checked
+  twice, as before). GUL re-captured: 214 B -> **230 B** (+16 pre-deflate
+  bits = 16 waves x +3 bits; deflate keeps the growth to 16 B).
+- **4-bit count, not the planned 3-bit (1..8)**: a 3-bit field cannot encode
+  an EMPTY wave (all sources disabled — representable in v2, renders
+  silence). 4 bits give 0..8 directly; the cost is 16 pre-deflate bits
+  (~16 B post-deflate on GUL). Deviation from the plan, noted here.
+- **Packing invariant**: enabled sources must occupy slots 0..count-1. The
+  C++ encoder REFUSES a gapped layout (`return 0`) and the TS encoder THROWS
+  — a gapped doc would otherwise decode as a different document.
+- The decoder fills slots count..7 with the disabled defaults (psr_cnt=0);
+  the renderers already skip disabled slots, so rendering is unchanged for
+  <=4-voice docs (bit-identical on the GUL — the round-trip gates prove it).
+
+### 15.2 C++ (device + sim)
+
+- `osc_wte_doc.h`: `WTE_SOURCES_PER_WAVE 4 -> 8`; `kGulRecipe` rows extended
+  with 4 zero slots (`{0U, 0.f, 0.f}` x4 — `wte_default_wave` sets
+  `enabled = gain > 0`, so the GUL's 3-4 real sources stay a packed prefix
+  and the logical doc is unchanged). `WTEWaveDoc`/`WTEDoc` grow 4 -> 8
+  slots; every consumer is constant-driven (`render_wave`'s
+  `srcVals[WTE_SOURCES_PER_WAVE]` + skip-disabled loop, `combine_sources`
+  already generic over count) — no other C++ change.
+- `osc_wte_wire.h`: v3 encoder/decoder (see 15.1).
+
+### 15.3 TS (web encoder)
+
+- `wte_compress.ts`: `WTE_WIRE_VERSION = 3`, `MAX_SOURCES_PER_WAVE = 8`; the
+  source loop is now GENERIC over the actual `sources` array (count =
+  enabled prefix, throw on a gap) instead of the fixed 4 — so stage 2's
+  8-slot model needs no encoder change. Compact buffer 8192 -> 20480 to
+  mirror `WTE_WIRE_COMPACT_MAX` (it was smaller than the C++ cap since v2;
+  an 8-voice worst-case doc is up to ~30 KB pre-deflate and overflows the
+  20480 cap the same way the C++ encoder would — by design, the cap bounds
+  the device buffer).
+- `types.ts` (`SOURCES_PER_WAVE = 4`) is the EDITOR MODEL — it stays 4 until
+  stage 2 adds the variable-voice UI; the wire layer is already 8-capable.
+
+### 15.4 Fitter contract: sources are always PACKED
+
+`prune_sources` (stage 0) disables a middle source whenever it is removable,
+so a `RenderCfg` can hold a gapped layout ([on, off, on, on]). The v3 wire
+cannot carry that. Fix: `RenderCfg::packed()` (mech.rs) — move the enabled
+sources (with their per-source warp stacks) to the front, preserving
+relative order — and `wave_config_from_render` serializes `cfg.packed()`.
+The rendered frame is bit-identical (renderers skip disabled slots; the
+enabled order — hence the combine order — is unchanged), and metrics are
+computed before the cosmetic repack. The current corpus has no GAPS (0/64),
+so the enabled prefix is unchanged on every frame. One cosmetic effect:
+`packed()` builds from `RenderCfg::empty()`, so the TRAILING DISABLED slots
+come back with default params (Sine h=1 g=1) instead of the stale
+pre-prune values they carried in stage 0's output — 2/64 frames (20, 28)
+show exactly this diff and nothing else; rmsErr is bit-identical there
+(disabled slots are skipped in render AND in the wire — only enabled
+sources are encoded), and defaults-on-empty-slots is the more correct
+semantics for stage 2's variable-voice UI. Verified: corpus fast 64 vs the
+stage-0 baseline = 64 same / 0 regressed, enabled configs bit-identical
+on all 64.
+`three_way.py build_packet` now ASSERTS the packed invariant loudly (a
+contract violation must fail, not silently decode as a different doc).
+
+### 15.5 Harness
+
+- `make_packet.py`: v3 header + packed count. **Bug caught by the new c.5
+  sweep recipes**: the bit-write loop still iterated `range(4)` after the
+  v2->v3 edit, so an sc=8 doc announced 8 sources but wrote 4 records —
+  `wte_wire_decode` failed (bitstream overflow) on all six 5/6/8-voice
+  recipes while every <=4-voice recipe passed. Fixed to write exactly `sc`
+  records (and the dequant list now carries `sc` sources — `renderWave`
+  iterates the actual length, so the JS golden handles 8 voices too).
+- `three_way.py`: v3 `build_packet` (count field, packed-assert, no bits for
+  trailing slots).
+
+### 15.6 Gates
+
+| gate | result |
+|---|---|
+| ARM unit (docker make) | builds (WTEDoc 4->8 slots) |
+| drone-chain wasm (make wasm) | builds + synced |
+| wte-wire suite | **ALL PASS** — GUL fixture re-captured (230 B), B.1/B.5/B.7/B.8/B.9 unchanged, **B.10 k=8** (slots 4..7: type/h/p/g/b + per-source warps) 1.4e-4, **B.10b k=5** 1.2e-4 |
+| sweep (3-way, v3) | **425 = 418 PASS / 7 RESIDUAL (documented caps) / 0 FAIL**; +6 c.5 multi-voice recipes (5/6/8 x Sum/Max, per-source warps on slots 4 and 7) |
+| three-way selfcheck | PASS — rust<->js 8.6e-16; C++ 1.645e-4; the cpp-vs-js(WIRE) row now goes through v3 packets |
+| mirror (rust<->js render) | 1.1e-14 PASS |
+| cargo | 16/16 |
+| svelte-check | 0 err / 3 pre-existing warn |
+| corpus fast 64 vs stage-0 baseline | **64 same / 0 regressed** (mean 0.1018 -> 0.1018); enabled configs bit-identical on all 64; 2 frames (20, 28) differ only in trailing *disabled* slot params (stale prune residue -> defaults, cosmetic — see 15.4) |
+| wtefit wasm | regenerated; Node<->native recipe bit-identical (00, k=2), metrics 1 ulp — `packed()` is inert on the gap-free corpus |
+| headless smoke | page boots (GUL v3 packet accepted by the new engine — 0 console errors), 00 k=2 fit.json loads, 4 src-cards / 2 on, «пол 0.3%» |
+
+B.10b trap (documented): the first version used Exponent **Power 0.5** on a
+5-voice Sum. At the wave's shallowest zero crossing the pre-warp value sits
+at v ~ 1.9e-4, and the sine-LUT error (~3e-5 absolute on the summed sources)
+is amplified by d(sqrt(v))/dv = 1/(2 sqrt(v)) into ~1.1e-3 > FLOAT_TOL.
+Same residual class as the sweep's documented LUT-amplified Exponent/FM caps
+(intrinsic: JS golden uses exact sin, the device LUT is a do-not-touch
+approximation) — NOT a wire bug (the same config without the output warp
+round-trips at 7.96e-5). B.10b uses Power 2 (derivative 0 at the crossing;
+same warp family, non-default param, no amplification).
+
+### 15.7 What stage 2 gets
+
+The wire, the doc struct, both renderers, the encoder and the fitter
+contract all accept 8 voices now. Stage 2: fitter skeleton k=1..8 (slots
+5..8 gated on the skeleton residual, beam product <= 16), `RenderCfg`
+8 slots, the TS model 4 -> variable 1..8, and the variable-voice UI in the
+Wavetable tab + Import Wave local editor (add/remove on the existing
+SourceEdit rows). The cosine-comb frames (6042_07-class, 12-14 live
+cosines) are the main expected beneficiaries: 4 sources can carry only 4
+of them.

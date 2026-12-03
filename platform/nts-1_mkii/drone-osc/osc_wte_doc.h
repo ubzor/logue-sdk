@@ -28,8 +28,10 @@
 
 // Number of waves (morph frames) in the document.
 static constexpr uint8_t WTE_WAVE_COUNT = 16U;
-// Number of source slots per wave.
-static constexpr uint8_t WTE_SOURCES_PER_WAVE = 4U;
+// Number of source slots per wave. 8 voices (v3 wire carries an explicit
+// packed source count; the doc keeps the per-slot enabled flags, so a
+// 4-voice GUL frame is simply 4 enabled + 4 disabled slots).
+static constexpr uint8_t WTE_SOURCES_PER_WAVE = 8U;
 // The 30 usable source shapes (index == type id, order matches types.ts).
 static constexpr uint8_t WTE_SOURCE_COUNT = 30U;
 // The 15 warp types (index == type id, order matches types.ts).
@@ -272,37 +274,37 @@ struct WteDefaultSrc
 // distinct timbres across the morph.
 static const WteDefaultSrc kGulRecipe[WTE_WAVE_COUNT][WTE_SOURCES_PER_WAVE] = {
   // 0: deep throb -- fat f/4 + f/2, quiet bell h2 sparkle
-  {{0U, 0.25f, 1.80f}, {1U, 0.50f, 1.05f}, {7U, 2.00f, 0.15f}, {0U, 0.f, 0.f}},
+  {{0U, 0.25f, 1.80f}, {1U, 0.50f, 1.05f}, {7U, 2.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 1: breathing bass -- fat f/4, FM wobble f/2, sine h3 shimmer
-  {{0U, 0.25f, 1.65f}, {12U, 0.50f, 0.75f}, {0U, 3.00f, 0.15f}, {0U, 0.f, 0.f}},
+  {{0U, 0.25f, 1.65f}, {12U, 0.50f, 0.75f}, {0U, 3.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 2: rounded moog-ish -- triangle f/2 + parabola h1, fat f/4, sine h2
-  {{1U, 0.50f, 0.90f}, {6U, 1.00f, 0.40f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.15f}},
+  {{1U, 0.50f, 0.90f}, {6U, 1.00f, 0.40f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 3: asymmetric growl -- half-sine f/2, fat f/4, sine h2, sine h4 pinch
-  {{5U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.20f}, {0U, 4.00f, 0.10f}},
+  {{5U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.20f}, {0U, 4.00f, 0.10f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 4: square-ish drone -- pulse f/2, fat f/4, sine h3
-  {{4U, 0.50f, 0.65f}, {0U, 0.25f, 1.50f}, {0U, 3.00f, 0.15f}, {0U, 0.f, 0.f}},
+  {{4U, 0.50f, 0.65f}, {0U, 0.25f, 1.50f}, {0U, 3.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 5: organ drone -- fat f/4, organ h1 (built-in h2/h3), FM f/2
-  {{0U, 0.25f, 1.50f}, {26U, 1.00f, 0.50f}, {12U, 0.50f, 0.55f}, {0U, 0.f, 0.f}},
+  {{0U, 0.25f, 1.50f}, {26U, 1.00f, 0.50f}, {12U, 0.50f, 0.55f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 6: squared-sine mid-low -- sine^2 f/2, fat f/4, sine h2
-  {{11U, 0.50f, 0.85f}, {0U, 0.25f, 1.30f}, {0U, 2.00f, 0.20f}, {0U, 0.f, 0.f}},
+  {{11U, 0.50f, 0.85f}, {0U, 0.25f, 1.30f}, {0U, 2.00f, 0.20f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 7: ringing low -- triangle f/2, fat f/4, ring sine h2
-  {{1U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {29U, 2.00f, 0.20f}, {0U, 0.f, 0.f}},
+  {{1U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {29U, 2.00f, 0.20f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 8: CLASSIC GUL (resting) -- fat f/4 + f/2 + fundamental + breathing h2
-  {{0U, 0.25f, 1.50f}, {0U, 0.50f, 1.05f}, {0U, 1.00f, 0.50f}, {12U, 2.00f, 0.20f}},
+  {{0U, 0.25f, 1.50f}, {0U, 0.50f, 1.05f}, {0U, 1.00f, 0.50f}, {12U, 2.00f, 0.20f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 9: stepped drone -- stairs f/2, fat f/4, bell h2
-  {{10U, 0.50f, 0.75f}, {0U, 0.25f, 1.40f}, {7U, 2.00f, 0.15f}, {0U, 0.f, 0.f}},
+  {{10U, 0.50f, 0.75f}, {0U, 0.25f, 1.40f}, {7U, 2.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 10: trapezoid hum -- trap f/2, fat f/4, sine h3
-  {{9U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 3.00f, 0.15f}, {0U, 0.f, 0.f}},
+  {{9U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 3.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 11: smooth S -- s-curve f/2, fat f/4, sine h2
-  {{8U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.18f}, {0U, 0.f, 0.f}},
+  {{8U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.18f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 12: saw hint -- sync saw f/2 (buzz), fat f/4, sine h4
-  {{27U, 0.50f, 0.55f}, {0U, 0.25f, 1.50f}, {0U, 4.00f, 0.12f}, {0U, 0.f, 0.f}},
+  {{27U, 0.50f, 0.55f}, {0U, 0.25f, 1.50f}, {0U, 4.00f, 0.12f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 13: bumpy low -- two bumps f/2, fat f/4, bell h3
-  {{21U, 0.50f, 0.75f}, {0U, 0.25f, 1.40f}, {7U, 3.00f, 0.15f}, {0U, 0.f, 0.f}},
+  {{21U, 0.50f, 0.75f}, {0U, 0.25f, 1.40f}, {7U, 3.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 14: pinched -- pinch f/2, fat f/4, sine h2
-  {{23U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.18f}, {0U, 0.f, 0.f}},
+  {{23U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {0U, 2.00f, 0.18f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
   // 15: asymmetric close (mirror of 3) -- triangle f/2, fat f/4, FM h3
-  {{1U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {12U, 3.00f, 0.15f}, {0U, 0.f, 0.f}},
+  {{1U, 0.50f, 0.85f}, {0U, 0.25f, 1.35f}, {12U, 3.00f, 0.15f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}, {0U, 0.f, 0.f}},
 };
 
 // Per-frame normalizer (sum of the enabled source gains) so the table is

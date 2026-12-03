@@ -669,6 +669,10 @@ pub fn cos_rival_diagnosis(
 // ---------------------------------------------------------------------------
 
 pub fn wave_config_from_render(cfg: &RenderCfg, name: &str) -> WaveConfig {
+    // v3 wire invariant: emit the PACKED layout (enabled sources in slots
+    // 0..k-1). prune_sources may leave a gap; `packed()` normalizes without
+    // changing the rendered frame.
+    let cfg = cfg.packed();
     let mut id = 0usize;
     let mut next_id = || {
         id += 1;

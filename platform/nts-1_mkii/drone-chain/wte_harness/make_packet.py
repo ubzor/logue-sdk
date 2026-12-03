@@ -38,13 +38,14 @@ Two modes:
      (render.ts makeWavetable) in sweep.py.
 
 Packet layout (osc_wte_wire.h):
-    [ magic 3 B 0x57 0x54 0x02 ][ version 1 B = 2 ][ flags 1 B bit0=deflate ]
+    [ magic 3 B 0x57 0x54 0x03 ][ version 1 B = 3 ][ flags 1 B bit0=deflate ]
     [ crc32 4 B LE of the COMPACT stream ][ raw_len 2 B LE ] [ raw-deflate(compact) ]
 
 Compact bitstream (MSB-first): per wave x16:
     combine 3 b, invert 1 b, mirror 1 b;
-    per source x4: enabled 1 b, if enabled: type 5 b, q8 harmonic/phase/gain/bias;
-                   psr_cnt 3 b (+ per-warp: type 4, enabled 1, mask 16 (v2), 12 b/param);
+    src_count 4 b (v3: packed 0..8, enabled sources in slots 0..n-1);
+    per enabled source: type 5 b, q8 harmonic/phase/gain/bias;
+                   psr_cnt 3 b (+ per-warp: type 4, enabled 1, mask 16, 12 b/param);
     out_cnt 4 b (+ same warp encoding).
 
 Quantization (must mirror osc_wte_wire.h / wte_compress.ts):
@@ -320,70 +321,67 @@ def encode_recipe(recipe: dict):
     sources = recipe.get('sources', []) or []
     out_warps = recipe.get('out', []) or []
     dq_sources = []
-    for s in range(4):
-        src = sources[s] if s < len(sources) else None
-        if src:
-            w.put(1, 1)
-            w.put(source_type_idx(src['type']), 5)  # 5-bit SOURCE type
-            qh = q8_harmonic(float(src.get('h', 1.0)))
-            qp = q8_phase(float(src.get('p', 0.0)))
-            qg = q8_gain(float(src.get('g', 1.0)))
-            qb = q8_bias(float(src.get('b', 0.0)))
-            w.put(qh, 8); w.put(qp, 8); w.put(qg, 8); w.put(qb, 8)
-            warps = src.get('warps', []) or []
-            pc = min(len(warps), 7)  # 3-bit field (the TS encoder warns+clamps)
-            w.put(pc, 3)
-            dq_warps = []
-            for k in range(pc):
-                warp = warps[k]
-                wtype = warp.get('type', 'Wavefold')
-                type_idx = warp_type_idx(wtype)
-                enabled = bool(warp.get('enabled', True))
-                # re-derive the q12 values to build the dequant (same math
-                # as write_warp, without touching the bit stream twice):
-                q12_vals = {}
-                for i, spec in enumerate(WARP_PARAMS.get(WARP_TYPE_ORDER[type_idx], [])):
-                    val = wire_param_value(WARP_TYPE_ORDER[type_idx], spec,
-                                           warp.get('params', {}) or {})
-                    df = wire_param_value(WARP_TYPE_ORDER[type_idx], spec, {})
-                    lo, hi = wte_param_range(WARP_TYPE_ORDER[type_idx], i)
-                    if q12_param(val, lo, hi) != q12_param(df, lo, hi):
-                        q12_vals[spec[0]] = q12_param(val, lo, hi)
-                # mode/window at default arrive as the STRING in the config
-                # (the renderer's WARP_FNS read the string; the wire carried
-                # the index, dequant == the exact index, so the name maps
-                # back 1:1):
-                dwp = dequant_warp_params(WARP_TYPE_ORDER[type_idx], q12_vals)
-                if WARP_TYPE_ORDER[type_idx] in ('Waveshape', 'CZ Reso'):
-                    for key in ('Mode', 'Window'):
-                        if key in dwp and isinstance(dwp[key], float):
-                            lst = WAVESHAPE_MODES if key == 'Mode' else CZ_WINDOWS
-                            dwp[key] = lst[int(math.floor(dwp[key] + 0.5)) % len(lst)]
-                dq_warps.append({
-                    'id': f'w_{s}_{k}',
-                    'type': WARP_TYPE_ORDER[type_idx],
-                    'enabled': enabled,
-                    'params': dwp,
-                })
-                write_warp(w, warp)
-            for k in range(len(warps), 7):
-                pass  # psr_cnt carries pc only; no padding bits
-            dq_sources.append({
-                'enabled': True,
-                'type': src['type'],
-                'harmonic': qh * (16.0 / 255.0),
-                'phase': qp / 255.0,
-                'gain': qg * (2.0 / 255.0),
-                'bias': (qb - 127.5) * (2.0 / 255.0),
-                'warps': dq_warps,
+    # v3: packed source count — the recipe's sources are all enabled and
+    # occupy slots 0..sc-1 (4-bit field, 0..8).
+    sc = min(len(sources), 8)
+    w.put(sc, 4)
+    # v3: write exactly sc ENABLED source records (the C++ decoder fills the
+    # remaining slots with disabled defaults). The dequant list carries the
+    # same sc sources — renderWave/render the JS golden iterate the actual
+    # length, so a 5/6/8-voice doc round-trips end to end.
+    for s in range(sc):
+        src = sources[s]
+        w.put(source_type_idx(src['type']), 5)  # 5-bit SOURCE type
+        qh = q8_harmonic(float(src.get('h', 1.0)))
+        qp = q8_phase(float(src.get('p', 0.0)))
+        qg = q8_gain(float(src.get('g', 1.0)))
+        qb = q8_bias(float(src.get('b', 0.0)))
+        w.put(qh, 8); w.put(qp, 8); w.put(qg, 8); w.put(qb, 8)
+        warps = src.get('warps', []) or []
+        pc = min(len(warps), 7)  # 3-bit field (the TS encoder warns+clamps)
+        w.put(pc, 3)
+        dq_warps = []
+        for k in range(pc):
+            warp = warps[k]
+            wtype = warp.get('type', 'Wavefold')
+            type_idx = warp_type_idx(wtype)
+            enabled = bool(warp.get('enabled', True))
+            # re-derive the q12 values to build the dequant (same math
+            # as write_warp, without touching the bit stream twice):
+            q12_vals = {}
+            for i, spec in enumerate(WARP_PARAMS.get(WARP_TYPE_ORDER[type_idx], [])):
+                val = wire_param_value(WARP_TYPE_ORDER[type_idx], spec,
+                                       warp.get('params', {}) or {})
+                df = wire_param_value(WARP_TYPE_ORDER[type_idx], spec, {})
+                lo, hi = wte_param_range(WARP_TYPE_ORDER[type_idx], i)
+                if q12_param(val, lo, hi) != q12_param(df, lo, hi):
+                    q12_vals[spec[0]] = q12_param(val, lo, hi)
+            # mode/window at default arrive as the STRING in the config
+            # (the renderer's WARP_FNS read the string; the wire carried
+            # the index, dequant == the exact index, so the name maps
+            # back 1:1):
+            dwp = dequant_warp_params(WARP_TYPE_ORDER[type_idx], q12_vals)
+            if WARP_TYPE_ORDER[type_idx] in ('Waveshape', 'CZ Reso'):
+                for key in ('Mode', 'Window'):
+                    if key in dwp and isinstance(dwp[key], float):
+                        lst = WAVESHAPE_MODES if key == 'Mode' else CZ_WINDOWS
+                        dwp[key] = lst[int(math.floor(dwp[key] + 0.5)) % len(lst)]
+            dq_warps.append({
+                'id': f'w_{s}_{k}',
+                'type': WARP_TYPE_ORDER[type_idx],
+                'enabled': enabled,
+                'params': dwp,
             })
-        else:
-            w.put(0, 1)
-            w.put(0, 3)  # psr_cnt = 0
-            dq_sources.append({
-                'enabled': False, 'type': 'Sine', 'harmonic': 1.0,
-                'phase': 0.0, 'gain': 1.0, 'bias': 0.0, 'warps': [],
-            })
+            write_warp(w, warp)
+        dq_sources.append({
+            'enabled': True,
+            'type': src['type'],
+            'harmonic': qh * (16.0 / 255.0),
+            'phase': qp / 255.0,
+            'gain': qg * (2.0 / 255.0),
+            'bias': (qb - 127.5) * (2.0 / 255.0),
+            'warps': dq_warps,
+        })
 
     # JS renderWave reads perSourceWarp[s] (the warp LIST for slot s); the
     # wire encodes it per slot too, so dequant the same way.
@@ -448,9 +446,7 @@ def encode_recipe(recipe: dict):
         w.put(combine_idx('Sum'), 3)
         w.put(0, 1)  # invert
         w.put(0, 1)  # mirror
-        for s in range(4):
-            w.put(0, 1)  # disabled
-            w.put(0, 3)  # psr_cnt
+        w.put(0, 4)  # v3: src_count = 0
         w.put(0, 4)  # out_cnt
     dequant_waves = [dq_wave] + [empty_wave() for _ in range(15)]
     return w.to_bytes(), dequant_waves
@@ -463,7 +459,7 @@ def make_packet_from_recipe(recipe: dict):
         level=6, method=zlib.DEFLATED, wbits=-15  # raw deflate, like pako
     )
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x02, 2, 1])
+    hdr = bytes([0x57, 0x54, 0x03, 3, 1])  # v3
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp, compact, dq
 
@@ -479,16 +475,14 @@ def encode_compact_default():
         w.put(0, 3)  # combine = Sum
         w.put(0, 1)  # invert
         w.put(0, 1)  # mirror
-        for src in range(4):
-            if frame == 0 and src == 0:
-                w.put(1, 1)  # enabled
-                w.put(source_type_idx('Sine'), 5)  # type = Sine
-                w.put(q8_harmonic(1.0), 8)
-                w.put(q8_phase(0.0), 8)
-                w.put(q8_gain(1.0), 8)
-                w.put(q8_bias(0.0), 8)
-            else:
-                w.put(0, 1)  # disabled
+        # v3: packed source count (1 for frame 0, else 0)
+        w.put(1 if frame == 0 else 0, 4)
+        if frame == 0:
+            w.put(source_type_idx('Sine'), 5)  # type = Sine
+            w.put(q8_harmonic(1.0), 8)
+            w.put(q8_phase(0.0), 8)
+            w.put(q8_gain(1.0), 8)
+            w.put(q8_bias(0.0), 8)
             w.put(0, 3)  # psr_cnt = 0
         w.put(0, 4)  # out_cnt = 0
     return w.to_bytes()
@@ -501,7 +495,7 @@ def make_packet():
         level=6, method=zlib.DEFLATED, wbits=-15  # raw deflate, like pako
     )
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x02, 2, 1])
+    hdr = bytes([0x57, 0x54, 0x03, 3, 1])  # v3
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp, compact
 

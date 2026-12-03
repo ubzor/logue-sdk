@@ -24,9 +24,11 @@
  *
  *  PACKET LAYOUT
  *      [ magic 3 B ][ version 1 B ][ flags 1 B ][ crc32 4 B LE ][ raw_len 2 B LE ][ deflate(compact) N B ]
- *    magic   = 0x57 0x54 0x02 ('W','T',WTE_WIRE_VERSION)
- *    version = WTE_WIRE_VERSION (decoder rejects anything else; v2 = 16-bit
- *              warp param mask + WTE_MAX_WARP_PARAMS 16, see the version note)
+ *    magic   = 0x57 0x54 0x03 ('W','T',WTE_WIRE_VERSION)
+ *    version = WTE_WIRE_VERSION (decoder rejects anything else; v3 = 8 source
+ *              slots with an explicit 4-bit packed source count per wave —
+ *              v2's per-slot enabled bit is gone; v2 = 16-bit warp param
+ *              mask + WTE_MAX_WARP_PARAMS 16, see the version note)
  *    flags   = bit0: payload is raw-deflate (1). Reserved for a future
  *              "catalog of N docs" bit.
  *    crc32   = CRC-32 (IEEE) of the compact (post-inflate) stream. Checked
@@ -63,9 +65,13 @@ namespace wte_wire
 
 // Packet format version (also in the 3-byte magic). Bump on layout change.
 // v2 (2026-12-03): warp param mask widened 9 -> 16 bits and
-// WTE_MAX_WARP_PARAMS 9 -> 16 (Additive Ultra, 16 params). v1 packets are
-// REJECTED by the decoder (the version byte is checked twice).
-inline constexpr uint8_t WTE_WIRE_VERSION = 2U;
+// WTE_MAX_WARP_PARAMS 9 -> 16 (Additive Ultra, 16 params).
+// v3 (2026-12-03): 8 source slots. The per-slot 1-bit enabled flag is
+// replaced by one 4-bit packed source count per wave (the enabled sources
+// must occupy slots 0..count-1; the decoder disables slots count..7).
+// v1/v2 packets are REJECTED by the decoder (the version byte is checked
+// twice).
+inline constexpr uint8_t WTE_WIRE_VERSION = 3U;
 
 // flags byte: bit0 = payload is raw-deflate.
 inline constexpr uint8_t WTE_WIRE_FLAG_DEFLATE = 0x01U;
@@ -321,46 +327,50 @@ inline bool wte_wire_decode(const uint8_t *payload, size_t payload_len, WTEDoc *
     w->combine = (uint8_t)r.get(3);
     w->invert = (uint8_t)r.get(1);
     w->mirror = (uint8_t)r.get(1);
+    uint32_t sc = r.get(4); // v3: packed source count (0..8)
+    if (sc > WTE_SOURCES_PER_WAVE) sc = WTE_SOURCES_PER_WAVE;
     for (uint32_t s = 0; s < WTE_SOURCES_PER_WAVE; s++)
     {
       WTESourceDoc *src = &w->sources[s];
-      src->enabled = (uint8_t)r.get(1);
-      if (src->enabled)
+      if (s < sc)
       {
+        src->enabled = 1u;
         src->type = (uint8_t)r.get(5);
         src->harmonic = q8_harmonic_dequant(r.get(8));
         src->phase = q8_phase_dequant(r.get(8));
         src->gain = q8_gain_dequant(r.get(8));
         src->bias = q8_bias_dequant(r.get(8));
+        uint32_t pc = r.get(3);
+        if (pc > WTE_MAX_WARPS_PER_STACK) pc = WTE_MAX_WARPS_PER_STACK;
+        w->psr_cnt[s] = (uint8_t)pc;
+        for (uint32_t k = 0; k < pc; k++)
+        {
+          WTEWarpDoc *wr = &w->psr[s][k];
+          wr->type = (uint8_t)r.get(4);
+          wr->enabled = (uint8_t)r.get(1);
+          uint32_t mask = r.get(16); // 16-bit non-default mask
+          wr->param_count = WTE_MAX_WARP_PARAMS;
+          const WteWarpMeta &m = wte_warp_meta(wr->type);
+          for (uint32_t p = 0; p < WTE_MAX_WARP_PARAMS; p++)
+          {
+            if (p < m.param_count && (mask & (1u << p)))
+            {
+              float lo, hi;
+              wte_param_range(wr->type, (uint8_t)p, &lo, &hi);
+              wr->params[p] = q12_param_dequant(r.get(12), lo, hi);
+            }
+            else
+            {
+              wr->params[p] = (p < m.param_count) ? m.params[p].def : 0.0f;
+            }
+          }
+        }
       }
       else
       {
+        src->enabled = 0u;
         src->type = 0; src->harmonic = 1.0f; src->phase = 0.0f; src->gain = 1.0f; src->bias = 0.0f;
-      }
-      uint32_t pc = r.get(3);
-      if (pc > WTE_MAX_WARPS_PER_STACK) pc = WTE_MAX_WARPS_PER_STACK;
-      w->psr_cnt[s] = (uint8_t)pc;
-      for (uint32_t k = 0; k < pc; k++)
-      {
-        WTEWarpDoc *wr = &w->psr[s][k];
-        wr->type = (uint8_t)r.get(4);
-        wr->enabled = (uint8_t)r.get(1);
-        uint32_t mask = r.get(16); // v2: 16-bit non-default mask
-        wr->param_count = WTE_MAX_WARP_PARAMS;
-        const WteWarpMeta &m = wte_warp_meta(wr->type);
-        for (uint32_t p = 0; p < WTE_MAX_WARP_PARAMS; p++)
-        {
-          if (p < m.param_count && (mask & (1u << p)))
-          {
-            float lo, hi;
-            wte_param_range(wr->type, (uint8_t)p, &lo, &hi);
-            wr->params[p] = q12_param_dequant(r.get(12), lo, hi);
-          }
-          else
-          {
-            wr->params[p] = (p < m.param_count) ? m.params[p].def : 0.0f;
-          }
-        }
+        w->psr_cnt[s] = 0u;
       }
     }
     uint32_t oc = r.get(4);
@@ -408,18 +418,29 @@ inline uint32_t wte_wire_encode(const WTEDoc *doc, uint8_t *compact, uint32_t co
     w.put(wd.combine, 3);
     w.put(wd.invert, 1);
     w.put(wd.mirror, 1);
+    // v3: packed source count — enabled sources must occupy slots 0..sc-1.
+    // A gapped layout (an enabled slot after a disabled one) is a caller bug:
+    // refuse to encode it rather than silently mis-pack the wire.
+    uint32_t sc = 0;
+    bool packed = true;
     for (uint32_t s = 0; s < WTE_SOURCES_PER_WAVE; s++)
     {
-      const WTESourceDoc &src = wd.sources[s];
-      w.put(src.enabled ? 1u : 0u, 1);
-      if (src.enabled)
+      if (wd.sources[s].enabled)
       {
-        w.put(src.type, 5);
-        w.put(q8_harmonic_quant(src.harmonic), 8);
-        w.put(q8_phase_quant(src.phase), 8);
-        w.put(q8_gain_quant(src.gain), 8);
-        w.put(q8_bias_quant(src.bias), 8);
+        if (s != sc) packed = false;
+        sc++;
       }
+    }
+    if (!packed) return 0;
+    w.put(sc, 4);
+    for (uint32_t s = 0; s < sc; s++)
+    {
+      const WTESourceDoc &src = wd.sources[s];
+      w.put(src.type, 5);
+      w.put(q8_harmonic_quant(src.harmonic), 8);
+      w.put(q8_phase_quant(src.phase), 8);
+      w.put(q8_gain_quant(src.gain), 8);
+      w.put(q8_bias_quant(src.bias), 8);
       uint32_t pc = wd.psr_cnt[s];
       if (pc > WTE_MAX_WARPS_PER_STACK) pc = WTE_MAX_WARPS_PER_STACK;
       w.put(pc, 3);
@@ -433,7 +454,7 @@ inline uint32_t wte_wire_encode(const WTEDoc *doc, uint8_t *compact, uint32_t co
         for (uint32_t p = 0; p < m.param_count && p < WTE_MAX_WARP_PARAMS; p++)
           if (!wte_param_is_default(wr.type, (uint8_t)p, wr.params[p]))
             mask |= (1u << p);
-        w.put(mask, 16); // v2: 16-bit non-default mask
+        w.put(mask, 16); // 16-bit non-default mask
         for (uint32_t p = 0; p < m.param_count && p < WTE_MAX_WARP_PARAMS; p++)
           if (mask & (1u << p))
           {

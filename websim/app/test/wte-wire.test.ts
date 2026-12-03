@@ -77,6 +77,7 @@ import {
 	CZ_WINDOWS,
 	type WaveConfig,
 	type SourceConfig,
+	type SourceType,
 	type WarpItem,
 	type WarpParams,
 	type WarpType,
@@ -134,19 +135,20 @@ const FLOAT_TOL = 5e-4; // f32 + sine-LUT (~7.5e-5) + fast-math (~1e-4)
 // (first 48 hex chars of each; full old constant was 296 hex chars = 148
 // bytes, new is 428 hex chars = 214 bytes).
 //
-// RE-CAPTURED again for wire v2 (Additive Ultra, 2026-12-03): only the two
-// header version bytes moved (magic 0x57 0x54 0x01 0x01 -> 0x57 0x54 0x02
-// 0x02) — the GUL doc has NO warps, so the 9->16-bit param-mask widening and
-// the WTE_MAX_WARP_PARAMS 9->16 change leave the compact stream (and the
-// deflate body + crc) byte-identical: still 214 bytes.
+// RE-CAPTURED again for wire v3 (8 source slots, 2026-12-03): the per-slot
+// 1-bit enabled flag is replaced by one 4-bit packed source count per wave
+// (16 waves x +3 bits = 6 bits -> a few extra deflate bytes after the header
+// bytes move). The GUL doc itself is unchanged (4-voice frames = 4 enabled +
+// 4 disabled slots): 214 bytes -> 230 bytes.
 const GUL_FIXTURE_HEX =
-	'57540202015e1600e01e015dccb14e02411485e1ff5ec6645822192b3a326e3481' +
-	'68b185cd7613424d4d41a18db1b0204261a86ea87c0c2a63c9231078014b0b1fc' +
-	'0c28730ec1a4868bffce738acb9d660fa2525dc81c3b2a96e4c9f448c21b84bce' +
-	'0a7d407a42945fcce8c2b5e7c682926fbc4757cec31a8949aeb02023d23d17204' +
-	'49df09378641c2841c649e6fba24b4a74407c92e73de42c6a20ca3716792745fa' +
-	'dc46bc912dc9560e6b7eea0bbc4136a05541a18d1af41f822a7c407b8b8f0e6b0' +
-	'575f00ae783c3c7ac9ab44f27fe78baab8a3f';
+	'57540303011c4ab51019012dcf314b82511886e1fb3d1dbf8e62728a30138943' +
+	'3414487c50040dc2115cda226a6b70756b68687c8506473727d7686c0ac78f7e' +
+	'813fc1a1211afc0d76b4ed596eb81e512f57d8c0272da50955b4f22443ec9c0c' +
+	'f130749c69e6d9532c1d25b0add8d3288f104c1b817b0cb4e1d0500e08fb0baa' +
+	'98008563c265e08286e71ab20f353f10ed4b2a6690bf522f309cc4da98525a9e' +
+	'2504de207247ae1cc34e97d22d6879cef7da34709c27ce8d92e394ad18e53971' +
+	'7a1b0e475fb824a9073cb2805fcf0338a6d4faecf2f7e15f324a92f7b5e42026' +
+	'499135b09115';
 
 // ---------------------------------------------------------------------------
 // C++ decoder-spec mirror (quant formulas identical to osc_wte_wire.h)
@@ -317,7 +319,7 @@ function maxDelta(a: number[], b: number[]): number {
 	return m;
 }
 
-export { dequantWave, compressAndDecode, maxDelta, makeFullConfig, makeShortConfig, makeEdge8WarpConfig, FLOAT_TOL, POINTS };
+export { dequantWave, compressAndDecode, maxDelta, makeFullConfig, makeShortConfig, makeEdge8WarpConfig, makeEightVoiceConfig, makeFiveVoiceConfig, FLOAT_TOL, POINTS };
 
 function compressAndDecode(name: string, wave0: WaveConfig): {
 	cpp: number[]; js: number[]; warnings: string[];
@@ -427,6 +429,54 @@ function makeNonSineConfig(): WaveConfig {
 			[],
 		],
 		outputWarp: [{ id: 'ns2', type: 'Exponent', enabled: true, params: { Power: 2 } }],
+	};
+}
+
+// B.10 — v3 8-voice round-trip (the new wire maximum). Sources 4..7 live past
+// the old 4-slot boundary and exercise every per-source field there (type /
+// h / p / g / b + the per-source warp stack). Sum combine + modest gains keep
+// the sum below the clip for most of the period; Exponent(Power 2) on the
+// output exercises the output stack. Sum is order-insensitive in math, but
+// the f32 add order is slot order — so a decoder that mis-counts `sc` or
+// mis-assigns a slot is caught by the delta.
+function makeEightVoiceConfig(): WaveConfig {
+	const types: SourceType[] = [
+		'Sine', 'Triangle', 'Saw', 'Square', 'Pulse', 'Half Sine', 'Parabola', 'Ring Sine',
+	];
+	const h = [0.25, 0.5, 1, 2, 3, 4, 6, 8];
+	const g = [0.3, 0.25, 0.25, 0.2, 0.2, 0.2, 0.15, 0.1];
+	return {
+		name: 'eight',
+		sources: types.map((t, i) => ({
+			enabled: true, type: t, harmonic: h[i], phase: i * 0.125, gain: g[i], bias: i % 2 ? 0.05 : -0.05,
+		})),
+		combine: 'Sum',
+		modifiers: { invert: false, mirror: false },
+		perSourceWarp: [
+			[], [], [], [],
+			[{ id: 'ps4', type: 'Bend', enabled: true, params: { Amount: 0.5 } }],
+			[], [],
+			[{ id: 'ps7', type: 'Formant', enabled: true, params: { Shift: 0.25 } }],
+		],
+		outputWarp: [{ id: 'o0', type: 'Exponent', enabled: true, params: { Power: 2 } }],
+	};
+}
+
+// B.10b — 5 voices: the count field at an odd middle value (sc=5) with the
+// three trailing slots disabled — the C++ decoder must fill them with the
+// disabled defaults (and NOT read stray warp bits for them). Output warp is
+// Exponent Power 2 (derivative 0 at the zero crossing — Power 0.5 amplifies
+// the sine-LUT error ~1/sqrt(v) at shallow crossings into the documented
+// LUT-amplified residual class, above FLOAT_TOL by construction).
+function makeFiveVoiceConfig(): WaveConfig {
+	const e = makeEightVoiceConfig();
+	return {
+		...e,
+		name: 'five',
+		sources: e.sources.slice(0, 5).concat(
+			[0, 1, 2].map(() => ({ enabled: false, type: 'Sine' as SourceType, harmonic: 1, phase: 0, gain: 1, bias: 0 })),
+		),
+		perSourceWarp: e.perSourceWarp.slice(0, 5).concat([[], [], []]),
 	};
 }
 
@@ -798,6 +848,14 @@ function main(): number {
 	report(rtUlDef.pass && bareUlDelta <= FLOAT_TOL,
 		'B.9b Additive Ultra all-defaults (16-bit mask = 0 — omission + exact-default decode; render == bare Sine)',
 		`max|Δ| = ${rtUlDef.delta.toExponential(3)}; vs bare Sine = ${bareUlDelta.toExponential(3)}${rtUlDef.extra}`);
+
+	// ---- B.10 v3 8-voice round-trip (packed count, slots 4..7) --------------
+	const rtEight = runRT('b10_eight', makeEightVoiceConfig());
+	report(rtEight.pass, 'B.10 eight voices (v3 packed count = 8; slots 4..7: type/h/p/g/b + per-source warps; Exponent out)',
+		`max|Δ| = ${rtEight.delta.toExponential(3)} (tol ${FLOAT_TOL})${rtEight.extra}`);
+	const rtFive = runRT('b10b_five', makeFiveVoiceConfig());
+	report(rtFive.pass, 'B.10b five voices (count = 5; trailing slots decode as disabled defaults, no stray bits)',
+		`max|Δ| = ${rtFive.delta.toExponential(3)} (tol ${FLOAT_TOL})${rtFive.extra}`);
 
 	// ---- C++ renderer diagnostics (informational — evidence for the report) --
 	const wf = wavefoldDiag();

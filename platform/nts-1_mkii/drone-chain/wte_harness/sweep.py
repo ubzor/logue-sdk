@@ -226,6 +226,29 @@ def make_recipes():
          wave([src('Sine', 1.0, 0.0)], 'Sum',
               out=[warp('Additive Ultra', {'Mix': 0.5})])),
     ]
+
+    # c.5 — v3 multi-voice (source counts 5/6/8). The wire now carries a
+    # packed 4-bit count, so slots 4..7 must round-trip: distinct shapes +
+    # per-source warps PAST slot 3 (Bend on src4, Formant on src7). Gains are
+    # modest so the accumulated sine-LUT error (sum(g)*7.6e-5 worst-case) stays
+    # under THRESH=5e-4: sum(g) ~= 1.65 -> ~1.3e-4.
+    base5 = [
+        src('Sine', 0.25, 0.0, 0.30),
+        src('Triangle', 0.5, 0.125, 0.25),
+        src('Saw', 1.0, 0.25, 0.25),
+        src('Square', 2.0, 0.375, 0.20),
+        src('Pulse', 3.0, 0.5, 0.20, warps=[warp('Bend', {'Amount': 0.5})]),
+    ]
+    base6 = base5 + [src('Half Sine', 4.0, 0.625, 0.20)]
+    base8 = base6 + [
+        src('Parabola', 6.0, 0.75, 0.15),
+        src('Ring Sine', 8.0, 0.875, 0.10, warps=[warp('Formant', {'Shift': 0.5})]),
+    ]
+    for c in ('Sum', 'Max'):
+        R.append((f"c5_5src_{c}", "multi5", wave(base5, c)))
+        R.append((f"c5_6src_{c}", "multi6", wave(base6, c)))
+        R.append((f"c5_8src_{c}", "multi8", wave(base8, c)))
+
     return R
 
 

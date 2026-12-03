@@ -8,9 +8,10 @@
 //
 // Layout (MSB-first bit packing, mirrors osc_wte_wire.h):
 //   per wave (16): combine(3) | invert(1) | mirror(1)
-//     per source slot (4): enabled(1); if enabled: type(5)|harmonic(8)|phase(8)|gain(8)|bias(8)
-//       psr_count(3); per warp: type(4)|enabled(1)|mask(16, v2) + q12 values for set bits
-//     out_count(4); per warp: type(4)|enabled(1)|mask(16, v2) + q12 values
+//     src_count(4, v3: packed 0..8 — enabled sources occupy slots 0..n-1)
+//       per enabled source: type(5)|harmonic(8)|phase(8)|gain(8)|bias(8)
+//         psr_count(3); per warp: type(4)|enabled(1)|mask(16) + q12 values for set bits
+//     out_count(4); per warp: type(4)|enabled(1)|mask(16) + q12 values
 //
 // Quant (mirrors osc_wte_wire.h): harmonic 8b 0..16, phase 8b 0..1, gain 8b
 // 0..2, bias 8b -1..1, warp params 12b in per-param [lo,hi) (wteParamRange). A
@@ -27,11 +28,19 @@ import type { ParamSpec, WarpParams, WaveshapeMode, CzWindow, WarpType } from '.
 
 // ---- catalog constants (mirror types.ts / osc_wte_doc.h) -------------------
 const WAVE_COUNT = 16;
-const SOURCES_PER_WAVE = 4;
+// v3 (2026-12-03): the wire carries up to 8 packed source slots
+// (WTE_SOURCES_PER_WAVE in osc_wte_doc.h). The editor model (types.ts) is
+// still 4 slots until the stage-2 variable-voice UI — the encoder is generic
+// over the actual `sources` array, capped here.
+const MAX_SOURCES_PER_WAVE = 8;
 const MAX_WARPS_PER_STACK = 8;
 const MAX_WARP_PARAMS = 16; // v2: was 9; Additive Ultra has 16 params
 // v2 (2026-12-03): warp param mask widened 9 -> 16 bits (see WTE_WIRE_VERSION).
-const WTE_WIRE_VERSION = 2; // must match WTE_WIRE_VERSION in osc_wte_wire.h
+// v3 (2026-12-03): 8 source slots — the per-slot 1-bit enabled flag is
+// replaced by one 4-bit packed source count per wave (enabled sources
+// occupy slots 0..n-1; n=0 = empty wave). 4 bits instead of the planned
+// 3 because the count must also encode 0 (a 3-bit 1..8 field cannot).
+const WTE_WIRE_VERSION = 3; // must match WTE_WIRE_VERSION in osc_wte_wire.h
 const WTE_WIRE_FLAG_DEFLATE = 0x01;
 
 // Catalog order (index == C++ type id). Mirror of WARP_TYPE_ORDER in
@@ -221,7 +230,7 @@ function writeWarp(w: BitWriter, warp: any) {
 // `setWteDocument`. The waves array must have exactly WAVE_COUNT entries (the
 // editor's doc.waves); shorter/longer is padded/truncated.
 export function compressWteDoc(waves: any[]): Uint8Array {
-  const compact = new Uint8Array(8192);
+  const compact = new Uint8Array(20480); // mirrors WTE_WIRE_COMPACT_MAX
   const w = new BitWriter(compact, compact.length);
 
   for (let f = 0; f < WAVE_COUNT; f++) {
@@ -230,22 +239,35 @@ export function compressWteDoc(waves: any[]): Uint8Array {
     w.put(wave && wave.modifiers?.invert ? 1 : 0, 1);
     w.put(wave && wave.modifiers?.mirror ? 1 : 0, 1);
 
-    for (let s = 0; s < SOURCES_PER_WAVE; s++) {
-      const src = wave ? (wave.sources?.[s] || null) : null;
-      const enabled = !!(src && src.enabled);
-      w.put(enabled ? 1 : 0, 1);
-      if (enabled) {
-        w.put(sourceTypeIdx(src.type), 5); // 5-bit SOURCE type (NOT warpTypeIdx)
-        w.put(q8HarmonicQuant(src.harmonic), 8);
-        w.put(q8PhaseQuant(src.phase), 8);
-        w.put(q8GainQuant(src.gain), 8);
-        w.put(q8BiasQuant(src.bias), 8);
-      }
-      // Per-source warp stack for slot s (WaveConfig.perSourceWarp[s]). The
-      // 3-bit psr_count field cannot carry 8 — 8 would be written as 000b and
-      // DECODE as zero warps (a format bug; the format is intentionally left
-      // untouched) — so clamp to 7 and warn instead of emitting a silent 0.
-      const psr = (wave && wave.perSourceWarp?.[s]) || [];
+    // v3: packed source count — enabled sources must occupy slots 0..sc-1.
+    // A gapped layout (an enabled slot after a disabled one) is a caller bug:
+    // throw rather than silently mis-pack the wire (the C++ encoder returns 0
+    // for the same input).
+    const srcs = wave ? wave.sources || [] : [];
+    const nSlots = Math.min(srcs.length, MAX_SOURCES_PER_WAVE);
+    let sc = 0;
+    for (let s = 0; s < nSlots; s++) {
+      if (!srcs[s].enabled) continue;
+      if (s !== sc)
+        throw new Error(
+          `wte_compress: wave ${f} source ${s}: enabled slot after a disabled one (v3 packs enabled sources into slots 0..n-1)`,
+        );
+      sc++;
+    }
+    w.put(sc, 4);
+    for (let s = 0; s < sc; s++) {
+      const src = srcs[s];
+      w.put(sourceTypeIdx(src.type), 5); // 5-bit SOURCE type (NOT warpTypeIdx)
+      w.put(q8HarmonicQuant(src.harmonic), 8);
+      w.put(q8PhaseQuant(src.phase), 8);
+      w.put(q8GainQuant(src.gain), 8);
+      w.put(q8BiasQuant(src.bias), 8);
+      // Per-source warp stack for source s (WaveConfig.perSourceWarp[s]).
+      // The 3-bit psr_count field cannot carry 8 — 8 would be written as
+      // 000b and DECODE as zero warps (a format bug; the format is
+      // intentionally left untouched) — so clamp to 7 and warn instead of
+      // emitting a silent 0.
+      const psr = (wave.perSourceWarp && wave.perSourceWarp[s]) || [];
       if (psr.length > 7) {
         console.warn(
           `wte_compress: wave ${f} source ${s}: perSourceWarp has ${psr.length} ` +

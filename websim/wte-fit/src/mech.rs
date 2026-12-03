@@ -291,6 +291,29 @@ impl RenderCfg {
         (0..4).filter(|&s| self.src[s].enabled).collect()
     }
 
+    /// v3 wire invariant: enabled sources occupy slots 0..k-1 (packed).
+    /// `prune_sources` may disable a MIDDLE source, leaving a gap; this moves
+    /// the enabled sources (with their per-source warp stacks) to the front,
+    /// preserving their relative order. The rendered frame is bit-identical
+    /// (renderers skip disabled slots; the enabled order — and hence the
+    /// combine order — is unchanged).
+    pub fn packed(&self) -> RenderCfg {
+        let mut out = RenderCfg::empty();
+        let mut k = 0;
+        for s in 0..4 {
+            if self.src[s].enabled {
+                out.src[k] = self.src[s];
+                k += 1;
+            }
+        }
+        out.combine = self.combine;
+        out.invert = self.invert;
+        out.mirror = self.mirror;
+        out.out = self.out;
+        out.nout = self.nout;
+        out
+    }
+
     /// Fill the source slots from a WaveConfig. Returns an error on unknown
     /// type/enum names.
     pub fn from_wave(w: &WaveConfig) -> Result<Self, String> {

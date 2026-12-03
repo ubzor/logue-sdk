@@ -180,25 +180,29 @@ def encode_warp(warp, w):
         w.put(q12(v, lo, hi), 12)
 
 def build_packet(config):
+    # v3 contract: sources are PACKED (the fitter's RenderCfg::packed()
+    # normalization — enabled occupy slots 0..k-1). Assert it loudly: a gap
+    # would decode as a DIFFERENT document on the device.
+    srcs = config["sources"]
+    k = sum(1 for s in srcs if s.get("enabled"))
+    assert all((i < k) == bool(s.get("enabled")) for i, s in enumerate(srcs)), \
+        "three_way: non-packed source layout (fitter contract violation)"
     w = BitWriter()
     for frame in range(16):
         if frame == 0:
             w.put(COMBINE_MODES.index(config["combine"]), 3)
             w.put(1 if config["modifiers"]["invert"] else 0, 1)
             w.put(1 if config["modifiers"]["mirror"] else 0, 1)
-            for si, s in enumerate(config["sources"]):
-                if si >= 4:
-                    break
-                if s.get("enabled"):
-                    w.put(1, 1)
-                    w.put(SOURCE_TYPES.index(s["type"]), 5)
-                    w.put(q8_harmonic(s["harmonic"]), 8)
-                    w.put(q8_phase(s["phase"]), 8)
-                    w.put(q8_gain(s["gain"]), 8)
-                    w.put(q8_bias(s["bias"]), 8)
-                else:
-                    w.put(0, 1)
-                warps = (config.get("perSourceWarp") or [[], [], [], []])[si][:8]
+            w.put(min(k, 8), 4)  # v3: packed source count (0..8)
+            psr = config.get("perSourceWarp") or [[], [], [], []]
+            for si in range(min(k, 8)):
+                s = srcs[si]
+                w.put(SOURCE_TYPES.index(s["type"]), 5)
+                w.put(q8_harmonic(s["harmonic"]), 8)
+                w.put(q8_phase(s["phase"]), 8)
+                w.put(q8_gain(s["gain"]), 8)
+                w.put(q8_bias(s["bias"]), 8)
+                warps = psr[si][:8]
                 w.put(len(warps), 3)
                 for pw in warps:
                     encode_warp(pw, w)
@@ -210,15 +214,13 @@ def build_packet(config):
             w.put(0, 3)  # Sum
             w.put(0, 1)  # invert
             w.put(0, 1)  # mirror
-            for _ in range(4):
-                w.put(0, 1)  # disabled
-                w.put(0, 3)  # psr_cnt
+            w.put(0, 4)  # v3: src_count = 0
             w.put(0, 4)  # out_cnt
     compact = w.to_bytes()
     crc = zlib.crc32(compact) & 0xFFFFFFFF
     body = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x02, 2, 1])  # v2 magic + version
+    hdr = bytes([0x57, 0x54, 0x03, 3, 1])  # v3 magic + version
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp
 
