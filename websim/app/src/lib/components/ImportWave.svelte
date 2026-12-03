@@ -205,8 +205,10 @@
 	let fileInput;
 	let canvas;
 	let fitCanvas;
+	let diffCanvas;
 	let canvasCtx = null;
 	let fitCanvasCtx = null;
+	let diffCanvasCtx = null;
 
 	let dragging = $state(false);
 	let busy = $state(false);
@@ -596,6 +598,11 @@
 		drawFit();
 	});
 
+	$effect(() => {
+		void diffRow;
+		drawDiff();
+	});
+
 	// ---- A/B listen frames + transport -------------------------------------
 	// ORIGINAL side: prefer the 256-pt target the fitter actually approximated
 	// (FitOutput.target, natural space); fall back to the raw uploaded frame
@@ -612,6 +619,109 @@
 		const row = fitRow;
 		return row ? Float32Array.from(row) : null;
 	});
+
+	// DIFF row: target − fit, pointwise (natural space — the same space the
+	// fitter's rmsErr/maxErr are computed in). Present only when both sides
+	// are 256-pt (a fit exists; origFrame falls back to the raw upload when
+	// the fit JSON predates the `target` field — the raw upload is 512 pt or
+	// any even count, so the length check below rejects the fallback and the
+	// diff stays hidden until a modern fit is present).
+	const diffRow = $derived.by(() => {
+		const t = fitResult?.target;
+		const fit = fitRow;
+		const arr = Array.isArray(t) ? t : null;
+		if (!arr || arr.length !== EDITOR_POINTS || !fit || fit.length !== EDITOR_POINTS) {
+			return null;
+		}
+		const d = new Float32Array(EDITOR_POINTS);
+		let max = 0;
+		for (let i = 0; i < EDITOR_POINTS; i++) {
+			const e = arr[i] - fit[i];
+			d[i] = e;
+			const a = Math.abs(e);
+			if (a > max) max = a;
+		}
+		return { d, max };
+	});
+
+	function drawDiff() {
+		const el = diffCanvas;
+		const ctx = diffCanvasCtx;
+		if (!el || !ctx) return;
+		const w = el.width;
+		const h = el.height;
+		const s = getComputedStyle(el);
+		const bg = s.getPropertyValue('--iw-bg').trim() || '#fff';
+		const fg = s.getPropertyValue('--iw-fg').trim() || '#000';
+		ctx.fillStyle = bg;
+		ctx.fillRect(0, 0, w, h);
+		// Zero line.
+		ctx.globalAlpha = 0.25;
+		ctx.strokeStyle = fg;
+		ctx.lineWidth = 1;
+		ctx.beginPath();
+		ctx.moveTo(0, h / 2 + 0.5);
+		ctx.lineTo(w, h / 2 + 0.5);
+		ctx.stroke();
+		ctx.globalAlpha = 1;
+		const row = diffRow;
+		if (!row) {
+			ctx.globalAlpha = 0.5;
+			ctx.fillStyle = fg;
+			ctx.font = '12px sans-serif';
+			ctx.textAlign = 'center';
+			ctx.textBaseline = 'middle';
+			ctx.fillText('нет данных (нужен fit с 256-pt target)', w / 2, h / 2);
+			ctx.globalAlpha = 1;
+			ctx.textAlign = 'start';
+			ctx.textBaseline = 'alphabetic';
+			return;
+		}
+		const n = row.d.length;
+		const pad = 4;
+		const amp = h / 2 - pad;
+		const dx = w / (n - 1);
+		// Fixed [-1,1] scale (honest magnitude, comparable across frames).
+		ctx.lineWidth = 1.5;
+		ctx.strokeStyle = fg;
+		ctx.beginPath();
+		for (let i = 0; i < n; i++) {
+			const x = i * dx;
+			let y = h / 2 - row.d[i] * amp;
+			if (y < 0) y = 0;
+			if (y > h) y = h;
+			if (i === 0) ctx.moveTo(x, y);
+			else ctx.lineTo(x, y);
+		}
+		ctx.stroke();
+		// maxErr marker (skip when the error is negligible — pure render noise).
+		if (row.max > 1e-3) {
+			let idx = 0;
+			for (let i = 0; i < n; i++) {
+				if (Math.abs(row.d[i]) > Math.abs(row.d[idx])) idx = i;
+			}
+			const x = idx * dx;
+			ctx.globalAlpha = 0.9;
+			ctx.strokeStyle = fg;
+			ctx.setLineDash([3, 3]);
+			ctx.lineWidth = 1;
+			ctx.beginPath();
+			ctx.moveTo(x + 0.5, 0);
+			ctx.lineTo(x + 0.5, h);
+			ctx.stroke();
+			ctx.setLineDash([]);
+			ctx.fillStyle = fg;
+			ctx.font = '10px sans-serif';
+			ctx.textBaseline = 'top';
+			const label = `max ${row.max.toFixed(3)}`;
+			const tw = ctx.measureText(label).width;
+			ctx.textAlign = x + tw + 8 > w ? 'right' : 'left';
+			ctx.fillText(label, ctx.textAlign === 'right' ? x - 4 : x + 4, 2);
+			ctx.globalAlpha = 1;
+			ctx.textAlign = 'start';
+			ctx.textBaseline = 'alphabetic';
+		}
+	}
 
 	/** Stop everything that is scheduled to play and reset the transport. */
 	function stopListen() {
@@ -686,13 +796,16 @@
 	onMount(() => {
 		canvasCtx = canvas?.getContext('2d') ?? null;
 		fitCanvasCtx = fitCanvas?.getContext('2d') ?? null;
+		diffCanvasCtx = diffCanvas?.getContext('2d') ?? null;
 		draw();
 		drawFit();
+		drawDiff();
 		// Re-paint on theme switch (same MutationObserver pattern as the
 		// scope canvases in core.ts).
 		const observer = new MutationObserver(() => {
 			draw();
 			drawFit();
+			drawDiff();
 		});
 		observer.observe(document.documentElement, {
 			attributes: true,
@@ -840,6 +953,19 @@
 			</div>
 		</div>
 
+		<!-- DIFF: target − fit, pointwise (natural space, the same space the
+		     fitter's rmsErr/maxErr live in). Fixed [-1,1] scale so the band
+		     width is honest magnitude. A dashed vertical line marks the
+		     maxErr column (drawn only when the error is more than render
+		     noise). Always mounted (like the other two canvases); shows a
+		     placeholder until a modern fit (with a 256-pt target) exists. -->
+		<div class="flex flex-col gap-1">
+			<span class="iw-canvas-lbl">
+				Diff (target − fit){diffRow ? ` · max ${fmtMetric(diffRow.max)}` : ''}
+			</span>
+			<canvas bind:this={diffCanvas} class="iw-canvas" width="640" height="160"></canvas>
+		</div>
+
 		<!-- Fit controls: budget select + Fit button. Disabled until a .wav
 		     is loaded (fitBytes) or while a fit is in flight; the badge
 		     shows the elapsed seconds (100 ms interval). -->
@@ -848,10 +974,10 @@
 				class="select select-primary select-xs"
 				bind:value={fitBudget}
 				disabled={fitting}
-				title="Fit budget: fast (≈25 s, up to ~55 s on complex shapes) or precise (≈90 s, more on complex shapes)"
+				title="Fit budget: fast (≈10–35 s in the browser) or precise (≈25–55 s, more CMA polish)"
 			>
-				<option value="fast">fast (≈25–55 s)</option>
-				<option value="precise">precise (≈90–140 s)</option>
+				<option value="fast">fast (≈10–35 s)</option>
+				<option value="precise">precise (≈25–55 s)</option>
 			</select>
 			<button
 				type="button"
@@ -892,6 +1018,14 @@
 				<span class="badge badge-soft badge-sm font-mono" title="RMS error between target and fit">
 					rmsErr {fmtMetric(fitResult.metrics.rmsErr)}
 				</span>
+				{#if fitResult.metrics.targetRms > 0}
+					<span
+						class="badge badge-soft badge-sm font-mono"
+						title="RMS error relative to the target's RMS — 1% is an excellent fit, >5% is «примерно»"
+					>
+						rel {(fitResult.metrics.rmsErr / fitResult.metrics.targetRms * 100).toFixed(1)}%
+					</span>
+				{/if}
 				<span class="badge badge-soft badge-sm font-mono" title="Max sample error">
 					maxErr {fmtMetric(fitResult.metrics.maxErr)}
 				</span>

@@ -170,9 +170,11 @@ Reading:
   (fitRms 0.302 vs target 0.816). Reported as-is; that is the documented ceiling
   of the mechanism.
 
-De-facto CMA-ES: budget 6,000 evals (fast) / 80,000 (precise) incl. restarts
-(3–5 restarts when rms > 0.05). Wall ≈ 18–25 s fast, ≈ 89 s precise — the CMA-ES
-stage dominates both.
+De-facto CMA-ES: budget 12,000 evals (fast) / 80,000 (precise) incl. restarts
+(3–5 restarts when rms > 0.05). Wall (browser) ≈ 10–35 s fast, ≈ 25–55 s
+precise after the stage-1/2 speed pass — see §7. (The pre-iteration baseline
+was 6,000 evals fast and ≈ 18–25 s / ≈ 89 s in the browser; the CMA-ES stage
+dominated both, which is what §7.1 measured and §7.2–7.3 fixed.)
 
 ---
 
@@ -300,3 +302,188 @@ recipe containing Wave Pkt will exceed the C++ tolerance.
 * 256-point target comes from the 31-tap FIR decimation — the target is what it is
   (documented in `resample.rs`); filter choice affects fit quality only, never
   Rust/JS/C++ render parity.
+
+---
+
+## 7. Speed & quality iteration (2026-12-03, corpus-gated)
+
+Corpus: `Roikat_6042` — 64 frames of one real wavetable (512 pt / 44.1 kHz /
+mono PCM16), diverse (1→33 zero-crossing cycles/frame, RMS 0.45–0.75). Working
+subset for iteration: 10 frames (00, 08, 16, 21, 24, 25, 32, 40, 52, 60);
+full 64 for before/after. Gate: no per-frame rmsErr regression beyond
+max(1e-4, 5% of baseline) — quality first, speed second.
+
+### 7.1 Stage 0 — measurement (`FitTiming`, `--time`, `max_err_idx`)
+
+Stack laps per pipeline stage (branch-only when disabled; target-neutral,
+bit-identical verified on 6049). `wtefit-cli --time` prints
+`[wtefit:time] {"stages":{…},"cmaesEvals":N,"ms":N}` on **stderr** (stdout
+contract untouched). Contract gains `metrics.maxErrIdx` (additive,
+`#[serde(default)]`).
+
+Stage-0 finding — the coarse-rank/LUT hypothesis was OVERTURNED: 6049 fast
+(28.7 s) = warps **18.4 s (64%)** + rank 7.9 s (28%) + rescan 1.2 s +
+cmaes_main 1.2 s (9,586 evals ≈ 120 µs/eval). The warp coordinate-ascent grid
+(256 steps/param × 14 candidates × up to 8 output rounds + per-source rounds
+≈ 153k renders) was the hog.
+
+### 7.2 Stage 1 — speed (final shipped values)
+
+| lever | change | effect (6049 fast, native) |
+|---|---|---|
+| symmetry pre-pass | all 4 invert/mirror combos at SKELETON-only level; full pipeline only for combos within **K·best+ABS** (default 3×+2e-2); the full pass **reuses the pre-pass skeleton** (`FitParts` cache) — rank/rescan run ONCE per combo, not twice | rank 8×→4× (3.96 s on 6049); combos that lose early cost ~70% less |
+| warp two-pass | screen ALL candidates on a 64/128-step grid; full **256/512**-step grid + local ±16/±3 refinement only for the **top-3 survivors** (`WTEFIT_WARP_TOPN`) | warps 18.4 s → **1.1 s** (6049); corpus gate: 256/512 refined grid is quality-neutral vs baseline, 128/256 lost up to 0.033 rms |
+| CMA-ES plateau stop | `Plateau{window:25, tol:1e-6, floor:3e-5}` — stops when 25 generations make no meaningful progress or the fit is near-exact | easy frames: 9,586→1,304 evals; hard frames keep running (plateau doesn't trigger) |
+| fast CMA budget | 6,000→**12,000** evals (redirect saved time to polish) | |
+| rank LUT row | one div+floor per point (bit-identical values to the old 2-div `get`) | carry-walk variant measured SLOWER (branch mispred at h≈16) — reverted to single-div |
+| coarse φ | **16 ships** (a 16→8 experiment lost up to 0.031 rms: the coarse φ decides which (type,h) pairs survive the top_pairs cut — the 256-φ rescan only fixes the phase OF A PAIR) | |
+
+Calibration notes (isolated with env knobs, corpus frames 6049 + 6042):
+* LUT rows in the 256-φ RESCAN cost ~3% rms → rescan stays EXACT (shape_row).
+* The symmetry pre-pass alone did NOT explain an early regression: the real
+  culprits were the warp screen (a candidate losing the coarse grid can still
+  win after refinement → refine top-3, not just the winner) and coarse φ8
+  (wrong (type,h) pair ranked into the top-40 cut). Both reverted/tuned.
+* Skeleton-order diagnostic (`--diag-sym`): skeleton ranking ≠ full ranking is
+  common, so the pre-pass margin must stay generous (3×+2e-2 lets near-ties
+  through).
+* Warp grid 128/32 + top-3 vs 256/64 + top-3: frame-by-frame mixed (22: better
+  with 128; 00/30: worse). 256/64 + top-3 passed all 14 previously-regressed
+  frames at ≤ baseline → 256/64 ships (still ~2× faster than the old
+  all-candidates-refined 256/512).
+
+**Result (native, single-core, clean solo wall):** 1.4–2.3× faster, quality
+held at the gate tolerance on every frame.
+
+| frame | mode | baseline | final | speedup | rms (base → final) |
+|---|---|---|---|---|---|
+| 6042_00 (easy) | fast | 24.0 s | **12.0 s** | 2.0× | 0.00493 → 0.00496 |
+| 6042_22 (mid) | fast | 41.2 s | **24.1 s** | 1.7× | 0.16254 → 0.16428 |
+| 6042_08 (hard) | fast | 31.0 s | **21.9 s** | 1.4× | 0.12784 → 0.12886 |
+| 6042_08 (hard) | precise | 90.5 s | **38.9 s** | 2.3× | 0.12249 → 0.12268 |
+
+Where the time goes: warp stage 14.7→3.2 s (00) / 28.2→14.0 s (22) from the
+two-pass + top-3 refine; CMA-ES plateau-stop (00 fast: 9,586→1,329 evals;
+08 precise: 280k→8.7k evals); rank cache across symmetry combos. Corpus
+(full 64 fast + 10 precise): **0 per-frame rmsErr regression** beyond
+max(1e-4, 5%); mean rms 0.13230→0.13320 (noise), mean maxErr 0.4377→0.4378,
+mean corr 0.95753→0.95693. Medians (corpus, single-core): fast 33 s →
+~20 s, precise ~101 s → ~37 s.
+
+**Browser (Chrome 146, real measured, shipped wasm):** fast 10.7 s (easy) —
+29.7 s (hard); precise ~52 s (hard). Old baseline was ≈ 25–55 s fast /
+90–140 s precise.
+
+### 7.3 Stage 2 — quality (skeleton-level + UI)
+
+Corpus residual analysis (worst-10, `worst10.md` ASCII TGT/FIT/ERR): the
+failing frames all share one signature — **sharp, narrow, asymmetric lobes**
+(spike/fold features). A 4-slot sum of periodic shapes cannot place narrow
+local features; the optimizer compromises into smaller, smoothed or inverted
+lobes (sign-flipped spikes on 59/60/23, amplitude-collapsed halves on 21/52,
+missing spike pairs on 61). Diffuse error (top-5%-mass ≈ 0.13–0.19) with the
+error mass in the feature regions — NOT a local-optimizer failure: even
+precise (80k CMA evals) lands within 0.001 of fast there. This is the
+**mechanism ceiling** — the stage-3 decision point (user's A/B bar).
+
+What stage 2 changed (all corpus-gated, all nearly free):
+
+* **Beam skeletons** — the greedy commits slots one at a time (each choice
+  scored against the PARTIAL render); the beam enumerates the top-2 candidates
+  per slot (≤16 Sum-only skeletons, incl. the greedy base) and scores each by
+  an EXACT full render. Cost ≤16 renders (~2 ms). The top-3 feed the CMA-ES
+  RESTARTS ONLY (extra diversity, same role as the old single-slot-swap
+  `alt_skeletons`). The main pipeline stays on the greedy base: running it on
+  the beam best (skeleton-only score) changes the CMA trajectory and landed in
+  a WORSE local optimum on corpus frame 6042_27 (0.0982 vs 0.0930 greedy —
+  the only gate regression in the first run; greedy-main + beam-restarts fixed
+  it at 0.0940, within tolerance). `WTEFIT_BEAM=0` disables (calibration).
+* **Top-5 candidate pool per slot** (was top-3) — wider beam/restart pool for
+  the same rescan cost (only exact scoring pays +2 renders/slot).
+* **Degenerate-warp pruning** — post-fit fixpoint pass drops warps whose
+  removal costs ≤ max(1e-4, 0.0015·rms). The warp adder keeps anything beating
+  the current by ≥1e-5, so near-degenerate warps (a 3rd Bitcrush, a tiny Asym)
+  piled up chasing noise; pruning yields shorter, more editable recipes at a
+  bounded cost. `WTEFIT_PRUNE=0` disables.
+* **UI (ImportWave.svelte)** — third canvas: **Diff (target − fit)**, pointwise
+  natural-space residual (the same space rmsErr/maxErr live in), fixed [-1,1]
+  scale, dashed maxErr-column marker (suppressed below 1e-3), theme-aware,
+  redraws on local-recipe edits and theme switch; placeholder until a modern
+  fit (256-pt `target`) exists. New **rel** badge = rmsErr/targetRms in %
+  (the honest single-number quality readout). Load-file resets fit state, so
+  the diff can never show a stale target.
+* **maxErrIdx** in the JSON contract (additive) — feeds the marker and future
+  per-wave ceiling reporting.
+
+Net quality effect (full corpus gate, 64 fast + 10 precise): **0 regressions**
+beyond max(1e-4, 5%); mean rms 0.13230→0.13320, mean maxErr 0.4377→0.4378,
+mean corr 0.95753→0.95693 — i.e. neutral, not a quality win. Early single-
+frame deltas (frame 08 maxErr 0.432→0.416, frame 40 rms 0.182→0.179) are
+seed noise at the corpus level. The honest expectation: stage 2 buys shorter,
+more editable recipes (pruning) and restart diversity (beam) — the mid-range
+frames hold, the worst-10 are mechanism-limited and stage 2 does not move
+them (see §7.5).
+
+### 7.4 Tuning knobs (env, native only; wasm keeps shipped defaults)
+
+| var | default | meaning |
+|---|---|---|
+| `WTEFIT_PLATEAU` / `_WINDOW` / `_TOL` / `_FLOOR` | on / 25 / 1e-6 / 3e-5 | CMA-ES plateau stop (`0` disables) |
+| `WTEFIT_SYM_K` / `WTEFIT_SYM_ABS` | 3.0 / 2e-2 | symmetry pre-pass margin |
+| `WTEFIT_GRID_STEPS` / `WTEFIT_GRID_SCREEN` | fast 256/64, precise 512/128 | warp refined grid / screen grid |
+| `WTEFIT_COARSE_PHI` | 16 (both) | coarse phase candidates in rank |
+| `WTEFIT_WARP_TOPN` | 3 | survivors refined per warp round |
+| `WTEFIT_PRUNE` / `WTEFIT_PRUNE_REL` | on / 0.0015 | degenerate-warp pruning |
+| `WTEFIT_BEAM` | on | beam skeletons as CMA restart structures (`0` = greedy base only) |
+| `WTEFIT_CMA_EVALS` | fast 12000 / precise 80000 | total CMA-ES eval budget (calibration) |
+
+`--diag-sym` prints per-combo skeleton vs full rms (pre-pass margin
+calibration).
+
+### 7.5 What remains (stage 3 — user's bar)
+
+1. **Mechanism extension** — per-source gating/windowing or a raw-slot would
+   let the recipe place the sharp-lobe features the worst-10 need (wire +
+   C++ decoder + ARM + web parity — a separate project).
+2. **Per-wave ceiling report** — flag frames whose residual mass sits in
+   sharp-feature regions (detectable from the diff: narrow high-|err| bursts)
+   as "mechanism-limited" rather than "fit failed".
+3. **Raw 256-pt table bypass** — if the device accepts raw wavetable upload,
+   store the resampled frame directly for inexpressible targets (zero
+   mechanism cost; the A/B "original" side already ships `target[256]`).
+
+### 7.6 Case study: Roikat_6042_02 — "the fitter won't pick the sine"
+
+The frame looks like a sine (h=1, φ=0) with triangles on top, and the fit
+recipe has no Sine source (Pinch + Cubed + Cubed + Asym Tri + Additive Shape).
+Spectrum of `target[256]`: fundamental 1.043 (pure sine phase), ALL even
+harmonics 0, odd k=3..15 nearly FLAT (0.09/0.12/0.16/0.14/0.10, peak k=7).
+A true triangle decays 1/k² (0.11/0.04/0.02) — so the "triangles" are a wide
+odd-harmonic ridge (a peaked sine in the original table), not a triangle.
+Measured (CLI `--render`, exact rms vs target):
+
+| recipe | rms |
+|---|---|
+| fitter (Pinch h≈0.94 carrier + Additive Shape + …) | **0.0774** |
+| Sine h=1 + Additive Shape(k3,5,7 from DFT) | 0.1521 |
+| Sine h=1 + Waveshape(Atan, 1-D drive scan) | 0.1897 |
+| Sine h=1 + Triangle (joint LSQ — triangle coef → 0.000) | 0.2145 |
+| Sine h=1 only | 0.2161 |
+| floor: k≥9 tail, unreachable by the 8-harmonic warp | 0.1395 |
+
+Slot-1 rank reproduction (LSQ g+b of one shape vs target): **Pinch h=1 is #1
+(0.1649), Sine h=1 is #2 (0.2168)** — the fitter sees the sine; Pinch simply
+explains more variance (fundamental + built-in odd harmonics). So the recipe
+is not wrong, it is 2–3× BETTER in rms than the visually-obvious one; the
+opacity is a by-product of the mechanism's structure: any correlated carrier +
+Additive Shape (a global 8-term Fourier series, absolute k=1..8, inserted by
+exact linear LSQ) does the spectral work. The 8-term ceiling is exactly why
+sharp-edged frames fail (§7.3).
+
+Cheap fitter-side options (not implemented, need a user call):
+* **Sine prior in the beam** — always include Sine(h≈1..2) among skeleton/
+  restart candidates even outside the top-2 rank (+1–2 renders). Yields
+  interpretable recipes wherever the sine genuinely wins the exact score.
+* **DFT skeleton competitor** — build a structurally-"human" candidate
+  (fundamental from the strongest DFT bin + odd-harmonic carrier + DFT-
+  initialized Additive Shape) and let it compete in the beam on exact rms.

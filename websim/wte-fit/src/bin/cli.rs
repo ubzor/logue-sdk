@@ -24,7 +24,7 @@
 use std::fs;
 use std::io::Write;
 
-use wte_fit::fit::{Budget, FitOutput};
+use wte_fit::fit::{Budget, FitOutput, FitTiming};
 use wte_fit::mech::{self, RenderCfg};
 use wte_fit::types::WaveConfig;
 
@@ -121,11 +121,15 @@ fn main() {
     let mut budget = Budget::Fast;
     let mut seed: u64 = 12345;
     let mut out_path: Option<String> = None;
+    let mut do_time = false;
+    let mut diag_sym = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--fast" => budget = Budget::Fast,
             "--precise" => budget = Budget::Precise,
+            "--time" => do_time = true,
+            "--diag-sym" => diag_sym = true,
             "--seed" => {
                 i += 1;
                 seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(seed);
@@ -155,8 +159,40 @@ fn main() {
         }
     };
     let source_name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let result: Result<FitOutput, _> =
-        wte_fit::fit::fit_bytes(&bytes, Some(&source_name), budget, seed);
+
+    // ---- --diag-sym: skeleton vs full rms per symmetry combo -----------------
+    if diag_sym {
+        let rows = match wte_fit::fit::sym_diagnosis(&bytes, budget, seed) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        };
+        eprintln!(
+            "[wtefit:diag-sym] {} ({}):",
+            source_name, budget.name()
+        );
+        let mut line = String::new();
+        for (inv, mir, s, f) in &rows {
+            line.push_str(&format!("  i={inv} m={mir}: skel={s:.5} full={f:.5}   "));
+        }
+        eprintln!("{line}");
+        return;
+    }
+
+    let mut timing = if do_time {
+        FitTiming::enabled()
+    } else {
+        FitTiming::disabled()
+    };
+    let result: Result<FitOutput, _> = wte_fit::fit::fit_bytes_timed(
+        &bytes,
+        Some(&source_name),
+        budget,
+        seed,
+        &mut timing,
+    );
     let out = match result {
         Ok(o) => o,
         Err(e) => {
@@ -241,6 +277,23 @@ fn main() {
         m.fit_rms,
         out.ms
     );
+
+    // --time: per-stage wall-clock breakdown (stderr; the JSON contract on
+    // stdout/--out is unchanged).
+    if do_time {
+        let mut stages = serde_json::Map::new();
+        for (name, ms) in &timing.stages {
+            stages.insert((*name).to_string(), serde_json::json!(ms));
+        }
+        eprintln!(
+            "[wtefit:time] {}",
+            serde_json::json!({
+                "ms": out.ms,
+                "stages": stages,
+                "cmaesEvals": timing.cmaes_evals,
+            })
+        );
+    }
 
     let json = serde_json::to_string_pretty(&out).unwrap();
     match out_path {

@@ -15,6 +15,40 @@
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
+/// Early-stop rule for `run`: stop when `window` consecutive generations fail
+/// to improve the best by more than `tol` (relative to max(best, 1)), or when
+/// the best reaches `floor` (rms scale: 3e-5 ≈ 0.004% of a unit-amplitude
+/// target). `window == 0` disables the rule. Pure function of the trajectory
+/// — deterministic for a fixed seed.
+#[derive(Clone, Copy, Debug)]
+pub struct Plateau {
+    pub window: usize,
+    pub tol: f64,
+    pub floor: f64,
+}
+
+impl Plateau {
+    pub fn disabled() -> Self {
+        Self { window: 0, tol: 0.0, floor: f64::INFINITY }
+    }
+    /// Production default (shipped values), with env overrides for
+    /// calibration: `WTEFIT_PLATEAU=0` disables; `WTEFIT_PLATEAU_WINDOW` /
+    /// `WTEFIT_PLATEAU_TOL` / `WTEFIT_PLATEAU_FLOOR` override components.
+    /// (env is empty on wasm — defaults apply.)
+    pub fn production() -> Self {
+        if std::env::var("WTEFIT_PLATEAU").ok().as_deref() == Some("0") {
+            return Self::disabled();
+        }
+        let window = std::env::var("WTEFIT_PLATEAU_WINDOW")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(25);
+        let tol = std::env::var("WTEFIT_PLATEAU_TOL")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(1e-6);
+        let floor = std::env::var("WTEFIT_PLATEAU_FLOOR")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(3e-5);
+        Self { window, tol, floor }
+    }
+}
+
 pub struct Cmaes {
     n: usize,
     lam: usize,
@@ -153,11 +187,33 @@ impl Cmaes {
     }
 
     /// Run until the eval budget is exhausted. Returns the global best.
-    pub fn run<F: FnMut(&[f64]) -> f64>(&mut self, mut f: F, budget: usize) -> (Vec<f64>, f64) {
+    pub fn run<F: FnMut(&[f64]) -> f64>(
+        &mut self,
+        mut f: F,
+        budget: usize,
+        plateau: Plateau,
+    ) -> (Vec<f64>, f64) {
+        let mut baseline = f64::INFINITY; // best_f at the last progress point
+        let mut stalled = 0usize;
         while self.evals + self.lam as u64 <= budget as u64 {
             self.step(&mut f);
             if !self.sigma.is_finite() || self.sigma > 1e30 || self.sigma < 1e-15 {
                 break;
+            }
+            if plateau.window > 0 {
+                if self.best_f < plateau.floor {
+                    break;
+                }
+                let tol = plateau.tol * baseline.max(1.0);
+                if self.best_f < baseline - tol {
+                    baseline = self.best_f;
+                    stalled = 0;
+                } else {
+                    stalled += 1;
+                    if stalled >= plateau.window {
+                        break;
+                    }
+                }
             }
         }
         (self.best_x.clone(), self.best_f)
@@ -324,19 +380,19 @@ mod tests {
         let x0: Vec<f64> = vec![0.42; n];
         let f0 = quad(&x0);
         let mut cma = Cmaes::new(x0.clone(), 0.2, 42);
-        let (xb, fb) = cma.run(&mut quad, 4000);
+        let (xb, fb) = cma.run(&mut quad, 4000, Plateau::disabled());
         assert!(fb <= f0 + 1e-12, "never worse: best {fb} <= start {f0}");
         assert!(fb < 0.02 * f0, "converges toward the minimum: best {fb} vs start {f0}");
         assert!(xb.iter().all(|v| v.is_finite()), "no NaN/Inf in result");
         assert!(cma.evals <= 4000, "budget respected: {} evals", cma.evals);
         // determinism: identical seed -> identical trajectory
         let mut cma2 = Cmaes::new(x0.clone(), 0.2, 42);
-        let (xb2, fb2) = cma2.run(&mut quad, 4000);
+        let (xb2, fb2) = cma2.run(&mut quad, 4000, Plateau::disabled());
         assert_eq!(fb, fb2);
         assert!(xb.iter().zip(&xb2).all(|(a, b)| a == b));
         // different seed: still never worse
         let mut cma3 = Cmaes::new(x0.clone(), 0.2, 43);
-        let (_xb3, fb3) = cma3.run(&mut quad, 4000);
+        let (_xb3, fb3) = cma3.run(&mut quad, 4000, Plateau::disabled());
         assert!(fb3 <= f0 + 1e-12);
     }
 
@@ -347,7 +403,7 @@ mod tests {
             (x[0] - 0.3) * (x[0] - 0.3)
         }
         let mut cma = Cmaes::new(vec![0.5], 0.1, 7);
-        let (x, f) = cma.run(&mut sq1, 10);
+        let (x, f) = cma.run(&mut sq1, 10, Plateau::disabled());
         assert!(f.is_finite() && x.iter().all(|v| v.is_finite()));
     }
 }

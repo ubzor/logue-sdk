@@ -20,7 +20,7 @@
 //!      final rmsErr > 0.05 (perturbed best + top skeleton candidates)
 //!   6. snap everything to the wire grids, metrics, JSON-ready config
 
-use crate::cmaes::Cmaes;
+use crate::cmaes::{Cmaes, Plateau};
 use crate::mech::*;
 use crate::resample;
 use crate::types::*;
@@ -43,6 +43,52 @@ fn now_ms() -> f64 {
             .unwrap_or_default()
             .as_secs_f64()
             * 1e3
+    }
+}
+
+/// Per-stage wall-clock accounting (`wtefit-cli --time`, native only).
+/// Target-neutral by construction: the clock is `now_ms()` (the same one the
+/// `ms` contract field uses) and the disabled clock is a single branch — no
+/// clock reads, no allocation, zero influence on the search.
+#[derive(Debug)]
+pub struct FitTiming {
+    pub on: bool,
+    /// (stage, cumulative ms over all four symmetry fits).
+    pub stages: Vec<(&'static str, u64)>,
+    /// CMA-ES objective evaluations actually consumed (main + restarts,
+    /// summed over all symmetry fits).
+    pub cmaes_evals: usize,
+    /// Open laps: call sites are always properly nested (begin…end pairs),
+    /// so a LIFO stack of start times is sufficient.
+    stack: Vec<f64>,
+}
+
+impl FitTiming {
+    pub fn disabled() -> Self {
+        Self { on: false, stages: Vec::new(), cmaes_evals: 0, stack: Vec::new() }
+    }
+    pub fn enabled() -> Self {
+        Self { on: true, stages: Vec::new(), cmaes_evals: 0, stack: Vec::new() }
+    }
+    /// Open a lap at a stage start (call `end` at the stage boundary).
+    #[inline]
+    pub fn begin(&mut self) {
+        if self.on {
+            self.stack.push(now_ms());
+        }
+    }
+    /// Close the innermost lap: fold the elapsed ms into the named bucket.
+    pub fn end(&mut self, name: &'static str) {
+        if !self.on {
+            return;
+        }
+        let t0 = self.stack.pop().unwrap_or_else(now_ms);
+        let ms = (now_ms() - t0).max(0.0) as u64;
+        if let Some(e) = self.stages.iter_mut().find(|s| s.0 == name) {
+            e.1 += ms;
+        } else {
+            self.stages.push((name, ms));
+        }
     }
 }
 
@@ -70,12 +116,18 @@ impl Budget {
             Budget::Precise => "precise",
         }
     }
-    /// Total CMA-ES eval budget (objective = one quantized render + RMS).
+    /// Total CMA-ES eval budget per symmetry fit (objective = one quantized
+    /// render + RMS). fast doubled 6000→12000 when the warp/rank pre-stages
+    /// became ~4x cheaper (stage 1): the saved wall-clock is redirected into
+    /// polish.
     pub fn cmaes_evals(self) -> usize {
-        match self {
-            Budget::Fast => 6000,
-            Budget::Precise => 80000,
-        }
+        std::env::var("WTEFIT_CMA_EVALS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(match self {
+                Budget::Fast => 12000,
+                Budget::Precise => 80000,
+            })
     }
     /// Fraction of the CMA-ES budget the MAIN run gets (the rest: restarts).
     pub fn cmaes_main_frac(self) -> f64 {
@@ -101,12 +153,44 @@ impl Budget {
             Budget::Precise => 400,
         }
     }
-    /// Coarse warp-param grid step count (per param, before local refinement).
+    /// Warp-param grid step count (per param, for the REFINED pass: top-N
+    /// survivors get this grid + the local ±16/±3 windows). Stage-1 corpus
+    /// gate (64 frames): the coarser 128/256 lost up to 0.033 rms on some
+    /// frames (warp selection on the coarse screen) → back to the original
+    /// 256/512. The two-pass structure (coarse screen for all, refined grid
+    /// only for top-N) still keeps the warp stage ~2x faster than the old
+    /// all-refined 256/512. WTEFIT_GRID_STEPS overrides (calibration).
     pub fn grid_steps(self) -> usize {
-        match self {
-            Budget::Fast => 256,
-            Budget::Precise => 512,
-        }
+        std::env::var("WTEFIT_GRID_STEPS")
+            .ok().and_then(|s| s.parse().ok())
+            .unwrap_or(match self {
+                Budget::Fast => 256,
+                Budget::Precise => 512,
+            })
+    }
+    /// Coarser grid for the candidate SCREEN pass (losing trials never see
+    /// the refined grid — 64/128 measured safe on the corpus gate; 32/16
+    /// lost ~11% rms on the calibration frame).
+    pub fn grid_steps_screen(self) -> usize {
+        std::env::var("WTEFIT_GRID_SCREEN")
+            .ok().and_then(|s| s.parse().ok())
+            .unwrap_or(match self {
+                Budget::Fast => 64,
+                Budget::Precise => 128,
+            })
+    }
+    /// Coarse phase candidates for the LUT rank scan. The 256-φ rescan
+    /// recovers the phase OF A PAIR, but the coarse φ decides which (type,h)
+    /// pairs survive the top_pairs cut — 8 lost up to 0.031 rms on corpus
+    /// frame 22 (a wrong pair ranked in, the true pair cut) → 16 ships.
+    /// WTEFIT_COARSE_PHI overrides (calibration).
+    pub fn coarse_phi(self) -> usize {
+        std::env::var("WTEFIT_COARSE_PHI")
+            .ok().and_then(|s| s.parse().ok())
+            .unwrap_or(match self {
+                Budget::Fast => 16,
+                Budget::Precise => 16,
+            })
     }
     pub fn additive_mix_steps(self) -> usize {
         match self {
@@ -127,6 +211,10 @@ pub struct MetricsJson {
     pub fit_rms: f64,
     pub rms_err: f64,
     pub max_err: f64,
+    /// Index (in the 256-pt natural frame) of the first point achieving
+    /// `max_err`. Additive contract field (old .fit.json lack it).
+    #[serde(default)]
+    pub max_err_idx: usize,
     pub corr: f64,
 }
 
@@ -157,13 +245,36 @@ pub fn fit_bytes(
     budget: Budget,
     seed: u64,
 ) -> Result<FitOutput, WavError> {
+    let mut timing = FitTiming::disabled();
+    fit_bytes_timed(bytes, source_name, budget, seed, &mut timing)
+}
+
+pub fn fit_bytes_timed(
+    bytes: &[u8],
+    source_name: Option<&str>,
+    budget: Budget,
+    seed: u64,
+    timing: &mut FitTiming,
+) -> Result<FitOutput, WavError> {
     let t0 = now_ms();
+    timing.begin();
     let w = wav::parse(bytes)?;
     let target = resample::to_256(&w.samples);
+    timing.end("prep");
 
-    // Step 1: symmetry — all 4 combos; transform the target, record the flags.
-    let mut best: Option<(RenderCfg, Metrics)> = None;
-    for (invert, mirror) in [(false, false), (true, false), (false, true), (true, true)] {
+    // Step 1: symmetry — all 4 combos, in two passes (stage 1):
+    //   pass 1 — SKELETON-only fit per combo (rank+rescan are the cheap part;
+    //            ~70% of a full fit's wall-clock is the warp/CMA stages);
+    //   pass 2 — full pipeline only for the combos whose skeleton score is
+    //            within K·best + ABS (env-tunable, default 3×+2e-2), and it
+    //            REUSES the pass-1 skeleton (rank/rescan run once per combo).
+    // A combo that loses by that margin at the skeleton stage effectively
+    // never wins after polish (corpus-gated: any regression on the benchmark
+    // flips the margin).
+    // The natural-space metrics are compared as before.
+    let combos = [(false, false), (true, false), (false, true), (true, true)];
+    let mut skel: Vec<(bool, bool, f64, FitParts)> = Vec::new();
+    for &(invert, mirror) in &combos {
         let mut t = target;
         if mirror {
             t.reverse();
@@ -175,9 +286,44 @@ pub fn fit_bytes(
         }
         // The search fits the TRANSFORMED target with a modifier-free config
         // (double-applying the modifier inside the search would cancel it).
-        // The winning combo's flags ride on the final config for the natural
-        // metrics (and the JSON contract).
-        let mut cfg = fit_one(&t, budget, seed);
+        timing.begin();
+        let p = fit_one(&t, budget, seed, timing, Phase::Skeleton, None);
+        timing.end("symfit");
+        let mut cfg = p.cfg.clone();
+        cfg.invert = invert;
+        cfg.mirror = mirror;
+        let mut row = vec![0.0f64; EDITOR_POINTS];
+        render(&cfg, EDITOR_POINTS, 0, &mut row);
+        skel.push((invert, mirror, rms_err(&target, &row), p)); // NATURAL space
+    }
+    skel.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+    // Stage-1 tuning knobs (env-overridable for calibration; defaults ship):
+    // a combo gets the full pipeline while its skeleton rms ≤ K·best + ABS.
+    let k = std::env::var("WTEFIT_SYM_K").ok().and_then(|s| s.parse().ok()).unwrap_or(3.0);
+    let abs = std::env::var("WTEFIT_SYM_ABS").ok().and_then(|s| s.parse().ok()).unwrap_or(2e-2);
+    let cutoff = k * skel[0].2 + abs;
+
+    let mut best: Option<(RenderCfg, Metrics)> = None;
+    for (i, e) in skel.iter().enumerate() {
+        let (invert, mirror, s, p) = (e.0, e.1, e.2, &e.3);
+        // The best skeleton always gets the full pipeline; the rest only if
+        // their skeleton is close enough to potentially win after polish.
+        if i > 0 && s > cutoff {
+            break; // skel is sorted — the rest are no closer
+        }
+        let mut t = target;
+        if mirror {
+            t.reverse();
+        }
+        if invert {
+            for x in t.iter_mut() {
+                *x = -*x;
+            }
+        }
+        timing.begin();
+        let p2 = fit_one(&t, budget, seed, timing, Phase::Full, Some(p));
+        timing.end("symfit");
+        let mut cfg = p2.cfg;
         cfg.invert = invert;
         cfg.mirror = mirror;
         let mut row = vec![0.0f64; EDITOR_POINTS];
@@ -209,11 +355,51 @@ pub fn fit_bytes(
             fit_rms: m.fit_rms,
             rms_err: m.rms_err,
             max_err: m.max_err,
+            max_err_idx: m.max_err_idx,
             corr: m.corr,
         },
         budget: budget.name().to_string(),
         ms: (now_ms() - t0).max(0.0) as u64,
     })
+}
+
+/// `--diag-sym` calibration: per symmetry combo, the SKELETON rms and the
+/// FULL rms (all four combos fully fit, pre-pass disabled in effect) — to
+/// pick the symmetry pre-pass margin from data.
+pub fn sym_diagnosis(
+    bytes: &[u8],
+    budget: Budget,
+    seed: u64,
+) -> Result<Vec<(bool, bool, f64, f64)>, WavError> {
+    let w = wav::parse(bytes)?;
+    let target = resample::to_256(&w.samples);
+    let mut out = Vec::new();
+    for (invert, mirror) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut t = target;
+        if mirror {
+            t.reverse();
+        }
+        if invert {
+            for x in t.iter_mut() {
+                *x = -*x;
+            }
+        }
+        let mut row = vec![0.0f64; EDITOR_POINTS];
+        let sk = fit_one(&t, budget, seed, &mut FitTiming::disabled(), Phase::Skeleton, None);
+        let mut scfg = sk.cfg.clone();
+        scfg.invert = invert;
+        scfg.mirror = mirror;
+        render(&scfg, EDITOR_POINTS, 0, &mut row);
+        let s_rms = rms_err(&target, &row);
+        let fc = fit_one(&t, budget, seed, &mut FitTiming::disabled(), Phase::Full, Some(&sk));
+        let mut fcfg = fc.cfg;
+        fcfg.invert = invert;
+        fcfg.mirror = mirror;
+        render(&fcfg, EDITOR_POINTS, 0, &mut row);
+        let f_rms = rms_err(&target, &row);
+        out.push((invert, mirror, s_rms, f_rms));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -267,7 +453,6 @@ pub fn wave_config_from_render(cfg: &RenderCfg, name: &str) -> WaveConfig {
 // Internal: one full fit for a (transformed) target
 // ---------------------------------------------------------------------------
 
-const COARSE_PHI: usize = 16; // coarse phase candidates for the LUT rank scan
 const NOISE: u8 = 19;
 const WAVE_PKT: u8 = 15;
 
@@ -303,21 +488,34 @@ impl Luts {
         Luts { data, width, n }
     }
 
+    /// LUT row for the rank/rescan hot loops: the same linear-interpolation
+    /// values the old per-point `j = floor(x/width); f = x/width − j` lookup
+    /// produced (BIT-IDENTICAL: same x = h·t + φ, same div+floor), but with
+    /// ONE division + one floor per point instead of the old two divisions
+    /// + one floor (the old `get` recomputed x/width for the fraction).
+    /// x stays in [0, 18) for the h/φ wire grids (h ≤ 15.94, φ < 1 → x < 17),
+    /// so the clamp is belt-and-braces (saturates at the last cell).
     #[inline]
-    fn get(&self, ty: u8, x: f64) -> f64 {
-        let d = &self.data[ty as usize].as_ref().unwrap();
-        let mut j = (x / self.width).floor() as isize;
-        if j < 0 {
-            j = 0;
+    fn row_fast(&self, ty: u8, h: f64, phi: f64, out: &mut [f64; EDITOR_POINTS]) {
+        let d = self.data[ty as usize].as_ref().unwrap();
+        let n_last = (self.n - 2) as isize;
+        let w = self.width;
+        for i in 0..EDITOR_POINTS {
+            let x = h * (i as f64 / (EDITOR_POINTS - 1) as f64) + phi; // h*t + p, as render
+            let u = x / w;
+            let mut j = u.floor() as isize;
+            if j < 0 {
+                j = 0;
+            } else if j > n_last {
+                j = n_last;
+            }
+            let f = u - j as f64;
+            out[i] = d[j as usize] * (1.0 - f) + d[j as usize + 1] * f;
         }
-        if j >= (self.n - 1) as isize {
-            j = (self.n - 2) as isize;
-        }
-        let f = x / self.width - j as f64;
-        d[j as usize] * (1.0 - f) + d[j as usize + 1] * f
     }
 }
 
+#[derive(Clone)]
 struct SlotCand {
     type_idx: u8,
     q: u16, // harmonic wire q
@@ -377,12 +575,9 @@ impl FitCtx {
         }
     }
 
-    /// Exact row through a LUT (search only).
-    fn lut_row(&self, ty: u8, h: f64, phi: f64, out: &mut [f64; EDITOR_POINTS]) {
-        for i in 0..EDITOR_POINTS {
-            let x = h * Self::t(i) + phi; // same order as render: h*t + p
-            out[i] = self.luts.get(ty, x);
-        }
+    /// LUT row via the carry walk (rank/rescan hot loops).
+    fn lut_row_fast(&self, ty: u8, h: f64, phi: f64, out: &mut [f64; EDITOR_POINTS]) {
+        self.luts.row_fast(ty, h, phi, out);
     }
 }
 
@@ -452,140 +647,309 @@ fn invert_matrix(m: &[f64]) -> Vec<f64> {
     a.iter().map(|row| row[n..].to_vec()).flatten().collect()
 }
 
+/// How far one `fit_one` run goes: `Skeleton` stops after the greedy
+/// skeleton (for the symmetry pre-pass, where only the rank/rescan stages
+/// matter); `Full` runs the whole pipeline.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Skeleton,
+    Full,
+}
+
+/// Skeleton stage output: the greedy-skeleton config plus the per-slot
+/// candidate lists. Cached between the symmetry pre-pass and the full pass
+/// (stage 1: the rank/rescan stages run ONCE per combo, not twice).
+struct FitParts {
+    cfg: RenderCfg,
+    slot_tops: Vec<Vec<SlotCand>>,
+}
+
 /// One full fit for a (transformed) target, modifier-free. The symmetry flags
-/// are applied by the caller AFTER the fit (see `fit_bytes`).
+/// are applied by the caller AFTER the fit (see `fit_bytes_timed`).
+/// `cached` (Full phase only): a pre-pass skeleton to reuse instead of
+/// re-running the rank/rescan stages.
 fn fit_one(
     target: &[f64; EDITOR_POINTS],
     budget: Budget,
     seed: u64,
-) -> RenderCfg {
+    timing: &mut FitTiming,
+    phase: Phase,
+    cached: Option<&FitParts>,
+) -> FitParts {
+    timing.begin();
     let ctx = FitCtx::new(budget, seed);
+    timing.end("ctx");
     let mut cfg = RenderCfg::empty();
 
     // ---- Step 2: greedy skeleton (Sum) -------------------------------------
-    let rms_prev0 = rms_err(target, &[0.0f64; EDITOR_POINTS]);
-    let mut rms_prev = rms_prev0;
+    // (or the pre-pass skeleton passed in `cached` — the loop is skipped)
     let mut slot_tops: Vec<Vec<SlotCand>> = Vec::new();
+    if cached.is_some() {
+        let c = cached.unwrap();
+        cfg = c.cfg.clone();
+        slot_tops = c.slot_tops.clone();
+    } else {
+        let rms_prev0 = rms_err(target, &[0.0f64; EDITOR_POINTS]);
+        let mut rms_prev = rms_prev0;
 
-    for slot in 0..4 {
-        let mut render_prev = vec![0.0f64; EDITOR_POINTS];
-        render(&cfg, EDITOR_POINTS, 0, &mut render_prev);
-        let mut residual = [0.0f64; EDITOR_POINTS];
-        for i in 0..EDITOR_POINTS {
-            residual[i] = target[i] - render_prev[i];
-        }
+        for slot in 0..4 {
+            timing.begin();
+            let mut render_prev = vec![0.0f64; EDITOR_POINTS];
+            render(&cfg, EDITOR_POINTS, 0, &mut render_prev);
+            let mut residual = [0.0f64; EDITOR_POINTS];
+            for i in 0..EDITOR_POINTS {
+                residual[i] = target[i] - render_prev[i];
+            }
 
-        // Coarse (type, h, φ) rank: LUT rows (exact for Wave Pkt/Noise).
-        let mut pairs: Vec<(f64, u8, u16, u16)> = Vec::with_capacity(30 * 255);
-        let mut row = [0.0f64; EDITOR_POINTS];
-        for ty in 0..30u8 {
-            let has_lut = ty != NOISE && ty != WAVE_PKT;
-            for q in 1..255u16 {
-                let h = dq8_harmonic(q as u8);
-                if ty == NOISE {
-                    // phase does not enter the noise seed — single evaluation
-                    ctx.shape_row(ty, h, 0.0, &mut row);
-                    let (_, _, sse) = lsq_gb(&residual, &row);
-                    pairs.push(((sse / EDITOR_POINTS as f64).sqrt(), ty, q, 0));
-                    continue;
+            // Coarse (type, h, φ) rank: LUT rows (exact for Wave Pkt/Noise).
+            let cphi = budget.coarse_phi();
+            let mut pairs: Vec<(f64, u8, u16, u16)> = Vec::with_capacity(30 * 255);
+            let mut row = [0.0f64; EDITOR_POINTS];
+            for ty in 0..30u8 {
+                let has_lut = ty != NOISE && ty != WAVE_PKT;
+                for q in 1..255u16 {
+                    let h = dq8_harmonic(q as u8);
+                    if ty == NOISE {
+                        // phase does not enter the noise seed — single evaluation
+                        ctx.shape_row(ty, h, 0.0, &mut row);
+                        let (_, _, sse) = lsq_gb(&residual, &row);
+                        pairs.push(((sse / EDITOR_POINTS as f64).sqrt(), ty, q, 0));
+                        continue;
+                    }
+                    let mut best_sse = f64::INFINITY;
+                    let mut best_m = 0u16;
+                    for ci in 0..cphi {
+                        let m = (ci * 256) / cphi;
+                        let phi = dq8_phase(m as u8);
+                        if has_lut {
+                            ctx.lut_row_fast(ty, h, phi, &mut row);
+                        } else {
+                            ctx.shape_row(ty, h, phi, &mut row);
+                        }
+                        let (_, _, sse) = lsq_gb(&residual, &row);
+                        if sse < best_sse {
+                            best_sse = sse;
+                            best_m = m as u16;
+                        }
+                    }
+                    pairs.push(((best_sse / EDITOR_POINTS as f64).sqrt(), ty, q, best_m));
                 }
+            }
+            pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            pairs.truncate(budget.top_pairs());
+            timing.end("rank");
+
+            // 256-φ rescan of the top pairs -> top-3 candidates per slot.
+            // EXACT shape rows: the LUT variant measured ~3% rms cost on the
+            // corpus calibration frame (search-only precision is not free), and
+            // the rescan is only ~1.3 s (top_pairs×256 exact evals).
+            timing.begin();
+            let mut cands: Vec<SlotCand> = Vec::new();
+            for &(_, ty, q, _) in &pairs {
+                let h = dq8_harmonic(q as u8);
                 let mut best_sse = f64::INFINITY;
                 let mut best_m = 0u16;
-                for ci in 0..COARSE_PHI {
-                    let m = (ci * 256) / COARSE_PHI;
+                let mut best_g = 0.0;
+                let mut best_b = 0.0;
+                for m in 0..256u16 {
                     let phi = dq8_phase(m as u8);
-                    if has_lut {
-                        ctx.lut_row(ty, h, phi, &mut row);
-                    } else {
-                        ctx.shape_row(ty, h, phi, &mut row);
-                    }
-                    let (_, _, sse) = lsq_gb(&residual, &row);
+                    ctx.shape_row(ty, h, phi, &mut row);
+                    let (g, b, sse) = lsq_gb(&residual, &row);
                     if sse < best_sse {
                         best_sse = sse;
-                        best_m = m as u16;
+                        best_m = m;
+                        best_g = g;
+                        best_b = b;
                     }
                 }
-                pairs.push(((best_sse / EDITOR_POINTS as f64).sqrt(), ty, q, best_m));
+                cands.push(SlotCand {
+                    type_idx: ty,
+                    q,
+                    m: best_m,
+                    g: best_g,
+                    b: best_b,
+                    lsq_rms: (best_sse / EDITOR_POINTS as f64).sqrt(),
+                    score: f64::INFINITY,
+                });
             }
-        }
-        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        pairs.truncate(budget.top_pairs());
-
-        // Exact 256-φ rescan of the top pairs -> top-3 candidates per slot.
-        let mut cands: Vec<SlotCand> = Vec::new();
-        for &(_, ty, q, _) in &pairs {
-            let h = dq8_harmonic(q as u8);
-            let mut best_sse = f64::INFINITY;
-            let mut best_m = 0u16;
-            let mut best_g = 0.0;
-            let mut best_b = 0.0;
-            for m in 0..256u16 {
-                let phi = dq8_phase(m as u8);
-                ctx.shape_row(ty, h, phi, &mut row);
-                let (g, b, sse) = lsq_gb(&residual, &row);
-                if sse < best_sse {
-                    best_sse = sse;
-                    best_m = m;
-                    best_g = g;
-                    best_b = b;
-                }
+            cands.sort_by(|a, b| a.lsq_rms.partial_cmp(&b.lsq_rms).unwrap());
+            // Top-5 pool (was 3): the exact-scored winner commits the
+            // skeleton; the rest feed the beam — a wider pool = more
+            // diverse restart structures for the same rescan cost (the
+            // rescan covers all top pairs; only exact scoring pays +2
+            // renders per slot).
+            cands.truncate(5);
+            timing.end("rescan");
+            if cands.is_empty() {
+                break;
             }
-            cands.push(SlotCand {
-                type_idx: ty,
-                q,
-                m: best_m,
-                g: best_g,
-                b: best_b,
-                lsq_rms: (best_sse / EDITOR_POINTS as f64).sqrt(),
-                score: f64::INFINITY,
-            });
-        }
-        cands.sort_by(|a, b| a.lsq_rms.partial_cmp(&b.lsq_rms).unwrap());
-        cands.truncate(3);
-        if cands.is_empty() {
-            break;
-        }
 
-        // Exact (quantized) scoring of the top-3; commit the best if the
-        // improvement is meaningful (stop rule: < 1e-4).
-        for c in cands.iter_mut() {
-            let mut try_cfg = cfg.clone();
-            try_cfg.src[slot] = source_from_cand(c);
-            let mut rrow = vec![0.0f64; EDITOR_POINTS];
-            render(&try_cfg, EDITOR_POINTS, 0, &mut rrow);
-            c.score = rms_err(target, &rrow);
-        }
-        cands.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap());
-        let best_cand = &cands[0];
-        if rms_prev - best_cand.score < 1e-4 {
-            break; // no meaningful improvement
-        }
-        cfg.src[slot] = source_from_cand(best_cand);
-        rms_prev = best_cand.score;
-        slot_tops.push(cands);
+            // Exact (quantized) scoring of the top-3; commit the best if the
+            // improvement is meaningful (stop rule: < 1e-4).
+            timing.begin();
+            for c in cands.iter_mut() {
+                let mut try_cfg = cfg.clone();
+                try_cfg.src[slot] = source_from_cand(c);
+                let mut rrow = vec![0.0f64; EDITOR_POINTS];
+                render(&try_cfg, EDITOR_POINTS, 0, &mut rrow);
+                c.score = rms_err(target, &rrow);
+            }
+            cands.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap());
+            timing.end("score");
+            let best_cand = &cands[0];
+            if rms_prev - best_cand.score < 1e-4 {
+                break; // no meaningful improvement
+            }
+            cfg.src[slot] = source_from_cand(best_cand);
+            rms_prev = best_cand.score;
+            slot_tops.push(cands);
+    }
     }
     let k_sources = slot_tops.len();
     if k_sources == 0 {
         // nothing to fit — modifiers + empty recipe
-        return cfg;
+        return FitParts { cfg, slot_tops };
+    }
+    if phase != Phase::Full {
+        // Skeleton-only pass (symmetry pre-rank): stop before combine/warps/
+        // CMA-ES — ~70% of a full fit's wall-clock.
+        return FitParts { cfg, slot_tops };
     }
 
-    // Keep the skeleton for CMA-ES restarts (before combine/warp changes).
+    // Beam skeletons: the greedy commits slots one at a time (each choice
+    // scored against the PARTIAL render), but slot interactions can make the
+    // greedy path suboptimal — on the corpus' hard frames the skeleton, not
+    // the polish, is the quality ceiling. Enumerate the top-2 per slot (product
+    // ≤ 2^4 = 16 Sum skeletons, incl. the greedy base = all top-1s), score by
+    // EXACT full render, keep the 3 best. The MAIN pipeline stays on the greedy
+    // base: running it on the beam best (skeleton-only score) changes the CMA
+    // trajectory and landed in a WORSE local optimum on 6042_27 (0.0982 vs
+    // 0.0930 greedy, corpus gate) — so the beam skeletons serve the CMA-ES
+    // RESTARTS only (extra diversity, same role as the old alt_skeletons).
+    // Cost: ≤16 renders (~2 ms). WTEFIT_BEAM=0 disables (calibration).
+    timing.begin();
+    let greedy_base = cfg.clone();
+    let skeletons = if std::env::var("WTEFIT_BEAM")
+        .ok()
+        .as_deref()
+        == Some("0")
+    {
+        vec![greedy_base.clone()]
+    } else {
+        beam_skeletons(&greedy_base, &slot_tops, target)
+    };
+    timing.end("altskel");
     let skeleton = cfg.clone();
-    let skeletons = alt_skeletons(&skeleton, &slot_tops, target);
 
     // ---- Step 3: combine ----------------------------------------------------
     if k_sources >= 2 {
+        timing.begin();
         cfg = try_combine(&ctx, &cfg, target, k_sources, budget);
+        timing.end("combine");
     }
 
     // ---- Step 4: warps -------------------------------------------------------
+    timing.begin();
     cfg = add_warps(&ctx, &cfg, target, budget);
+    timing.end("warps");
 
     // ---- Step 5: CMA-ES polish (+ multi-restart) -----------------------------
-    cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeletons, target, budget, seed);
+    cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeletons, target, budget, seed, timing);
 
-    cfg.snapped()
+    // ---- Step 6: prune degenerate warps --------------------------------------
+    timing.begin();
+    let (cfg, _rms) = prune_warps(&cfg, target);
+    timing.end("prune");
+
+    FitParts { cfg: cfg.snapped(), slot_tops }
+}
+
+/// rms of a (modifier-bearing) config against the target — one render.
+fn rms_of(cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) -> f64 {
+    let mut row = vec![0.0f64; EDITOR_POINTS];
+    render(cfg, EDITOR_POINTS, 0, &mut row);
+    rms_err(target, &row)
+}
+
+/// Physically remove one output warp (shift the tail down).
+fn remove_out(cfg: &mut RenderCfg, pos: usize) {
+    let n = cfg.nout as usize;
+    for k in pos..n - 1 {
+        cfg.out[k] = cfg.out[k + 1];
+    }
+    cfg.out[n - 1] = ZERO_WARP;
+    cfg.nout = (n - 1) as u8;
+}
+
+/// Physically remove one per-source warp.
+fn remove_src(cfg: &mut RenderCfg, s: usize, pos: usize) {
+    let r = &mut cfg.src[s];
+    let n = r.nwarps as usize;
+    for k in pos..n - 1 {
+        r.warps[k] = r.warps[k + 1];
+    }
+    r.warps[n - 1] = ZERO_WARP;
+    r.nwarps = (n - 1) as u8;
+}
+
+/// Post-fit cleanup: iteratively drop warps whose removal costs no more than
+/// max(1e-4, rel·cur) in rms. The warp adder keeps a warp that beats the
+/// current by ≥1e-5, so near-degenerate ones (a 3rd Bitcrush in a stack, a
+/// tiny Asym) can pile up chasing noise; pruning drops them at a bounded cost
+/// and yields a cleaner (shorter, more editable) recipe. Fixpoint loop: after
+/// any removal the stack shifted, so the sweep restarts. Terminates: each
+/// removal strictly lowers the warp count (≤ 40 total).
+/// WTEFIT_PRUNE=0 disables; WTEFIT_PRUNE_REL overrides the relative tol.
+fn prune_warps(cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) -> (RenderCfg, f64) {
+    if std::env::var("WTEFIT_PRUNE").ok().as_deref() == Some("0") {
+        return (cfg.clone(), rms_of(cfg, target));
+    }
+    let rel = std::env::var("WTEFIT_PRUNE_REL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0015);
+    let mut cfg = cfg.clone();
+    let mut cur = rms_of(&cfg, target);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let tol = 1e-4_f64.max(rel * cur);
+        // Output stack first (top position last — removing the top never
+        // shifts the remaining positions).
+        for pos in (0..cfg.nout as usize).rev() {
+            let mut t = cfg.clone();
+            remove_out(&mut t, pos);
+            let r = rms_of(&t, target);
+            if r <= cur + tol {
+                cfg = t;
+                cur = r;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            for s in 0..4usize {
+                if !cfg.src[s].enabled || cfg.src[s].nwarps == 0 {
+                    continue;
+                }
+                for pos in (0..cfg.src[s].nwarps as usize).rev() {
+                    let mut t = cfg.clone();
+                    remove_src(&mut t, s, pos);
+                    let r = rms_of(&t, target);
+                    if r <= cur + tol {
+                        cfg = t;
+                        cur = r;
+                        changed = true;
+                        break;
+                    }
+                }
+                if changed {
+                    break;
+                }
+            }
+        }
+    }
+    (cfg, cur)
 }
 
 fn source_from_cand(c: &SlotCand) -> RSource {
@@ -605,26 +969,41 @@ fn source_from_cand(c: &SlotCand) -> RSource {
     }
 }
 
-/// Alternative skeletons: for each slot, swap in its 2nd/3rd candidate,
-/// score by full render, keep the 2–3 best distinct full skeletons.
-fn alt_skeletons(
+/// Beam skeletons: enumerate the TOP-2 candidates per slot (product ≤ 2^4 = 16
+/// Sum-only skeletons — the greedy base, all top-1s, is one of them), score
+/// each by an exact full render, return the 3 best. Cost: ≤16 renders.
+/// beam[0] is never worse than the greedy skeleton (the base is in the
+/// product). The returned list doubles as the CMA-ES restart structures.
+fn beam_skeletons(
     base: &RenderCfg,
     slot_tops: &[Vec<SlotCand>],
     target: &[f64; EDITOR_POINTS],
 ) -> Vec<RenderCfg> {
-    let mut alts: Vec<(f64, RenderCfg)> = Vec::new();
+    let mut cfgs: Vec<RenderCfg> = vec![base.clone()];
     for (slot, tops) in slot_tops.iter().enumerate() {
-        for alt in tops.iter().skip(1) {
-            let mut c = base.clone();
-            c.src[slot] = source_from_cand(alt);
-            let mut rrow = vec![0.0f64; EDITOR_POINTS];
-            render(&c, EDITOR_POINTS, 0, &mut rrow);
-            alts.push((rms_err(target, &rrow), c));
+        let n2 = tops.len().min(2);
+        let mut next: Vec<RenderCfg> = Vec::with_capacity(cfgs.len() * n2);
+        for c in &cfgs {
+            for ch in 0..n2 {
+                if ch == 0 {
+                    next.push(c.clone()); // base already carries tops[0] here
+                } else {
+                    let mut t = c.clone();
+                    t.src[slot] = source_from_cand(&tops[ch]);
+                    next.push(t);
+                }
+            }
         }
+        cfgs = next;
     }
-    alts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    alts.truncate(3);
-    alts.into_iter().map(|(_, c)| c).collect()
+    let mut scored: Vec<(f64, RenderCfg)> = Vec::with_capacity(cfgs.len());
+    for c in cfgs {
+        let mut rrow = vec![0.0f64; EDITOR_POINTS];
+        render(&c, EDITOR_POINTS, 0, &mut rrow);
+        scored.push((rms_err(target, &rrow), c));
+    }
+    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    scored.into_iter().take(3).map(|(_, c)| c).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -881,6 +1260,9 @@ fn default_params(ty: u8) -> [f64; 9] {
 
 /// Coordinate-ascent optimize one warp (in place). Returns the final RMS.
 /// `ctx` used for the Additive Shape LSQ; `where` locates the warp.
+/// `refine=false` is the SCREEN pass (coarse grid, no refinement windows —
+/// for candidate selection); `refine=true` is the full treatment for the
+/// committed winner (grid_steps + local refinement).
 fn optimize_warp(
     ctx: &FitCtx,
     cfg: &mut RenderCfg,
@@ -888,6 +1270,7 @@ fn optimize_warp(
     target: &[f64; EDITOR_POINTS],
     budget: Budget,
     current_best: f64,
+    refine: bool,
 ) -> f64 {
     let ty = where_.warp(cfg).type_idx;
     let mut row = vec![0.0f64; EDITOR_POINTS];
@@ -983,7 +1366,11 @@ fn optimize_warp(
 
     // Coordinate ascent over numeric params (wire-grid coarse + local refine).
     let meta = WARP_META[ty as usize];
-    let steps = budget.grid_steps();
+    let steps = if refine {
+        budget.grid_steps()
+    } else {
+        budget.grid_steps_screen()
+    };
     for k in 0..meta.params.len() {
         let pm = &meta.params[k];
         if pm.is_enum {
@@ -1044,8 +1431,17 @@ fn optimize_warp(
             }
             q = (q as usize + step) as u16;
         }
-        // local refinements (±16 step 1, then ±3 step 1)
-        for win in [16usize, 3usize] {
+        // local refinements (±16 step 1, then ±3 step 1) — full treatment only
+        for win in {
+            if refine {
+                [16usize, 3usize]
+            } else {
+                [0usize, 0usize]
+            }
+        } {
+            if win == 0 {
+                continue;
+            }
             let lo = best_q.saturating_sub(win as u16);
             let hi = (best_q + win as u16).min(4095);
             let mut q = lo;
@@ -1074,11 +1470,17 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
     };
 
     // Output-stack loop: commit the best-improving candidate per round.
+    // Stage 1 two-pass: (1) SCREEN all candidates on the coarse grid;
+    // (2) full-grid treatment of the top-N survivors (default 3 — a
+    // candidate losing the coarse grid can still win after refinement).
+    // Only the best refined trial is committed.
+    let topn = std::env::var("WTEFIT_WARP_TOPN")
+        .ok().and_then(|s| s.parse().ok()).unwrap_or(3usize);
     loop {
         if cfg.nout >= 8 {
             break;
         }
-        let mut best_trial: Option<(RenderCfg, f64)> = None;
+        let mut survivors: Vec<(RenderCfg, f64)> = Vec::new();
         for &ty in OUT_CANDIDATES.iter() {
             if cfg.nout >= 8 {
                 break;
@@ -1091,11 +1493,24 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
                 p: default_params(ty),
             };
             trial.nout += 1;
-            let r = optimize_warp(ctx, &mut trial, WarpPos::Out(pos), target, budget, best_rms);
+            let r = optimize_warp(ctx, &mut trial, WarpPos::Out(pos), target, budget, best_rms, false);
             if r < best_rms - 1e-5 {
-                if best_trial.as_ref().map_or(true, |(_, rb)| r < *rb) {
-                    best_trial = Some((trial, r));
-                }
+                survivors.push((trial, r));
+            }
+        }
+        if survivors.is_empty() {
+            break;
+        }
+        survivors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        survivors.truncate(topn);
+        let mut best_trial: Option<(RenderCfg, f64)> = None;
+        for (mut trial, r0) in survivors {
+            // Full-grid treatment (each survivor refines its own coarse
+            // optimum independently).
+            let pos = trial.nout as usize - 1;
+            let r = optimize_warp(ctx, &mut trial, WarpPos::Out(pos), target, budget, r0, true);
+            if best_trial.as_ref().map_or(true, |(_, rb)| r < *rb) {
+                best_trial = Some((trial, r));
             }
         }
         match best_trial {
@@ -1108,8 +1523,9 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
     }
 
     // Per-source loop: Wavefold/Asym/Waveshape per enabled source.
+    // Same two-pass scheme as the output loop (screen all, refine top-N).
     loop {
-        let mut best_trial: Option<(RenderCfg, f64)> = None;
+        let mut survivors: Vec<(RenderCfg, f64, WarpPos)> = Vec::new();
         for s in 0..4 {
             if !cfg.src[s].enabled {
                 continue;
@@ -1126,16 +1542,27 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
                     p: default_params(ty),
                 };
                 trial.src[s].nwarps += 1;
-                let r = optimize_warp(ctx, &mut trial, WarpPos::Source(s, pos), target, budget, best_rms);
+                let pos_ref = WarpPos::Source(s, pos);
+                let r = optimize_warp(ctx, &mut trial, pos_ref, target, budget, best_rms, false);
                 if r < best_rms - 1e-5 {
-                    if best_trial.as_ref().map_or(true, |(_, rb)| r < *rb) {
-                        best_trial = Some((trial, r));
-                    }
+                    survivors.push((trial, r, pos_ref));
                 }
             }
         }
+        if survivors.is_empty() {
+            break;
+        }
+        survivors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        survivors.truncate(topn);
+        let mut best_trial: Option<(RenderCfg, f64, WarpPos)> = None;
+        for (mut trial, r0, pos_ref) in survivors {
+            let r = optimize_warp(ctx, &mut trial, pos_ref, target, budget, r0, true);
+            if best_trial.as_ref().map_or(true, |(_, rb, _)| r < *rb) {
+                best_trial = Some((trial, r, pos_ref));
+            }
+        }
         match best_trial {
-            Some((t, r)) => {
+            Some((t, r, _)) => {
                 cfg = t;
                 best_rms = r;
             }
@@ -1301,6 +1728,7 @@ fn cmaes_polish(
     target: &[f64; EDITOR_POINTS],
     budget: Budget,
     seed: u64,
+    timing: &mut FitTiming,
 ) -> RenderCfg {
     let _ = ctx;
     let space = VarSpace::build(cfg);
@@ -1329,17 +1757,21 @@ fn cmaes_polish(
 
     // Main run (scoped so the `objective` closure — and its `row` borrow —
     // are dropped before the restart objectives).
+    let mut cma_evals = 0usize;
     let mut best_rms = {
         let mut row = vec![0.0f64; EDITOR_POINTS];
         let mut objective = |u: &[f64]| {
+            cma_evals += 1;
             let c = space.apply(cfg, u);
             let c = c.snapped();
             render(&c, EDITOR_POINTS, 0, &mut row);
             rms_err(target, &row)
         };
+        timing.begin();
         let start = objective(&best_u);
         let mut cma = Cmaes::new(best_u.clone(), 0.15, seed);
-        let (u, f) = cma.run(&mut objective, main_budget);
+        let (u, f) = cma.run(&mut objective, main_budget, Plateau::production());
+        timing.end("cmaes_main");
         if f < start {
             best_u = u;
             f
@@ -1383,6 +1815,7 @@ fn cmaes_polish(
         }
 
         let per = remaining / seeds.len().max(1);
+        timing.begin();
         for (u0, base, s) in &seeds {
             if per <= 50 {
                 break;
@@ -1390,19 +1823,22 @@ fn cmaes_polish(
             let space_i = VarSpace::build(base);
             let mut row = vec![0.0f64; EDITOR_POINTS];
             let mut obj_i = |u: &[f64]| {
+                cma_evals += 1;
                 let c = space_i.apply(base, u);
                 let c = c.snapped();
                 render(&c, EDITOR_POINTS, 0, &mut row);
                 rms_err(target, &row)
             };
             let mut cma = Cmaes::new(u0.clone(), 0.15, *s);
-            let (u, f) = cma.run(&mut obj_i, per);
+            let (u, f) = cma.run(&mut obj_i, per, Plateau::production());
             if f < best_rms {
                 best_rms = f;
                 best_u = u;
             }
         }
+        timing.end("cmaes_restart");
     }
+    timing.cmaes_evals += cma_evals;
 
     space.apply(cfg, &best_u).snapped()
 }

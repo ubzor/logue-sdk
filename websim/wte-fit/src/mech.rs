@@ -247,7 +247,7 @@ pub struct RenderCfg {
     pub nout: u8,
 }
 
-const ZERO_WARP: RWarp = RWarp { type_idx: 0, enabled: false, p: [0.0; 9] };
+pub const ZERO_WARP: RWarp = RWarp { type_idx: 0, enabled: false, p: [0.0; 9] };
 
 impl RenderCfg {
     pub fn empty() -> Self {
@@ -544,6 +544,8 @@ pub struct Metrics {
     pub fit_rms: f64,
     pub rms_err: f64,
     pub max_err: f64,
+    /// Index of the first point achieving `max_err` (0 for empty input).
+    pub max_err_idx: usize,
     pub corr: f64,
 }
 
@@ -565,6 +567,20 @@ pub fn rms_err(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 pub fn max_err(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max)
+}
+
+/// Index of the first point achieving `max_err` (0 for empty input).
+pub fn max_err_idx(a: &[f64], b: &[f64]) -> usize {
+    let mut bi = 0usize;
+    let mut bv = 0.0f64;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let d = (x - y).abs();
+        if d > bv {
+            bv = d;
+            bi = i;
+        }
+    }
+    bi
 }
 
 /// Pearson correlation of two rows (0 on degenerate zero-variance inputs).
@@ -592,6 +608,7 @@ pub fn compute_metrics(target: &[f64], fit: &[f64]) -> Metrics {
         fit_rms: rms(fit),
         rms_err: rms_err(target, fit),
         max_err: max_err(target, fit),
+        max_err_idx: max_err_idx(target, fit),
         corr: corr(target, fit),
     }
 }
