@@ -375,7 +375,7 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
       //   SQR:  sign(sin(2*pi*ph))        -> {-1,+1}, zero-mean
       //   NOISE: (white - 0.5) * 2        -> [-1,+1], zero-mean, per-sample
       if (p.fm_c_wave == 0)
-        fm_c_wave = osc_sinf(6.283185307179586f * fm_c_ph);        // SIN
+        fm_c_wave = osc_sinf(fm_c_ph);                            // SIN (ph is in cycles)
       else if (p.fm_c_wave == 1)
       {
         // TRI (triangle): 4*|2*ph-1|-3 over one period. Zero-mean, peak +/-1,
@@ -389,7 +389,7 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
       else if (p.fm_c_wave == 2)
         fm_c_wave = 2.f * fm_c_ph - 1.f;                          // SAW
       else if (p.fm_c_wave == 3)
-        fm_c_wave = (osc_sinf(6.283185307179586f * fm_c_ph) >= 0.f) ? 1.f : -1.f; // SQR
+        fm_c_wave = (osc_sinf(fm_c_ph) >= 0.f) ? 1.f : -1.f; // SQR (ph is in cycles)
       else
         fm_c_wave = (osc_white() - 0.5f) * 2.f;                   // NOISE
     }
@@ -478,18 +478,17 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
           // The tooth SHAPE is shared with the C modulator (p.fm_c_wave, edit
           // FM_CW / FM Mod Wave): 0=SIN, 1=SAW, 2=SQR, 3=NOISE. This lets the
           // user shape the static comb with the SAME wave knob as the vibrato.
-          const float ph2pi = 6.283185307179586f * fm_s_ph;
           float s_wave = 0.f;
           switch (p.fm_c_wave)
           {
-            case 0: s_wave = osc_sinf(ph2pi); break;                          // SIN
+            case 0: s_wave = osc_sinf(fm_s_ph); break;                        // SIN (ph is in cycles)
             case 1: {                                                          // TRI (1/n^2 harmonics)
               const float t = 2.f * fm_s_ph - 1.f;
               const float at = (t < 0.f) ? -t : t;
               s_wave = 4.f * at - 3.f;
             } break;
             case 2: s_wave = 2.f * fm_s_ph - 1.f; break;                      // SAW
-            case 3: s_wave = (osc_sinf(ph2pi) >= 0.f) ? 1.f : -1.f; break;     // SQR
+            case 3: s_wave = (osc_sinf(fm_s_ph) >= 0.f) ? 1.f : -1.f; break;   // SQR (ph is in cycles)
             default: s_wave = (osc_white() - 0.5f) * 2.f; break;              // NOISE (per-sample)
           }
           // * p.fm_amt = the GLOBAL FM MOD amount (edit FMAM, LINEAR 0..1):
