@@ -150,7 +150,7 @@ pub fn shape(type_idx: u8, t: f64, h: f64, p: f64, frame: u32) -> f64 {
     }
 }
 
-/// The 15 warps (mirror of WARP_FNS in render.ts, index == type id).
+/// The 14 warps (mirror of WARP_FNS in render.ts, index == type id).
 /// `p` holds the warp's params positionally in WARP_META key order
 /// (enum params stored as their enum index).
 #[inline]
@@ -208,7 +208,7 @@ pub fn warp(type_idx: u8, p: &[f64; 9], t: f64, v: f64) -> f64 {
             }
             v * (1.0 - mix) + (v + additive) * mix
         }
-        _ => v,                                                       // Math — passthrough
+        _ => v,                                                       // unknown warp — passthrough
     }
 }
 
@@ -369,7 +369,7 @@ impl RWarp {
             let v = match item.params.get(pm.key) {
                 Some(ParamValue::Number(x)) => *x,
                 Some(ParamValue::Enum(s)) if pm.is_enum => {
-                    // enum member -> index (Math 'F' is not in the table)
+                    // enum member -> index
                     let n: &[&str] = if pm.hi > 2.5 { &WAVESHAPE_MODES } else { &CZ_WINDOWS };
                     match n.iter().position(|m| *m == s.as_str()) {
                         Some(i) => i as f64,
@@ -397,10 +397,6 @@ impl RWarp {
             } else {
                 params.insert(pm.key.to_string(), ParamValue::Number(self.p[k]));
             }
-        }
-        // Math: carry the formula string through verbatim if present.
-        if self.type_idx as usize == 14 {
-            // (no catalog params; callers may attach 'F' separately)
         }
         WarpItem {
             id: id.to_string(),

@@ -38,7 +38,7 @@ const WTE_WIRE_FLAG_DEFLATE = 0x01;
 const WARP_TYPE_ORDER = [
   'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
   'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-  'Additive Shape', 'Math',
+  'Additive Shape',
 ];
 function warpTypeIdx(name: string): number {
   const i = WARP_TYPE_ORDER.indexOf(name);
@@ -105,7 +105,6 @@ function wteParamRange(typeIdx: number, key: number): [number, number] {
     case 'Spectral Tilt': return key === 0 ? [0, 2] : [0, 1];
     case 'Ring Mod':     return key === 0 ? [0, 8] : [0, 1];
     case 'Additive Shape': return key < 8 ? [-1, 1] : [0, 1];
-    case 'Math':         return [0, 1];
     default:             return [0, 1];
   }
 }
@@ -155,15 +154,11 @@ function crc32(data: Uint8Array): number {
 //   'window' -> index in CZ_WINDOWS (0..2), carried in [0,2) (the C++
 //               renderer keeps the float; the CZ Reso approximation does not
 //               use the window, but the slot is serialized for parity);
-//   'math'   -> null: the C++ catalog has 0 params for Math (the F expression
-//               is dropped in the C++ port), so nothing is serialized and the
-//               mask stays 0.
 function wireParamValue(
   type: string,
   spec: ParamSpec,
   params: WarpParams,
 ): number | null {
-  if (spec.kind === 'math') return null;
   const v = params ? params[spec.key] : undefined;
   if (spec.kind === 'mode') {
     const s = (typeof v === 'string' ? v : spec.def) as WaveshapeMode;
@@ -195,10 +190,7 @@ function writeWarp(w: BitWriter, warp: any) {
   w.put(enabled ? 1 : 0, 1);
   const name = WARP_TYPE_ORDER[typeIdx];
   const meta = WARP_META[name as WarpType];
-  // The C++ catalog (wte_warp_meta) has 0 params for Math — the TS-only 'F'
-  // expression is dropped in the C++ port, so the mask is 0 and no q12 bits
-  // follow (writing them would desync the decoder's bit stream).
-  const paramCount = name === 'Math' ? 0 : (meta ? meta.params.length : 0);
+  const paramCount = meta ? meta.params.length : 0;
   const p = new Array<number>(paramCount).fill(0);
   const def = new Array<number>(paramCount).fill(0);
   for (let i = 0; i < paramCount; i++) {

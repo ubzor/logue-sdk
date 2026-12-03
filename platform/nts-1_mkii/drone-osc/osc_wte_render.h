@@ -5,7 +5,7 @@
  *  C++ port of the web editor's wave renderer (websim/app/src/lib/wavetable/
  *  render.ts). Turns ONE WTEWaveDoc into a row of `points` samples in
  *  [-1, +1]. This is the 1:1 copy of the /editor mechanism: same 30 source
- *  shapes, same 15 warp types, same combine methods, same modifiers, same
+ *  shapes, same 14 warp types, same combine methods, same modifiers, same
  *  signal flow (source shape -> per-source warp stack -> combine -> invert ->
  *  output warp stack -> clip -> mirror), same Noise seeding (mulberry32).
  *
@@ -22,11 +22,9 @@
  *  math.atan / log2 / 2^x measured there and re-verified against libm in
  *  verify_fixes.cc).
  *
- *  NOTE: the TS "Math" warp is a passthrough (TODO in render.ts) — the C++
- *  port keeps it a passthrough for 1:1 parity. The TS "CZ Reso" is a
- *  stateless approximation (v * (1 - reso*0.5)) — the C++ port keeps the
- *  SAME stateless approximation (window param stored but unused, exactly as
- *  in TS).
+ *  The TS "CZ Reso" is a stateless approximation (v * (1 - reso*0.5)) — the
+ *  C++ port keeps the SAME stateless approximation (window param stored but
+ *  unused, exactly as in TS).
  */
 
 #include "utils/float_math.h" // osc_sinf, fasttanf, fasterpowf, fastertanh2f
@@ -461,7 +459,7 @@ namespace wte
     }
   }
 
-// ---- The 15 warp types (1:1 of WARP_FNS in render.ts) -----------------------
+// ---- The 14 warp types (1:1 of WARP_FNS in render.ts) -----------------------
 // warp(t, v, item) -> new value. Params are read positionally in the key order
 // of wte_warp_meta(type): e.g. Wavefold p[0]=Gain, p[1]=Bias. Enum params
 // (Waveshape Mode, CZ Reso Window) store their enum value in the same slot.
@@ -565,9 +563,6 @@ namespace wte
             additive += p[k] * osc_sinf((float)(k + 1) * t);
           return v * (1.f - p[8]) + (v + additive) * p[8];
         }
-      case WTE_WARP_MATH:
-      // TS TODO: passthrough (no tokenizer in render.ts).
-        return v;
       default:
         return v;
     }

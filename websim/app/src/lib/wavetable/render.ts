@@ -162,9 +162,6 @@ const WARP_FNS: Record<string, WarpFn> = {
 		}
 		return v * (1 - mix) + (v + additive) * mix;
 	},
-	// TODO: Math warp — implement a tokenizer + parser (no eval) in a future
-	// pass. For now, pass through unchanged.
-	Math: (_t, v) => v,
 };
 
 function combineSources(values: number[], mode: CombineMode): number {

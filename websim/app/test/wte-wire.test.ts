@@ -150,7 +150,7 @@ const GUL_FIXTURE_HEX =
 const WARP_TYPE_ORDER = [
 	'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
 	'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-	'Additive Shape', 'Math',
+	'Additive Shape',
 ] as const;
 
 
@@ -189,7 +189,6 @@ function wteParamRange(type: string, key: number): [number, number] {
 		case 'Spectral Tilt': return key === 0 ? [0, 2] : [0, 1];
 		case 'Ring Mod':      return key === 0 ? [0, 8] : [0, 1];
 		case 'Additive Shape':return key < 8 ? [-1, 1] : [0, 1];
-		case 'Math':          return [0, 1];
 		default:              return [0, 1];
 	}
 }
@@ -198,13 +197,11 @@ function wteParamRange(type: string, key: number): [number, number] {
 //   'number' -> the number (missing -> catalog def)
 //   'mode'   -> index in WAVESHAPE_MODES (0..3), carried in [0,4)
 //   'window' -> index in CZ_WINDOWS (0..2), carried in [0,2)
-//   'math'   -> null (C++ catalog: Math has 0 params; nothing is sent)
 function wireParamValue(
 	type: string,
 	spec: { key: string; kind: string; def: number | string },
 	params: WarpParams,
 ): number | null {
-	if (spec.kind === 'math') return null;
 	const v = params ? params[spec.key] : undefined;
 	if (spec.kind === 'mode') {
 		const s = (typeof v === 'string' ? v : spec.def) as WaveshapeMode;
@@ -222,14 +219,13 @@ function wireParamValue(
 // Rebuild one warp with the values the C++ decoder would hold after decoding
 // the packet: non-default params -> q12 dequant; default params -> the C++
 // catalog default; enums -> the string the C++ renderer selects
-// ((uint8_t)(p + 0.5f)); Math -> params untouched (renderer no-ops).
+// ((uint8_t)(p + 0.5f)).
 function dequantWarp(w: WarpItem): WarpItem {
 	const meta = WARP_META[w.type as WarpType];
 	const params: WarpParams = { ...w.params };
 	const spec = meta ? meta.params : [];
 	for (let i = 0; i < spec.length; i++) {
 		const s = spec[i];
-		if (s.kind === 'math') continue; // C++: 0 params, renderer no-op
 		const [lo, hi] = wteParamRange(w.type, i);
 		const value = wireParamValue(w.type, s, w.params) as number;
 		const defValue = wireParamValue(w.type, s, {}) as number;

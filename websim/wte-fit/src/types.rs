@@ -136,11 +136,10 @@ pub const SOURCE_TYPES: [&str; 30] = [
     "Asym Tri", "Pinch", "PD Sine", "Organ", "Sync Saw", "Bit Crush", "Ring Sine",
 ];
 
-/// The 15 warp types (index == type id).
-pub const WARP_TYPES: [&str; 15] = [
+/// The 14 warp types (index == type id).
+pub const WARP_TYPES: [&str; 14] = [
     "Wavefold", "Hard Sync", "FM", "Waveshape", "Bitcrush", "Exponent", "CZ Reso",
     "Bend", "PWM", "Asym", "Formant", "Spectral Tilt", "Ring Mod", "Additive Shape",
-    "Math",
 ];
 
 /// Waveshape `Mode` enum (index == stored value).
@@ -247,10 +246,9 @@ const P_ADDITIVE_SHAPE: [WarpParamMeta; 9] = [
     WarpParamMeta { key: "8", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
     WarpParamMeta { key: "Mix", is_enum: false, lo: 0.0, hi: 1.0, def: 0.5 },
 ];
-const P_MATH: [WarpParamMeta; 0] = [];
 
-/// Full catalog of the 15 warps (mirror of WARP_META in types.ts).
-pub static WARP_META: [WarpTypeMeta; 15] = [
+/// Full catalog of the 14 warps (mirror of WARP_META in types.ts).
+pub static WARP_META: [WarpTypeMeta; 14] = [
     WarpTypeMeta { name: "Wavefold", params: &P_WAVEFOLD },
     WarpTypeMeta { name: "Hard Sync", params: &P_HARD_SYNC },
     WarpTypeMeta { name: "FM", params: &P_FM },
@@ -265,9 +263,6 @@ pub static WARP_META: [WarpTypeMeta; 15] = [
     WarpTypeMeta { name: "Spectral Tilt", params: &P_SPECTRAL_TILT },
     WarpTypeMeta { name: "Ring Mod", params: &P_RING_MOD },
     WarpTypeMeta { name: "Additive Shape", params: &P_ADDITIVE_SHAPE },
-    // Math: 0 catalog params in the C++ port (the TS 'F' formula string is a
-    // passthrough placeholder, carried in JSON but not part of the wire table).
-    WarpTypeMeta { name: "Math", params: &P_MATH },
 ];
 
 /// [lo, hi) for one warp param (mirror of `wteParamRange` in wte_compress.ts

@@ -4,7 +4,7 @@
 //! `WaveConfig` recipe (the exact JSON shape of
 //! `websim/app/src/lib/editor/types.ts`) out — the recipe that renders the
 //! waveform with maximum fidelity through the wavetable-editor mechanism
-//! (30 source shapes, 6 combine methods, 15 warps), with every parameter
+//! (30 source shapes, 6 combine methods, 14 warps), with every parameter
 //! snapped to the wire quantization grids (8-bit source params, 12-bit warp
 //! params).
 //!

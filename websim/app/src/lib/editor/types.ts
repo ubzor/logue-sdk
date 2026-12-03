@@ -115,7 +115,7 @@ export interface CombineModifiers {
 // Warps
 // ---------------------------------------------------------------------------
 
-/** The 15 warp types available in a warp stack. */
+/** The 14 warp types available in a warp stack. */
 export type WarpType =
 	| 'Wavefold'
 	| 'Hard Sync'
@@ -130,13 +130,12 @@ export type WarpType =
 	| 'Formant'
 	| 'Spectral Tilt'
 	| 'Ring Mod'
-	| 'Additive Shape'
-	| 'Math';
+	| 'Additive Shape';
 
 export const WARP_TYPES: readonly WarpType[] = [
 	'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
 	'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-	'Additive Shape', 'Math',
+	'Additive Shape',
 ] as const;
 
 export type WaveshapeMode = 'Tahn' | 'Atan' | 'Cubic' | 'Sin';
@@ -175,7 +174,7 @@ export type WarpList = WarpItem[];
  */
 export interface ParamSpec {
 	key: string;
-	kind: 'number' | 'mode' | 'window' | 'math';
+	kind: 'number' | 'mode' | 'window';
 	min?: number;
 	max?: number;
 	step?: number;
@@ -193,7 +192,7 @@ export interface WarpMeta {
 }
 
 /**
- * Full catalog of the 15 warps with their parameter specs + defaults.
+ * Full catalog of the 14 warps with their parameter specs + defaults.
  * Keep in sync with docs/editor-model.md.
  */
 export const WARP_META: Record<WarpType, WarpMeta> = {
@@ -297,11 +296,6 @@ export const WARP_META: Record<WarpType, WarpMeta> = {
 			{ key: '8', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
 			{ key: 'Mix', kind: 'number', min: 0, max: 1, step: 0.01, def: 0.5 },
 		],
-	},
-	Math: {
-		type: 'Math', label: 'Math',
-		desc: 'A user function of the normalized phase T and the sample value V.',
-		params: [{ key: 'F', kind: 'math', def: 'V' }],
 	},
 };
 

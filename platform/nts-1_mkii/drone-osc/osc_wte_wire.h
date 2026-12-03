@@ -246,7 +246,6 @@ inline void wte_param_range(uint8_t type, uint8_t key, float *lo, float *hi)
     case WTE_WARP_ADDITIVE_SHAPE:
       if (key < 8) { *lo = -1.0f; *hi = 1.0f; } else { *lo = 0.0f; *hi = 1.0f; }
       break;
-    case WTE_WARP_MATH: *lo = 0.0f; *hi = 1.0f; break;
     default: *lo = 0.0f; *hi = 1.0f; break;
   }
 }

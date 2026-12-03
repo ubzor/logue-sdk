@@ -84,7 +84,7 @@ SOURCE_TYPES = [
 WARP_TYPE_ORDER = [
     'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
     'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-    'Additive Shape', 'Math',
+    'Additive Shape',
 ]
 
 COMBINE_ORDER = ['Sum', 'Multiply', 'Min', 'Max', 'AM', 'Wrap']
@@ -110,7 +110,6 @@ WARP_PARAMS = {
     'Ring Mod':       [('Freq', 'num', 1.0), ('Depth', 'num', 1.0)],
     'Additive Shape': [(str(k), 'num', 0.0) for k in range(1, 9)]
                       + [('Mix', 'num', 0.5)],
-    'Math':           [],  # 0 params: the F expression is dropped on the wire
 }
 
 
@@ -207,8 +206,6 @@ def wte_param_range(wtype: str, key: int):
         return (0.0, 8.0) if key == 0 else (0.0, 1.0)
     if wtype == 'Additive Shape':
         return (-1.0, 1.0) if key < 8 else (0.0, 1.0)
-    if wtype == 'Math':
-        return (0.0, 1.0)
     return (0.0, 1.0)
 
 
@@ -242,10 +239,8 @@ class BitWriter:
 # ---------------------------------------------------------------------------
 
 def wire_param_value(wtype: str, key_spec, params: dict):
-    """ONE param slot -> the float the wire carries (or None for 'math')."""
+    """ONE param slot -> the float the wire carries."""
     key, kind, d = key_spec
-    if kind == 'math':
-        return None
     if kind == 'mode':
         s = params.get(key, d) if isinstance(params.get(key, d), str) else d
         i = WAVESHAPE_MODES.index(s) if s in WAVESHAPE_MODES else 0
@@ -265,7 +260,7 @@ def write_warp(w: BitWriter, warp: dict):
     w.put(type_idx, 4)
     w.put(enabled, 1)
     catalog = WARP_PARAMS.get(WARP_TYPE_ORDER[type_idx], [])
-    param_count = 0 if WARP_TYPE_ORDER[type_idx] == 'Math' else len(catalog)
+    param_count = len(catalog)
     params = warp.get('params', {}) or {}
     vals, defs = [], []
     for spec in catalog:
@@ -340,8 +335,6 @@ def encode_recipe(recipe: dict):
                 # as write_warp, without touching the bit stream twice):
                 q12_vals = {}
                 for i, spec in enumerate(WARP_PARAMS.get(WARP_TYPE_ORDER[type_idx], [])):
-                    if WARP_TYPE_ORDER[type_idx] == 'Math':
-                        break
                     val = wire_param_value(WARP_TYPE_ORDER[type_idx], spec,
                                            warp.get('params', {}) or {})
                     df = wire_param_value(WARP_TYPE_ORDER[type_idx], spec, {})
@@ -407,8 +400,6 @@ def encode_recipe(recipe: dict):
         type_idx = warp_type_idx(wtype)
         q12_vals = {}
         for i, spec in enumerate(WARP_PARAMS.get(WARP_TYPE_ORDER[type_idx], [])):
-            if WARP_TYPE_ORDER[type_idx] == 'Math':
-                break
             val = wire_param_value(WARP_TYPE_ORDER[type_idx], spec,
                                    warp.get('params', {}) or {})
             df = wire_param_value(WARP_TYPE_ORDER[type_idx], spec, {})

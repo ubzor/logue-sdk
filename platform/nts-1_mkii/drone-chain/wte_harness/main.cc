@@ -9,7 +9,7 @@
 // The C++ renderer (osc_wte_render.h) is a port of the web editor's
 // reference renderer (websim/app/src/lib/wavetable/render.ts, f64 + Math.*).
 // The 2026-12 "osc_sinf argument is in CYCLES, not radians" fix touched every
-// osc_sinf() call site (30 source shapes + 15 warps + the 4 FM/comb shape
+// osc_sinf() call site (30 source shapes + 14 warps + the 4 FM/comb shape
 // sites in osc_mix.h). This program renders single-source built-in documents
 // and decoded wire packets to one 256-point frame and prints both the float
 // row and the int16 row (quantized EXACTLY like WteTable::regen,

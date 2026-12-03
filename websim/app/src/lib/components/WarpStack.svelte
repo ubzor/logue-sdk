@@ -93,14 +93,7 @@
 				<!-- Parameters (only when enabled) -->
 				{#if item.enabled}
 					{#each meta.params as p (p.key)}
-						{#if p.kind === 'math'}
-							<div class="flex items-center gap-2">
-								<span class="w-14 text-[11px] opacity-70 shrink-0">{p.label ?? p.key}</span>
-								<input type="text" class="input input-primary input-xs flex-1 min-w-0 font-mono"
-								value={String(item.params[p.key] ?? '')}
-								onchange={(e) => store.setWarpParam(waveIndex, target, item.id, p.key, e.currentTarget.value, srcIndex)} />
-							</div>
-					{:else if p.kind === 'mode' || p.kind === 'window'}
+						{#if p.kind === 'mode' || p.kind === 'window'}
 						<div class="flex items-center gap-2">
 							<span class="w-14 text-[11px] opacity-70 shrink-0">{p.label ?? p.key}</span>
 							<select class="select select-primary select-xs flex-1 min-w-0"

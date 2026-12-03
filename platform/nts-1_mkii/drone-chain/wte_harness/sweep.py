@@ -116,7 +116,6 @@ def make_recipes():
             {'Mix': 0.8, '1': 0.5, '3': -0.25, '5': 0.125},
             {'Mix': 0.5, '2': 0.75, '4': -0.5, '6': 0.25},
         ],
-        'Math': [{'F': 'V'}],  # passthrough (TODO tokenizer in render.ts)
     }
     for wtype in WARP_TYPE_ORDER:
         for i, params in enumerate(SETS[wtype]):
