@@ -150,7 +150,7 @@ const GUL_FIXTURE_HEX =
 const WARP_TYPE_ORDER = [
 	'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
 	'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-	'Additive Shape',
+	'Additive Shape', 'Additive Hi',
 ] as const;
 
 
@@ -189,6 +189,7 @@ function wteParamRange(type: string, key: number): [number, number] {
 		case 'Spectral Tilt': return key === 0 ? [0, 2] : [0, 1];
 		case 'Ring Mod':      return key === 0 ? [0, 8] : [0, 1];
 		case 'Additive Shape':return key < 8 ? [-1, 1] : [0, 1];
+		case 'Additive Hi':   return key < 8 ? [-1, 1] : [0, 1];
 		default:              return [0, 1];
 	}
 }
@@ -422,6 +423,47 @@ function makeNonSineConfig(): WaveConfig {
 	};
 }
 
+// B.8 — Additive Hi (k=9..16) round-trip: non-default amplitudes + Mix, and
+// the default-omission path (all amps 0 / Mix 0.5 — the whole 9-bit param
+// mask must come back 0), plus the 16-harmonic chain (Additive Shape +
+// Additive Hi as the two output warps).
+function makeAdditiveHiConfig(): WaveConfig {
+	return {
+		name: 'addhi',
+		sources: [
+			{ enabled: true, type: 'Saw', harmonic: 1, phase: 0, gain: 1, bias: 0 },
+		],
+		combine: 'Sum',
+		modifiers: { invert: false, mirror: false },
+		perSourceWarp: [[], [], [], []],
+		outputWarp: [
+			{ id: 'a1', type: 'Additive Shape', enabled: true, params: {
+				Mix: 1, '1': 0.5, '2': -0.3, '3': 0.2, '4': -0.1 } },
+			{ id: 'a2', type: 'Additive Hi', enabled: true, params: {
+				Mix: 0.75, '9': 0.4, '10': -0.25, '11': 0.15, '12': -0.1,
+				'13': 0.05, '14': -0.05, '15': 0.02, '16': -0.02 } },
+		],
+	};
+}
+
+// B.8b — Additive Hi at all defaults: every param's q12 equals the catalog
+// default's q12, so the encoder must omit ALL 9 (mask = 0) and the C++
+// decoder must reconstruct the exact defaults (render = identity warp).
+function makeAdditiveHiDefaultConfig(): WaveConfig {
+	return {
+		name: 'addhi_def',
+		sources: [
+			{ enabled: true, type: 'Sine', harmonic: 1, phase: 0, gain: 1, bias: 0 },
+		],
+		combine: 'Sum',
+		modifiers: { invert: false, mirror: false },
+		perSourceWarp: [[], [], [], []],
+		outputWarp: [
+			{ id: 'd1', type: 'Additive Hi', enabled: true, params: {} },
+		],
+	};
+}
+
 // B.6 — 8 per-source warps on source 0 (the 8th must be truncated with a warn).
 // The warp shapes here were chosen when the C++ renderer still had the
 // fast-math discrepancies (see the history block below); post-Part-0b they
@@ -581,6 +623,9 @@ interface RTResult {
 	delta: number;
 	pass: boolean;
 	extra?: string;
+	/** decoded+C++-rendered row (and the JS golden row) — for extra checks */
+	cpp: number[];
+	js: number[];
 }
 
 function runRT(name: string, wave0: WaveConfig, opts: { expectTruncWarn?: boolean } = {}): RTResult {
@@ -593,7 +638,7 @@ function runRT(name: string, wave0: WaveConfig, opts: { expectTruncWarn?: boolea
 	const extra = opts.expectTruncWarn
 		? `; warnings=${JSON.stringify(warnings)} (expect truncation warn)`
 		: warnings.length ? `; UNEXPECTED warnings=${JSON.stringify(warnings)}` : '';
-	return { name, delta, pass, extra };
+	return { name, delta, pass, extra, cpp, js };
 }
 
 function main(): number {
@@ -677,6 +722,21 @@ function main(): number {
 	const rtNS = runRT('b7_nonsine', makeNonSineConfig());
 	report(rtNS.pass, 'B.7 non-Sine sources (Triangle h1, Saw h0.5, Sharkfin h0.25 + Bend + Exponent out) — source-type wire path',
 		`max|Δ| = ${rtNS.delta.toExponential(3)} (tol ${FLOAT_TOL})${rtNS.extra}`);
+
+	// ---- B.8 Additive Hi round-trip (16-harmonic stack) ----------------------
+	const rtHi = runRT('b8_addhi', makeAdditiveHiConfig());
+	report(rtHi.pass, 'B.8 Additive Hi (chained with Additive Shape — 16 harmonics, non-default amps + Mix)',
+		`max|Δ| = ${rtHi.delta.toExponential(3)} (tol ${FLOAT_TOL})${rtHi.extra}`);
+	const rtHiDef = runRT('b8b_addhi_def', makeAdditiveHiDefaultConfig());
+	// The all-defaults warp must render as the bare Sine source (identity) —
+	// proves the mask-0 decode path reconstructs the defaults. (dequantWave:
+	// the C++ side renders the q8-snapped source params, so the JS reference
+	// must be snapped the same way — same as runRT's own js side.)
+	const bare: WaveConfig = { ...makeAdditiveHiDefaultConfig(), outputWarp: [] };
+	const bareDelta = maxDelta(rtHiDef.cpp, renderWave(dequantWave(bare), POINTS, 0));
+	report(rtHiDef.pass && bareDelta <= FLOAT_TOL,
+		'B.8b Additive Hi all-defaults (9-bit mask = 0 — omission + exact-default decode; render == bare Sine)',
+		`max|Δ| = ${rtHiDef.delta.toExponential(3)}; vs bare Sine = ${bareDelta.toExponential(3)}${rtHiDef.extra}`);
 
 	// ---- C++ renderer diagnostics (informational — evidence for the report) --
 	const wf = wavefoldDiag();

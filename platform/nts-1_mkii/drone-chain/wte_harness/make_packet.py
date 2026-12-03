@@ -84,7 +84,7 @@ SOURCE_TYPES = [
 WARP_TYPE_ORDER = [
     'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
     'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-    'Additive Shape',
+    'Additive Shape', 'Additive Hi',
 ]
 
 COMBINE_ORDER = ['Sum', 'Multiply', 'Min', 'Max', 'AM', 'Wrap']
@@ -109,6 +109,8 @@ WARP_PARAMS = {
     'Spectral Tilt':  [('Tilt', 'num', 0.5), ('Mix', 'num', 1.0)],
     'Ring Mod':       [('Freq', 'num', 1.0), ('Depth', 'num', 1.0)],
     'Additive Shape': [(str(k), 'num', 0.0) for k in range(1, 9)]
+                      + [('Mix', 'num', 0.5)],
+    'Additive Hi':    [(str(k), 'num', 0.0) for k in range(9, 17)]
                       + [('Mix', 'num', 0.5)],
 }
 
@@ -205,6 +207,8 @@ def wte_param_range(wtype: str, key: int):
     if wtype == 'Ring Mod':
         return (0.0, 8.0) if key == 0 else (0.0, 1.0)
     if wtype == 'Additive Shape':
+        return (-1.0, 1.0) if key < 8 else (0.0, 1.0)
+    if wtype == 'Additive Hi':
         return (-1.0, 1.0) if key < 8 else (0.0, 1.0)
     return (0.0, 1.0)
 

@@ -115,7 +115,7 @@ export interface CombineModifiers {
 // Warps
 // ---------------------------------------------------------------------------
 
-/** The 14 warp types available in a warp stack. */
+/** The 15 warp types available in a warp stack. */
 export type WarpType =
 	| 'Wavefold'
 	| 'Hard Sync'
@@ -130,12 +130,13 @@ export type WarpType =
 	| 'Formant'
 	| 'Spectral Tilt'
 	| 'Ring Mod'
-	| 'Additive Shape';
+	| 'Additive Shape'
+	| 'Additive Hi';
 
 export const WARP_TYPES: readonly WarpType[] = [
 	'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
 	'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-	'Additive Shape',
+	'Additive Shape', 'Additive Hi',
 ] as const;
 
 export type WaveshapeMode = 'Tahn' | 'Atan' | 'Cubic' | 'Sin';
@@ -192,7 +193,7 @@ export interface WarpMeta {
 }
 
 /**
- * Full catalog of the 14 warps with their parameter specs + defaults.
+ * Full catalog of the 15 warps with their parameter specs + defaults.
  * Keep in sync with docs/editor-model.md.
  */
 export const WARP_META: Record<WarpType, WarpMeta> = {
@@ -294,6 +295,21 @@ export const WARP_META: Record<WarpType, WarpMeta> = {
 			{ key: '6', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
 			{ key: '7', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
 			{ key: '8', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: 'Mix', kind: 'number', min: 0, max: 1, step: 0.01, def: 0.5 },
+		],
+	},
+	'Additive Hi': {
+		type: 'Additive Hi', label: 'Additive Hi',
+		desc: 'Adds a stack of the 8 high harmonics (9..16) to the signal; chains with Additive Shape for 16 partials.',
+		params: [
+			{ key: '9', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: '10', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: '11', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: '12', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: '13', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: '14', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: '15', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
+			{ key: '16', kind: 'number', min: -1, max: 1, step: 0.01, def: 0 },
 			{ key: 'Mix', kind: 'number', min: 0, max: 1, step: 0.01, def: 0.5 },
 		],
 	},

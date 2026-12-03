@@ -850,10 +850,10 @@
 				class="select select-primary select-xs"
 				bind:value={fitBudget}
 				disabled={fitting}
-				title="Fit budget: fast (≈10–35 s in the browser) or precise (≈25–55 s, more CMA polish)"
+				title="Fit budget: fast (≈0.5–2 min in the browser) or precise (≈2–3 min, more CMA polish)"
 			>
-				<option value="fast">fast (≈10–35 s)</option>
-				<option value="precise">precise (≈25–55 s)</option>
+				<option value="fast">fast (≈0.5–2 min)</option>
+				<option value="precise">precise (≈2–3 min)</option>
 			</select>
 			<button
 				type="button"

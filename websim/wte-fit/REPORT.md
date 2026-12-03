@@ -487,3 +487,125 @@ Cheap fitter-side options (not implemented, need a user call):
 * **DFT skeleton competitor** — build a structurally-"human" candidate
   (fundamental from the strongest DFT bin + odd-harmonic carrier + DFT-
   initialized Additive Shape) and let it compete in the beam on exact rms.
+
+---
+
+## 8. Stage 3A — Additive Hi (k=9..16) + fitter speed fix (2026-12-03)
+
+Scope note: from stage 0 (Math removal) on, the work is no longer confined to
+`websim/wte-fit/` — every mechanism change touches the whole WTE stack (TS
+catalog/renderer/encoder, C++ enum/catalog/renderer/wire, Rust fitter,
+harness, UI). This section is part of the same multi-package work; each
+package was its own commit with its own gate.
+
+### 8.1 What
+
+The §7.6 case study ended at a mechanism question: 8 harmonics is a ceiling.
+Stage 3A extends the additive mechanism from k=1..8 to k=1..16.
+
+* New output warp **Additive Hi** — the Additive Shape mechanism on the
+  harmonic block **k=9..16**: `y = v·(1−Mix) + (v + Σ₉¹⁶ a_k·sin(2πkt))·Mix`,
+  9 params (8 amplitudes `9`..`16` ∈ [−1,1] def 0 + `Mix` ∈ [0,1] def 0.5).
+  Type index **14** — the slot vacated by the Math removal (stage 0), so no
+  renumbering, no tombstone; `WARP_COUNT` back to 15. The catalog is
+  self-describing (per-type param count), so **no wire version bump**;
+  defaults = identity, so every pre-existing packet decodes byte-identically
+  (GUL fixture verified: 214 B, unchanged).
+* Chaining gives the full 16-term series: `Additive Shape` (k=1..8) +
+  `Additive Hi` (k=9..16) in one output stack, each block solved by exact
+  linear LSQ at insertion.
+* Math warp removed from the whole stack (stage 0): UI, types, encoder,
+  render, C++ catalog/decoder/wire, Rust fitter, harness, tests. 15 warps.
+
+### 8.2 Fitter integration
+
+`FitCtx` precomputes the 16 sine basis columns over the 256-pt grid and two
+8×8 Gram-matrix inverses (blocks k=1..8 and k=9..16). The additive insertion
+path is generalized from `ty==13` to `ty==13||14`: same 16-step Mix probe,
+exact LSQ per Mix (one Gram solve), q12-snap of the solution. `OUT_CANDIDATES`
+puts 14 right after 13. The coarse probe pass skips both additive types
+(their defaults are identity — the LSQ does the probing).
+
+### 8.3 Sweep clip fix (found by the parity gates)
+
+The C++ harness "float" row is PRE-clip; the JS golden `renderWave` clips the
+row to [−1,1] (render.ts), and production `WteTable::regen` clamps to int16.
+So `sweep.py` now clips the float row to [−1,1] before the 3-way compare.
+All pre-Additive-Hi recipes were unaffected (natural range ≤1) — the fix is
+inert for them.
+
+### 8.4 The speed regression the corpus gate caught
+
+The naive integration (9 params treated as ordinary q12 coordinate ascent)
+made **fast 3× slower** (median 20.0 s → 58.6 s on the 64-frame corpus,
+8 workers) despite the quality gain — the corpus gate exists exactly for
+this. Cause: the LSQ already places all 8 amplitudes at their exact
+wire-grid optimum (given the best Mix on its grid); the following
+9-param ascent (coarse grid + local windows) just re-discovered them.
+
+Fix (both corpus-gated):
+
+1. **Screen pass**: an additive warp returns immediately after the LSQ —
+   the LSQ result IS the exact screen score; the refinement pass does the
+   local work for survivors.
+2. **Refine pass**: the 8 amplitudes skip the coarse grid entirely (the LSQ
+   point is already the exact grid point) and go straight to local windows;
+   Mix keeps the full grid.
+
+Result: fast median **31.3 s** (p90 38.4, max 48.4) with quality unchanged.
+
+### 8.5 Gates (final binary)
+
+| gate | result |
+|---|---|
+| corpus fast 64 (vs pre-3A baseline) | **42 improved / 22 same / 0 regressed** (tol max(1e-4,5%)), mean rmsErr **0.1332 → 0.1217** |
+| corpus precise 10 | **6 improved / 4 same / 0 regressed**, mean 0.1868 → **0.1647** |
+| wte-wire round-trip (production C++ decoder) | ALL PASS, incl. new B.8 (chained 16-harm, 7.1e-5) and B.8b (all-defaults mask-0 → render == bare Sine, 7.6e-5); GUL fixture byte-identical |
+| 3-way sweep | **414 recipes = 407 PASS / 7 RESIDUAL (the documented capped set) / 0 FAIL** |
+| mirror (Rust↔JS) | 78 configs, max Δ 4.94e-14 |
+| three-way selfcheck | rust↔js 8.6e-16, C++ 1.35e-4 |
+| cargo test | 16/16 |
+| svelte-check | 0 err / 3 pre-existing warn |
+| ARM unit + drone-chain wasm | build OK, synced |
+| wtefit wasm artifact | regenerated; Node↔native **bit-identical** metrics |
+| UI (headless Chrome 146) | 15 warp types in the picker (no Math), Additive Hi row renders its 9 params with correct defaults |
+
+Fast timing, native (64 frames, 8 workers): old median 20.0 s → v1 (no speed
+fix) 58.6 s → **final 31.3 s**. Browser ≈ ×2.5–2.7 — the Import Wave hints
+were updated from measured corpus times to fast ≈0.5–2 min / precise ≈2–3 min.
+
+### 8.6 Case study 6042_02 (the §7.6 frame)
+
+rmsErr **0.0782 → 0.0540 (−31%)** — at the DFT-16 floor (0.0538), maxErr
+0.2813 → 0.2427, corr 0.9949 → 0.9975. The fitter's own recipe:
+Pinch h≈0.94 + Cubed 6.9 + Cubed 2.95 + Asym Tri 11.36, output
+`Additive Hi + Additive Shape + Exponent` (×3 pairs) — the 16-term series
+does the spectral work; the recipe is still mechanism-shaped (no bare sine),
+now at the mechanism's own floor.
+
+### 8.7 Top corpus improvements (fast)
+
+| frame | old | new | Δ |
+|---|---|---|---|
+| 04 | 0.1289 | 0.0797 | −38% |
+| 24 | 0.2230 | 0.1707 | −23% |
+| 52 | 0.2327 | 0.1916 | −18% |
+| 42 | 0.2405 | 0.2020 | −16% |
+| 34 | 0.2144 | 0.1763 | −18% |
+| 02 | 0.0782 | 0.0540 | −31% |
+| 07 | 0.1618 | 0.1338 | −17% |
+| 20 | 0.1109 | 0.0897 | −19% |
+
+### 8.8 What remains (measured on 6042_04)
+
+04 is a **spectral-comb frame**: even harmonics exactly 0, odd comb
+k=1,3,5,9,11,13,15,17..31; energy 87.6% in k≤8, 99% in k≤16, 100% in k≤32.
+Time domain: five narrow positive peaks (h≈0.95–0.99, width 1–7% of period)
++ two narrow negatives. Honest DFT floors: k≤8 0.192 / k≤16 **0.0594** /
+k≤24 0.0402 / k≤32 0.0227. The new fast fit is 0.0797 — **above the
+additive floor by 0.02** (recoverable by the optimizer, → B1) and its
+residual power splits 27% in k≤16 / **68% in k≥17** (unreachable by the
+k≤16 mechanism; the catalog's "Spike" source is a WIDE bump, half-width
+~46% — the narrowness here is comb interference, not a local feature).
+→ Stage 3B: **Additive Ultra (k=17..31)** for the sharp corners; and the
+per-frame ceiling badge (package C) should flag 04 as mechanism-limited.

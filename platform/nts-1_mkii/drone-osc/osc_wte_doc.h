@@ -32,8 +32,8 @@ static constexpr uint8_t WTE_WAVE_COUNT = 16U;
 static constexpr uint8_t WTE_SOURCES_PER_WAVE = 4U;
 // The 30 usable source shapes (index == type id, order matches types.ts).
 static constexpr uint8_t WTE_SOURCE_COUNT = 30U;
-// The 14 warp types (index == type id, order matches types.ts).
-static constexpr uint8_t WTE_WARP_COUNT = 14U;
+// The 15 warp types (index == type id, order matches types.ts).
+static constexpr uint8_t WTE_WARP_COUNT = 15U;
 // The 6 combine methods.
 static constexpr uint8_t WTE_COMBINE_COUNT = 6U;
 // Maximum warps stored per stack. The TS model has no hard cap, but the C++
@@ -72,6 +72,7 @@ enum : uint8_t
   WTE_WARP_SPECTRAL_TILT,
   WTE_WARP_RING_MOD,
   WTE_WARP_ADDITIVE_SHAPE,
+  WTE_WARP_ADDITIVE_HI,
 };
 
 // Waveshape modes (WTE_WARP_WAVESHAPE param 'Mode'): 0..3.
@@ -112,7 +113,7 @@ struct WteWarpMeta
   WteParamSpec params[WTE_MAX_WARP_PARAMS];
 };
 
-// Full catalog of the 14 warps with their parameter specs + defaults.
+// Full catalog of the 15 warps with their parameter specs + defaults.
 // Keep in sync with WARP_META in src/lib/editor/types.ts.
 inline const WteWarpMeta &wte_warp_meta(uint8_t type)
 {
@@ -144,6 +145,9 @@ inline const WteWarpMeta &wte_warp_meta(uint8_t type)
       // Ring Mod: Freq (0-8, 1), Depth (0-1, 1)
       {2, {{1.f, 0}, {1.f, 0}}},
       // Additive Shape: 1..8 (-1..1, 0 each), Mix (0-1, 0.5)
+      {9, {{0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0},
+           {0.f, 0}, {0.f, 0}, {0.5f, 0}}},
+      // Additive Hi: 9..16 (-1..1, 0 each), Mix (0-1, 0.5)
       {9, {{0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0},
            {0.f, 0}, {0.f, 0}, {0.5f, 0}}},
   };

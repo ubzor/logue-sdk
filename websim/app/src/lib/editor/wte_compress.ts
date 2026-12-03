@@ -38,7 +38,7 @@ const WTE_WIRE_FLAG_DEFLATE = 0x01;
 const WARP_TYPE_ORDER = [
   'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
   'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-  'Additive Shape',
+  'Additive Shape', 'Additive Hi',
 ];
 function warpTypeIdx(name: string): number {
   const i = WARP_TYPE_ORDER.indexOf(name);
@@ -105,6 +105,7 @@ function wteParamRange(typeIdx: number, key: number): [number, number] {
     case 'Spectral Tilt': return key === 0 ? [0, 2] : [0, 1];
     case 'Ring Mod':     return key === 0 ? [0, 8] : [0, 1];
     case 'Additive Shape': return key < 8 ? [-1, 1] : [0, 1];
+    case 'Additive Hi':    return key < 8 ? [-1, 1] : [0, 1];
     default:             return [0, 1];
   }
 }

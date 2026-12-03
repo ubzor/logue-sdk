@@ -116,6 +116,11 @@ def make_recipes():
             {'Mix': 0.8, '1': 0.5, '3': -0.25, '5': 0.125},
             {'Mix': 0.5, '2': 0.75, '4': -0.5, '6': 0.25},
         ],
+        'Additive Hi': [
+            {'Mix': 0.5},
+            {'Mix': 0.8, '9': 0.5, '11': -0.25, '13': 0.125},
+            {'Mix': 0.5, '10': 0.75, '12': -0.5, '14': 0.25},
+        ],
     }
     for wtype in WARP_TYPE_ORDER:
         for i, params in enumerate(SETS[wtype]):
@@ -191,6 +196,17 @@ def make_recipes():
                    warps=[warp('Waveshape', {'Mode': 'Sin', 'Drive': 0.5})])],
               'Sum', mirror=True,
               out=[warp('Ring Mod', {'Freq': 2, 'Depth': 0.5})])),
+        # Additive Shape + Additive Hi chained = the full 16-harmonic stack
+        ("c4_additive16_chained", "complex",
+         wave([src('Sine', 1.0, 0.0)], 'Sum',
+              out=[warp('Additive Shape',
+                        {'Mix': 1, '1': 0.5, '2': -0.3, '3': 0.2, '4': -0.1}),
+                   warp('Additive Hi',
+                        {'Mix': 1, '9': 0.3, '10': -0.2, '11': 0.15, '12': -0.1})])),
+        ("c4_additive16_on_saw", "complex",
+         wave([src('Saw', 1.0, 0.25)], 'Sum',
+              out=[warp('Additive Hi',
+                        {'Mix': 0.7, '9': 0.4, '13': -0.3, '16': 0.2})])),
     ]
     return R
 
@@ -307,7 +323,13 @@ def main():
         try:
             pkt, compact, dq = make_packet_from_recipe(recipe)
             frame16, frow = run_harness(HARN, pkt)
-            cpp_rows.append(frow)
+            # The JS golden (renderWave) CLIPS each row to [-1, 1], and the
+            # production device clips too (WteTable::regen clamps to the
+            # int16 range). The harness "float" row is the PRE-clip
+            # intermediate, so clip it here to compare like-for-like.
+            # (Recipes whose natural range stays inside [-1, 1] are
+            # unaffected — all pre-Additive-Hi recipes did.)
+            cpp_rows.append([max(-1.0, min(1.0, v)) for v in frow])
             dq_docs.append(dq)
         except Exception as e:  # noqa: BLE001
             errors.append((rid, repr(e)))

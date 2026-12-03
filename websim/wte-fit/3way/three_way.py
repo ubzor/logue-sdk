@@ -57,7 +57,7 @@ SOURCE_TYPES = [
 WARP_TYPES = [
     "Wavefold", "Hard Sync", "FM", "Waveshape", "Bitcrush", "Exponent",
     "CZ Reso", "Bend", "PWM", "Asym", "Formant", "Spectral Tilt", "Ring Mod",
-    "Additive Shape", "Math",
+    "Additive Shape", "Additive Hi",
 ]
 COMBINE_MODES = ["Sum", "Multiply", "Min", "Max", "AM", "Wrap"]
 WAVESHAPE_MODES = ["Tahn", "Atan", "Cubic", "Sin"]
@@ -80,7 +80,8 @@ WARP_META = {
     "Ring Mod": [("Freq", "n", 0, 8, 1), ("Depth", "n", 0, 1, 1)],
     "Additive Shape": [(f"{k}", "n", -1, 1, 0) for k in range(1, 9)]
                       + [("Mix", "n", 0, 1, 0.5)],
-    "Math": [],
+    "Additive Hi": [(f"{k}", "n", -1, 1, 0) for k in range(9, 17)]
+                    + [("Mix", "n", 0, 1, 0.5)],
 }
 
 # ---------------------------------------------------------------------------
@@ -313,8 +314,8 @@ def selfcheck_recipes():
                  combine="Multiply",
                  out=[warp("Bitcrush", Bits=8, Rate=wq(4095, "Bitcrush", "Rate")),
                       warp("PWM", Width=0.5)]))
-    # 5. Additive Shape + Math (enabled passthrough) + mirror
-    d.append(cfg("add_math",
+    # 5. Additive Shape + Additive Hi (the 16-harmonic chain) + mirror
+    d.append(cfg("add16",
                  [src("Sine", 1.0, 0.0, 0.6, 0.1),
                   src("Sine", 3.0, 0.0, 0.2, 0.0)],
                  mirror=True,
@@ -323,7 +324,11 @@ def selfcheck_recipes():
                                          "Additive Shape", str(k))
                               for k in range(1, 9)},
                            Mix=wq(2048, "Additive Shape", "Mix")),
-                      warp("Math")]))
+                      warp("Additive Hi",
+                           **{str(k): wq([1536, 0, 2048, 3072][k % 4],
+                                         "Additive Hi", str(k))
+                              for k in range(9, 17)},
+                           Mix=wq(3072, "Additive Hi", "Mix"))]))
     # 6. CZ Reso (enum Window=Tri) + Spectral Tilt + Ring Mod
     d.append(cfg("cz",
                  [src("Organ", 1.0, 0.0, 0.8, 0.0)],

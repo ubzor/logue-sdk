@@ -5,7 +5,7 @@
  *  C++ port of the web editor's wave renderer (websim/app/src/lib/wavetable/
  *  render.ts). Turns ONE WTEWaveDoc into a row of `points` samples in
  *  [-1, +1]. This is the 1:1 copy of the /editor mechanism: same 30 source
- *  shapes, same 14 warp types, same combine methods, same modifiers, same
+ *  shapes, same 15 warp types, same combine methods, same modifiers, same
  *  signal flow (source shape -> per-source warp stack -> combine -> invert ->
  *  output warp stack -> clip -> mirror), same Noise seeding (mulberry32).
  *
@@ -459,7 +459,7 @@ namespace wte
     }
   }
 
-// ---- The 14 warp types (1:1 of WARP_FNS in render.ts) -----------------------
+// ---- The 15 warp types (1:1 of WARP_FNS in render.ts) -----------------------
 // warp(t, v, item) -> new value. Params are read positionally in the key order
 // of wte_warp_meta(type): e.g. Wavefold p[0]=Gain, p[1]=Bias. Enum params
 // (Waveshape Mode, CZ Reso Window) store their enum value in the same slot.
@@ -561,6 +561,13 @@ namespace wte
           float additive = 0.f;
           for (uint8_t k = 0; k < 8; k++)
             additive += p[k] * osc_sinf((float)(k + 1) * t);
+          return v * (1.f - p[8]) + (v + additive) * p[8];
+        }
+      case WTE_WARP_ADDITIVE_HI:
+        {
+          float additive = 0.f;
+          for (uint8_t k = 0; k < 8; k++)
+            additive += p[k] * osc_sinf((float)(k + 9) * t);
           return v * (1.f - p[8]) + (v + additive) * p[8];
         }
       default:

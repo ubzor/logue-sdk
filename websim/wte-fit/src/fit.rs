@@ -529,38 +529,57 @@ struct SlotCand {
 struct FitCtx {
     seed: u64,
     luts: Luts,
-    // Additive Shape LSQ precompute (fixed t grid)
-    sine_basis: Vec<f64>, // [8][256]
-    gram_inv: Vec<f64>,   // [8][8]
+    // Additive LSQ precompute (fixed t grid): basis columns for k=1..16
+    // (Additive Shape = cols 0..7, Additive Hi = cols 8..15) + the two
+    // 8×8 Gram inverses (one per warp's harmonic block).
+    sine_basis: Vec<f64>, // [16][256]
+    gram_inv: Vec<f64>,   // [8][8] for k=1..8 (Additive Shape)
+    gram_inv_hi: Vec<f64>, // [8][8] for k=9..16 (Additive Hi)
 }
 
 impl FitCtx {
     fn new(budget: Budget, seed: u64) -> Self {
         let n = EDITOR_POINTS;
-        let mut sine_basis = vec![0.0f64; 8 * n];
-        for k in 0..8 {
+        let mut sine_basis = vec![0.0f64; 16 * n];
+        for k in 0..16 {
             for i in 0..n {
                 let t = i as f64 / (n - 1) as f64;
                 sine_basis[k * n + i] = (TAU * (k + 1) as f64 * t).sin();
             }
         }
         // Gram G[k1][k2] = Σ_i S[k1] S[k2]
-        let mut g = vec![0.0f64; 64];
-        for a in 0..8 {
-            for b in 0..8 {
-                let mut s = 0.0;
-                for i in 0..n {
-                    s += sine_basis[a * n + i] * sine_basis[b * n + i];
+        let gram_inv = {
+            let mut g = vec![0.0f64; 64];
+            for a in 0..8 {
+                for b in 0..8 {
+                    let mut s = 0.0;
+                    for i in 0..n {
+                        s += sine_basis[a * n + i] * sine_basis[b * n + i];
+                    }
+                    g[a * 8 + b] = s;
                 }
-                g[a * 8 + b] = s;
             }
-        }
-        let gram_inv = invert_matrix(&g);
+            invert_matrix(&g)
+        };
+        let gram_inv_hi = {
+            let mut g = vec![0.0f64; 64];
+            for a in 0..8 {
+                for b in 0..8 {
+                    let mut s = 0.0;
+                    for i in 0..n {
+                        s += sine_basis[(a + 8) * n + i] * sine_basis[(b + 8) * n + i];
+                    }
+                    g[a * 8 + b] = s;
+                }
+            }
+            invert_matrix(&g)
+        };
         FitCtx {
             seed,
             luts: Luts::new(budget.lut_points()),
             sine_basis,
             gram_inv,
+            gram_inv_hi,
         }
     }
 
@@ -1209,7 +1228,7 @@ fn nelder_mead(
 // ---------------------------------------------------------------------------
 
 /// Output-stack candidates in priority order (see the plan).
-const OUT_CANDIDATES: [u8; 14] = [
+const OUT_CANDIDATES: [u8; 15] = [
     0, // Wavefold
     3, // Waveshape
     9, // Asym
@@ -1217,6 +1236,7 @@ const OUT_CANDIDATES: [u8; 14] = [
     12, // Ring Mod
     2, // FM
     13, // Additive Shape
+    14, // Additive Hi (high harmonics 9..16 — after its low band)
     4, // Bitcrush
     7, // Bend
     8, // PWM
@@ -1286,7 +1306,7 @@ fn optimize_warp(
         let mut probe_best = obj(cfg);
         let meta = WARP_META[ty as usize];
         let mut probes: Vec<[f64; 9]> = vec![default_params(ty)];
-        if ty != 4 && ty != 13 {
+        if ty != 4 && ty != 13 && ty != 14 {
             // mid-range point for the non-enum numeric params
             let mut p = default_params(ty);
             for k in 0..meta.params.len() {
@@ -1306,8 +1326,8 @@ fn optimize_warp(
                 probes.push(p);
             }
         }
-        // ty == 13 (Additive Shape): defaults are identity — the LSQ init
-        // below does the real probing.
+        // ty == 13/14 (Additive Shape/Hi): defaults are identity — the LSQ
+        // init below does the real probing.
         for p in probes {
             where_.warp_mut(cfg).p = p;
             let r = obj(cfg);
@@ -1322,14 +1342,18 @@ fn optimize_warp(
         }
     }
 
-    // Additive Shape: linear LSQ of the 8 amplitudes at fixed Mix, 1-D Mix.
-    if ty == 13 {
+    // Additive Shape / Additive Hi: linear LSQ of the 8 amplitudes at fixed
+    // Mix, 1-D Mix. The harmonic block is k=1..8 (ty 13) or k=9..16 (ty 14):
+    // basis columns and the 8×8 Gram inverse are precomputed per block.
+    let mut lsq_done = false;
+    if ty == 13 || ty == 14 {
         if let WarpPos::Out(_) = where_ {
             let mut pre = vec![0.0f64; EDITOR_POINTS];
             // pre-warp line = render without this (last) output warp, unclipped
             render_pre_out(cfg, EDITOR_POINTS, 0, 1, &mut pre);
+            let base_col = if ty == 14 { 8 } else { 0 };
             let steps = budget.additive_mix_steps();
-            let mut best = (f64::INFINITY, default_params(13));
+            let mut best = (f64::INFINITY, default_params(ty));
             for mi in 1..=steps {
                 let mix = mi as f64 / steps as f64;
                 // a = (m² SᵀS)⁻¹ · m Sᵀ(target − v)  = G⁻¹ Sᵀ(target − v) / m
@@ -1337,19 +1361,20 @@ fn optimize_warp(
                 for k in 0..8 {
                     let mut s = 0.0;
                     for i in 0..EDITOR_POINTS {
-                        s += ctx.sine_basis[k * EDITOR_POINTS + i] * (target[i] - pre[i]);
+                        s += ctx.sine_basis[(k + base_col) * EDITOR_POINTS + i] * (target[i] - pre[i]);
                     }
                     rhs[k] = s;
                 }
                 let mut a = [0.0f64; 8];
+                let ginv = if ty == 14 { &ctx.gram_inv_hi } else { &ctx.gram_inv };
                 for k in 0..8 {
                     let mut s = 0.0;
                     for l in 0..8 {
-                        s += ctx.gram_inv[k * 8 + l] * rhs[l];
+                        s += ginv[k * 8 + l] * rhs[l];
                     }
                     a[k] = s / mix;
                 }
-                let mut p = default_params(13);
+                let mut p = default_params(ty);
                 for k in 0..8 {
                     p[k] = dq12_param(q12_param(a[k], -1.0, 1.0), -1.0, 1.0);
                 }
@@ -1361,7 +1386,17 @@ fn optimize_warp(
                 }
             }
             where_.warp_mut(cfg).p = best.1;
+            lsq_done = true;
         }
+    }
+
+    // Additive warps, SCREEN pass: the LSQ above already placed the amplitudes
+    // at their exact wire-grid optimum for the best Mix on its grid — a
+    // 9-param coordinate-ascent on top costs ~9x the grid for no meaningful
+    // change in the screen's survival decision (survivors get the full
+    // treatment in the refined pass; corpus-gated).
+    if lsq_done && !refine {
+        return obj(cfg);
     }
 
     // Coordinate ascent over numeric params (wire-grid coarse + local refine).
@@ -1418,18 +1453,25 @@ fn optimize_warp(
             where_.warp_mut(cfg).p[k] = old;
             r
         };
-        let step = 4095usize / steps;
-        let mut q = 0u16;
-        loop {
-            let r = scan(q);
-            if r < best_r {
-                best_r = r;
-                best_q = q;
+        // Additive amplitudes (ty 13/14, k<8): the LSQ init already sits at
+        // the exact wire-grid optimum for this param (given Mix) — the coarse
+        // grid would only rediscover it, so skip straight to the local
+        // windows (refined pass). Mix (k==8) keeps the full grid.
+        let coarse_grid = !(ty == 13 || ty == 14) || k == 8;
+        if coarse_grid {
+            let step = 4095usize / steps;
+            let mut q = 0u16;
+            loop {
+                let r = scan(q);
+                if r < best_r {
+                    best_r = r;
+                    best_q = q;
+                }
+                if q as usize + step > 4095 {
+                    break;
+                }
+                q = (q as usize + step) as u16;
             }
-            if q as usize + step > 4095 {
-                break;
-            }
-            q = (q as usize + step) as u16;
         }
         // local refinements (±16 step 1, then ±3 step 1) — full treatment only
         for win in {

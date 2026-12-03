@@ -208,6 +208,14 @@ pub fn warp(type_idx: u8, p: &[f64; 9], t: f64, v: f64) -> f64 {
             }
             v * (1.0 - mix) + (v + additive) * mix
         }
+        14 => { // Additive Hi
+            let mix = p[8];
+            let mut additive = 0.0;
+            for k in 9..=16 {
+                additive += p[k - 9] * (TAU * k as f64 * t).sin();
+            }
+            v * (1.0 - mix) + (v + additive) * mix
+        }
         _ => v,                                                       // unknown warp — passthrough
     }
 }

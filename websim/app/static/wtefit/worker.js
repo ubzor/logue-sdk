@@ -1,5 +1,6 @@
 // Fit-worker: the wasm fitter (wtefit.js) running in a Web Worker.
-// fit_wav is SYNCHRONOUS (~15-25 s "fast", ~90 s "precise") — running it off
+// fit_wav is SYNCHRONOUS (~15-50 s "fast", ~40-115 s "precise" native;
+// ~2.5-2.7x in the browser — see the Import Wave hints) — running it off
 // the main thread keeps the UI responsive while the CMAES search runs.
 //
 // Created by the Import Wave tab (see getWorker() there). The sim page is
