@@ -7,19 +7,27 @@
      Minimalist styling, matching the source cards (.combine-card). -->
 <script lang="ts">
 	import { editor } from '$lib/editor/store.svelte';
+	import type { RecipeStoreApi } from '$lib/editor/local-recipe.svelte';
 	import { COMBINE_MODES, type CombineMode } from '$lib/editor/types';
 	import WarpStack from '$lib/components/WarpStack.svelte';
 
 	// The active wave index (the parent only renders this when a wave is active).
-	let { waveIndex } = $props();
+	// store — which store to read/mutate: the GLOBAL editor by default
+	// (Wavetable tab, engine-bound), or a LocalRecipeStore (Import Wave tab's
+	// fitted recipe — tab-local preview, never reaches the engine).
+	let { waveIndex, store = editor }: {
+		waveIndex: number;
+		store?: RecipeStoreApi;
+	} = $props();
 
 	// Live view of the active wave. $derived keeps this reactive to `waveIndex`
-	// so switching frames re-reads the NEW wave's combine/modifiers (a plain
-	// const would stick to the list captured at first render).
-	const wave = $derived.by(() => editor.waves[waveIndex]);
+	// (and to `store` re-assignment) so switching frames re-reads the NEW
+	// wave's combine/modifiers (a plain const would stick to the list captured
+	// at first render).
+	const wave = $derived.by(() => store.waves[waveIndex]);
 
 	function onCombine(e: Event) {
-		editor.setCombine(waveIndex, (e.currentTarget as HTMLSelectElement).value as CombineMode);
+		store.setCombine(waveIndex, (e.currentTarget as HTMLSelectElement).value as CombineMode);
 	}
 </script>
 
@@ -45,13 +53,13 @@
 		<label class="combine-mod">
 			<input type="checkbox" class="switch switch-primary switch-xs"
 				checked={wave.modifiers.invert}
-				onchange={(e) => editor.setModifier(waveIndex, 'invert', e.currentTarget.checked)} />
+				onchange={(e) => store.setModifier(waveIndex, 'invert', e.currentTarget.checked)} />
 			<span>Invert</span>
 		</label>
 		<label class="combine-mod">
 			<input type="checkbox" class="switch switch-primary switch-xs"
 				checked={wave.modifiers.mirror}
-				onchange={(e) => editor.setModifier(waveIndex, 'mirror', e.currentTarget.checked)} />
+				onchange={(e) => store.setModifier(waveIndex, 'mirror', e.currentTarget.checked)} />
 			<span>Mirror</span>
 		</label>
 	</div>
@@ -59,7 +67,7 @@
 	<!-- Output warp stack (after combine + modifiers) -->
 	<div class="combine-warps">
 		<span class="text-[11px] uppercase tracking-wide opacity-60">Warps</span>
-		<WarpStack waveIndex={waveIndex} target="output" />
+		<WarpStack waveIndex={waveIndex} target="output" store={store} />
 	</div>
 </div>
 

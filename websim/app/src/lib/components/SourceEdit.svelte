@@ -16,7 +16,12 @@
 	import CombineEdit from '$lib/components/CombineEdit.svelte';
 
 	// Reactive prop from the parent (+page.svelte).
-	let { active = $bindable(null) } = $props();
+	// store — which store to read/mutate: the GLOBAL editor by default
+	// (Wavetable tab — engine-bound, bit-for-bit as before), or a
+	// LocalRecipeStore (the Import Wave tab's fitted recipe — tab-local
+	// preview state, NEVER sent to the engine wavetable). `editor` stays
+	// imported solely as the default value.
+	let { active = $bindable(null), store = editor } = $props();
 
 	// Slider formatting. Harmonic uses a 0.25 step (subharmonics f/4, f/2
 	// plus upper harmonics), so it needs up to 2 fractional digits to show
@@ -29,10 +34,10 @@
 	// Add: find the first disabled slot and enable it.
 	function addSource() {
 		if (active === null) return;
-		const w = editor.waves[active];
+		const w = store.waves[active];
 		for (let i = 0; i < SOURCES_PER_WAVE; i++) {
 			if (!w.sources[i].enabled) {
-				editor.setSourceEnabled(active, i, true);
+				store.setSourceEnabled(active, i, true);
 				return;
 			}
 		}
@@ -41,7 +46,7 @@
 	// Remove: disable the slot (if enabled).
 	function removeSource(srcIndex) {
 		if (active === null) return;
-		editor.setSourceEnabled(active, srcIndex, false);
+		store.setSourceEnabled(active, srcIndex, false);
 	}
 </script>
 
@@ -53,7 +58,7 @@
 		</div>
 		<button type="button"
 			class="btn btn-soft btn-xs"
-			disabled={active === null || editor.waves[active].sources.every((s) => s.enabled)}
+			disabled={active === null || store.waves[active].sources.every((s) => s.enabled)}
 			onclick={addSource}
 			title="Add a source (enables the next empty slot)">
 			+ Add
@@ -64,12 +69,12 @@
 	     {#key active} forces the WHOLE panel (source cards + their warp
 	     stacks + the CombineEdit column) to be torn down and rebuilt whenever
 	     the active wave changes. This guarantees every child re-reads
-	     editor.waves[active] from scratch, so no per-wave state (warp stacks,
+	     store.waves[active] from scratch, so no per-wave state (warp stacks,
 	     combine type, modifiers) leaks from one frame to another. -->
 	{#if active !== null}
 		{#key active}
 		<div class="src-row">
-			{#each editor.waves[active].sources as src, sIdx (sIdx)}
+			{#each store.waves[active].sources as src, sIdx (sIdx)}
 				<div class="src-card flex flex-col gap-1.5"
 					class:src-slot--on={src.enabled}
 					class:border-transparent={!src.enabled}
@@ -79,7 +84,7 @@
 					<div class="flex items-center gap-1.5">
 						<input type="checkbox" class="switch switch-primary switch-xs"
 							checked={src.enabled}
-							onchange={(e) => editor.setSourceEnabled(active, sIdx, e.currentTarget.checked)} />
+							onchange={(e) => store.setSourceEnabled(active, sIdx, e.currentTarget.checked)} />
 						<span class="text-xs font-semibold flex-1">
 							Source {sIdx + 1}
 						</span>
@@ -96,7 +101,7 @@
 					{#if src.enabled}
 						<select class="select select-primary select-xs w-full"
 							value={src.type}
-							onchange={(e) => editor.setSourceType(active, sIdx, e.currentTarget.value)}
+							onchange={(e) => store.setSourceType(active, sIdx, e.currentTarget.value)}
 							title="Source type">
 							{#each SOURCE_TYPES as st (st)}
 								<option value={st}>{st}</option>
@@ -110,7 +115,7 @@
 									min={spec.min} max={spec.max} step={spec.step}
 									class="range range-primary range-xs flex-1 min-w-0"
 									bind:value={src[spec.key]}
-									oninput={() => editor.setSourceParam(active, sIdx, spec.key, src[spec.key])} />
+									oninput={() => store.setSourceParam(active, sIdx, spec.key, src[spec.key])} />
 								<span class="badge badge-soft badge-primary badge-xs font-mono shrink-0 text-right src-param__val">
 									{fmtVal(spec.key, src[spec.key])}
 								</span>
@@ -120,14 +125,14 @@
 						<!-- Per-source warp stack -->
 						<div class="src-warps">
 							<span class="text-[11px] uppercase tracking-wide opacity-60">Warps</span>
-							<WarpStack waveIndex={active} target="source" srcIndex={sIdx} />
+							<WarpStack waveIndex={active} target="source" srcIndex={sIdx} store={store} />
 						</div>
 					{/if}
 				</div>
 			{/each}
 
 		<!-- 5th column: combine settings for the active wave -->
-		<CombineEdit waveIndex={active} />
+		<CombineEdit waveIndex={active} store={store} />
 		</div>
 		{/key}
 	{/if}

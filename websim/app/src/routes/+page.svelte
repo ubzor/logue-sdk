@@ -6,6 +6,7 @@
 	import WaveTableView3D from '$lib/components/WaveTableView3D.svelte';
 	import SourceEdit from '$lib/components/SourceEdit.svelte';
 	import WaveLfoPanel from '$lib/components/WaveLfoPanel.svelte';
+	import ImportWave from '$lib/components/ImportWave.svelte';
 	import { onMount } from 'svelte';
 	import { audioState, audioController, setVolume, setBpm, setOctave } from '$lib/audio/stores';
 	import { audioReady } from '$lib/audio/glue-bridge';
@@ -72,11 +73,13 @@
 	// ---- Main view tabs ------------------------------------------------------
 	// FlyonUI tabs (flyonui/components/tab.css, staged via vite.flyonui.js):
 	// "Main" = OSC + FX stack, "Wavetable" = the wave table editor (3D view +
-	// source/combine/warp panel). State is plain Svelte ($state) — the flyonui
-	// JS tab plugin is NOT used; we just toggle .tab-active on the button and
-	// .hidden on the other panel (the plugin only adds ARIA/active-tab: sugar,
-	// which we set statically below). SSR-safe default: "main".
-	let tab = $state('main');
+	// source/combine/warp panel), "Import Wave" = .wav upload -> WASM parse ->
+	// single-frame waveform on a 2D canvas (display-only, see ImportWave).
+	// State is plain Svelte ($state) — the flyonui JS tab plugin is NOT used;
+	// we just toggle .tab-active on the button and .hidden on the other panel
+	// (the plugin only adds ARIA/active-tab: sugar, which we set statically
+	// below). SSR-safe default: "import" (Import Wave is the landing tab).
+	let tab = $state('import');
 
 	// Scope: два canvas-осциллографа (time-domain + FFT). Рефы через bind:this;
 	// подписываемся на $audioController — когда AudioHost опубликует
@@ -317,6 +320,17 @@
 		>
 			Wavetable
 		</button>
+		<button
+			type="button"
+			role="tab"
+			id="tab-import"
+			aria-controls="tabpanel-import"
+			aria-selected={tab === 'import'}
+			class="tab {tab === 'import' ? 'tab-active' : ''}"
+			onclick={() => (tab = 'import')}
+		>
+			Import Wave
+		</button>
 	</nav>
 
 	<!-- ================= MAIN ROW: OSC 2/3 + FX 1/3 ========================= -->
@@ -429,6 +443,20 @@
 		<!-- Source/combine/warp editing panel (disabled until a wave is active) -->
 		<SourceEdit active={wteActive} />
 		</div>
+	</div>
+
+	<!-- ================= IMPORT WAVE (default landing tab) ================== -->
+	<!-- .wav upload (click or drag-n-drop) -> raw bytes to the WASM backend
+	     (parseWavFrameImpl) -> a SINGLE waveform frame drawn on a 2D canvas.
+	     Display-only: the frame never touches the engine's 16x256 wavetable.
+	     See ImportWave.svelte for the upload/parse pipeline. -->
+	<div
+		id="tabpanel-import"
+		role="tabpanel"
+		aria-labelledby="tab-import"
+		class={tab === 'import' ? '' : 'hidden'}
+	>
+		<ImportWave />
 	</div>
 
 </div>

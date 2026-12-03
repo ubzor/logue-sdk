@@ -1,9 +1,9 @@
 // Мост glue -> Svelte (Вариант B).
 //
 // Emscripten glue (static/index.js) после инициализации audio worklet публикует
-// window.__droneAudioReady = { context, node, Module } (EM_ASM в
-// drone-chain/wasm.cc, AudioWorkletProcessorCreated). Svelte-компонент AudioHost
-// (onMount) дожидается этого промиса и вызывает initAudio() из core.ts.
+// window.__droneAudioReady = { context, node, Module, wasmExports, HEAPU8 }
+// (EM_ASM в drone-chain/wasm.cc, AudioWorkletProcessorCreated). Svelte-компонент
+// AudioHost (onMount) дожидается этого промиса и вызывает initAudio() из core.ts.
 //
 // Порядок гарантий: glue-скрипт единственный в <svelte:head> и стартует ДО
 // hydration; AudioHost монтируется ПОСЛЕ (hydration). Если ready уже опубликован
@@ -21,6 +21,14 @@ export interface AudioBundle {
    *  setFxParam, noteOn/noteOff, setOscPitch, setRndMode/rndTrigger, ...)
    *  лежат в корне объекта (см. drone-chain/wasm.cc, drone_ui/my_module). */
   Module: any;
+  /** Сырые wasm-экспорты (НЕ embind): setWteDocumentImpl, parseWavFrameImpl,
+   *  getWavFrameRate/Channels, malloc, free. Крупные данные (пакеты
+   *  wavetable-документа, байты .wav-файлов) передаются в линейную память
+   *  через HEAPU8 + вызов сырого экспорта — см. store.svelte.ts. */
+  wasmExports?: any;
+  /** Главный-поточное представление общей линейной памяти (SHARED_MEMORY=1) —
+   *  сюда копятся входящие байты, из неё читаются результаты. */
+  HEAPU8?: Uint8Array;
 }
 
 declare global {
