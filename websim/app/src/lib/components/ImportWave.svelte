@@ -7,10 +7,11 @@
      copied back out of shared linear memory and drawn on the LEFT 2D canvas
      (theme-aware, like the scope canvases: colors come from --iw-bg/--iw-fg
      CSS vars, refreshed on <html> data-theme changes).
-     FIT: the raw .wav bytes can also be fed to the Rust fitter (wtefit wasm,
-     static/wtefit/worker.js in a module Web Worker — synchronous fit_wav off
-     the main thread). The fitted recipe is drawn on the RIGHT canvas
-     (renderWave preview, live) and edited in the SourceEdit panel below.
+     FIT: the raw .wav bytes can also be fed to the Rust fitter — now a NATIVE
+     HTTP sidecar (websim/wte-fit's `wtefit-server`, default 127.0.0.1:8001;
+     the in-browser wasm fitter was retired 2026-12-03, REPORT §17). The
+     fitted recipe is drawn on the FIT canvas (renderWave preview, live) and
+     edited in the SourceEdit panel below.
      A .fit.json (the fitter's JSON contract) can be dropped instead of a
      .wav: it is validated and installed as the local recipe directly.
      LISTEN: "▶ Original / ▶ Fit / ▶ A/B" play the uploaded wave and the
@@ -28,155 +29,42 @@
      path are never called from this tab. -->
 <script module>
 	// ======================================================================
-	// Fit worker — MODULE SCOPE, created once per page load.
+	// Fit service — a native Rust sidecar over HTTP (replaces the in-
+	// browser wasm fitter, retired 2026-12-03 — REPORT §17).
 	// ======================================================================
-	// static/wtefit/worker.js (served verbatim by SvelteKit, no Vite
-	// bundling) hosts the wasm fitter.
+	// The Rust fitter (websim/wte-fit, the `wtefit-server` binary) runs as
+	// a NATIVE sidecar on its own port (default 127.0.0.1:8001 — serve.sh
+	// starts it next to the sim and rebuilds it when the crate is stale).
+	// The browser is a plain HTTP client:
+	//   POST /fit    body = raw .wav bytes (header x-fit-seed optional)
+	//   GET  /health -> { ok, version, threads }
+	// The response is the FitOutput JSON — the EXACT contract of the retired
+	// wasm module (validateFitJson and .fit.json files keep working).
+	// Native beats the old wasm path twice over: 2.2–2.5× faster per eval,
+	// plus a real intra-fit thread pool (WTEFIT_THREADS, default 4 — the
+	// four symmetry pre-passes, skeleton/warp screens, CMA-ES populations
+	// and the snapshot re-polish all run concurrently; bit-identical
+	// recipes, corpus-gated). Several simultaneous fits also just work
+	// (one OS thread per request).
 	//
-	// WHY A BLOB SHIM: this page is cross-origin isolated (COOP same-origin +
-	// COEP require-corp — required for the audio wasm's SharedArrayBuffer).
-	// In Chrome a module worker whose ENTRY is a network URL fails to load on
-	// such a page (empty onerror; the identical file loads fine on a page
-	// without COOP/COEP — verified headless 146). The same module graph loads
-	// fine when the entry is a BLOB. So the worker is created from a one-line
-	// blob shim that imports the real script by ABSOLUTE URL (side effects:
-	// worker.js's top-level `await init()` + `self.onmessage` take over the
-	// blob worker's global scope). Absolute URL matters: everything below it
-	// (worker.js -> './wtefit.js' -> wasm) then resolves against real
-	// same-origin URLs, never against the blob: entry. The shim itself
-	// resolves against document.baseURI, so it works in dev, build, and any
-	// subpath base.
-	//
-	// WHY DOCUMENT-START CREATION + MODULE-SCOPE LIFETIME (once per page):
-	// 1. In this headless Chrome 146 build a module worker created AFTER the
-	//    drone-chain audio worker (WASM_WORKERS=1 + SHARED_MEMORY=1) has
-	//    started silently LOSES its main→worker messages (verified: a ping
-	//    posted to such a worker never dispatches — not to its own
-	//    onmessage, not to any other listener; a worker created BEFORE the
-	//    audio worker works for its entire lifetime, even after the audio is
-	//    up). The audio worker is created while the app bundle bootstraps
-	//    (wasm fetch + instantiate — a few ms on localhost), so even this
-	//    file's module evaluation (lazy route load) is too late — verified.
-	//    The ONLY position that deterministically precedes it is the
-	//    inline classic <script> in <svelte:head> below: SSR puts it in
-	//    <head>, where it runs during document parse, before the deferred
-	//    module bundle even downloads. (Verified via the CDP equivalent:
-	//    document-start worker ping-acked 0 ms after the audio was up;
-	//    module-scope creation ~200 ms later never did.) In browsers
-	//    without this bug the document-start worker is just a warm
-	//    singleton.
-	// 2. The worker's state lives in this module scope and outlives any
-	//    unmount/remount of the component: it is never re-created
-	//    (re-creation would always happen after the audio worker and
-	//    re-trigger the bug). A remounted component reuses the live worker;
-	//    every fit re-verifies it with a ping.
-	//
-	// Readiness / liveness handshake: a ping is answered by the worker only
-	// AFTER its top-level `await init()` finished, so an ack proves module
-	// graph + wasm init + the message path. ensureFitWorker() pings before
-	// EVERY fit (a few ms on a live worker) and rebuilds once on failure —
-	// a dead worker is detected in seconds and becomes a fitError, never a
-	// hang.
-	/** @type {Worker | null} */
-	let fitWorker = null;
-	/** @type {boolean} — true after onerror / failed verification */
-	let fitWorkerDead = false;
-	/** @type {Array<(ok: boolean) => void>} — ping waiters, FIFO, ≤1 in flight */
-	let pingWaiters = [];
-	/** @type {((msg: any) => void) | null} — fit-reply sink, installed by the instance */
-	let fitReplyHandler = null;
-	/** @type {((msg: string) => void) | null} — worker-error sink, installed by the instance */
-	let fitErrorHandler = null;
-	const PING_VERIFY_TIMEOUT = 2000; // re-verification of a live worker
-	const PING_INIT_TIMEOUT = 15000; // initial / post-rebuild verification
+	// The URL is overridable via VITE_WTEFIT_URL (app/.env / .env.local);
+	// the default below must match the sidecar port in serve.sh.
+	const FIT_URL = import.meta.env.VITE_WTEFIT_URL ?? 'http://127.0.0.1:8001';
 
-	/** Wire message routing onto a raw worker and store it as the live one. */
-	function adoptWorker(w) {
-		w.onmessage = (e) => {
-			if (e.data?.ping) {
-				pingWaiters.shift()?.(true);
-				return;
-			}
-			fitReplyHandler?.(e.data);
-		};
-		w.onerror = (e) => {
-			fitWorkerDead = true;
-			for (const wait of pingWaiters.splice(0)) wait(false);
-			fitErrorHandler?.(e.message || 'fit-worker error');
-		};
-		fitWorker = w;
-	}
-
-	/** Build the blob-shim worker with its message routing. */
-	function createFitWorker() {
-		const shim = `import '${new URL('wtefit/worker.js', document.baseURI).href}';`;
-		const w = new Worker(
-			URL.createObjectURL(new Blob([shim], { type: 'text/javascript' })),
-			{ type: 'module' }
-		);
-		adoptWorker(w);
-		return w;
-	}
-
-	/** Post a ping; resolves true on ack, false on timeout / worker error. */
-	function pingWorker(w, timeoutMs) {
-		return new Promise((resolve) => {
-			let settled = false;
-			const finish = (ok) => {
-				if (settled) return;
-				settled = true;
-				resolve(ok);
-			};
-			const to = setTimeout(() => finish(false), timeoutMs);
-			pingWaiters.push((ok) => {
-				clearTimeout(to);
-				finish(ok);
-			});
-			w.postMessage({ ping: true });
-		});
-	}
-
-	/**
-	 * Ensure a live, ping-verified worker. Reuses the current one when it
-	 * answers (re-verified on every call — the ack is the proof that the
-	 * main→worker message path is alive, which is exactly what this Chrome
-	 * build silently broke for late-created workers). Rebuilds once on
-	 * failure; if the rebuild also fails, returns false and the caller
-	 * surfaces a fitError (in the affected build a post-audio rebuild can
-	 * never pass verification — an error is preferable to a hang).
-	 */
-	async function ensureFitWorker() {
-		if (fitWorker && !fitWorkerDead) {
-			if (await pingWorker(fitWorker, PING_VERIFY_TIMEOUT)) return true;
-		}
-		fitWorker?.terminate();
-		fitWorkerDead = false;
-		fitWorker = createFitWorker();
-		const ok = await pingWorker(fitWorker, PING_INIT_TIMEOUT);
-		if (!ok) fitWorkerDead = true;
-		return ok;
-	}
-
-	// Adoption: the worker is CREATED by the inline classic <script> in this
-	// component's <svelte:head> (runs during HTML parse — see "WHY DOCUMENT
-	// START" in that script's comment; the CDP-equivalent was verified: a
-	// document-start worker answers pings 0 ms after the audio is fully up,
-	// while a module-evaluation worker made ~200 ms later never does).
-	// Module scope only wires the routing on and starts the background
-	// verification ping; if the inline worker is missing it creates one
-	// itself (the fallback is too late in the affected build, but keeps
-	// sane behavior everywhere else). SSR never runs this (no `window`).
-	if (typeof window !== 'undefined') {
-		const early = /** @type {Worker | null} */ (window.__fitWorkerEarly ?? null);
-		if (early) {
-			adoptWorker(early);
-		} else if (typeof Worker !== 'undefined') {
-			createFitWorker();
-		}
-		if (fitWorker) {
-			void pingWorker(fitWorker, PING_INIT_TIMEOUT).then((ok) => {
-				if (!ok) fitWorkerDead = true;
-			});
+	/** One-shot health check, 1.5 s timeout: a dead service must be a fast,
+	 *  friendly error — never a hang (the old worker's ping-verify had the
+	 *  same contract). Resolves { ok, version, threads } or null. */
+	async function pingFitService() {
+		try {
+			const ctl = new AbortController();
+			const to = setTimeout(() => ctl.abort(), 1500);
+			const res = await fetch(FIT_URL + '/health', { signal: ctl.signal });
+			clearTimeout(to);
+			if (!res.ok) return null;
+			const j = await res.json();
+			return j && j.ok ? j : null;
+		} catch {
+			return null;
 		}
 	}
 </script>
@@ -243,32 +131,16 @@
 	/** @type {ReturnType<typeof setTimeout> | null} */
 	let playTimer = null;
 
-	// The fit worker itself lives in the module context above (see the
-	// long comment there: blob shim, created once per page BEFORE the audio
-	// worker exists, re-verified by ping before every fit, survives this
-	// component's unmount/remount). This instance only routes the worker's
-	// messages into its own fit-state — re-installed on (re)mount, so a
-	// remounted component receives replies from the SAME live worker.
-	fitReplyHandler = (msg) => {
-		if (fitDone) {
-			const done = fitDone;
-			fitDone = null;
-			done(msg);
-		}
-	};
-	fitErrorHandler = (msg) => {
-		if (fitDone) {
-			const done = fitDone;
-			fitDone = null;
-			done({ ok: false, error: msg, ms: 0 });
-		}
-	};
+	// Fit service liveness (module-scope pingFitService, see above): checked
+	// on (re)mount and re-checked before every fit — a dead sidecar becomes
+	// a fast, friendly fitError, never a hang.
+	let fitService = $state(null); // { ok, version, threads } | null
 
 	// Fit bookkeeping. Deliberately NOT $state — the UI reacts to
 	// fitting/fitResult/fitError.
 	let fitTimer = null;
 	let fitStart = 0;
-	let fitDone = null; // resolver for the single in-flight fit
+
 	let fitPromise = null; // in-flight Promise (shared by repeated fitNow calls)
 
 	// --------------------------------------------------------------------------
@@ -361,9 +233,8 @@
 	// runFit() -> Promise resolving to the applied fit JSON (or null on
 	// error — the message lands in fitError). Guards: no raw .wav bytes -> no
 	// fit; an in-flight fit -> the SAME promise (re-entrant calls are safe).
-	// Before sending, ensureFitWorker() (module scope) re-verifies the worker
-	// with a ping and rebuilds once if needed; a worker that can't be made
-	// live becomes a normal fitError, never a hang.
+	// Before sending, pingFitService() (module scope) re-verifies the
+	// sidecar; a dead one becomes a normal fitError, never a hang.
 	async function runFit() {
 		if (fitting && fitPromise) return fitPromise;
 		if (!fitBytes) {
@@ -377,53 +248,52 @@
 		fitTimer = setInterval(() => {
 			fitElapsed = (Date.now() - fitStart) / 1000;
 		}, 100);
-		const p = new Promise((resolve) => {
-			fitDone = (msg) => {
+		fitPromise = (async () => {
+			try {
+				const svc = await pingFitService();
+				if (!svc) {
+					fitError =
+						'fit-сервис не запущен (' + FIT_URL + ') — serve.sh поднимает его сам; вручную: wtefit-server';
+					return null;
+				}
+				fitService = svc;
+				const res = await fetch(FIT_URL + '/fit', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/octet-stream' },
+					body: fitBytes,
+				});
+				if (!res.ok) {
+					let msg = 'fit-сервис: HTTP ' + res.status;
+					try {
+						const j = await res.json();
+						if (j && j.error) msg = j.error;
+					} catch {
+						/* non-JSON body — keep the HTTP status text */
+					}
+					fitError = msg;
+					return null;
+				}
+				const obj = await res.json();
+				const v = validateFitJson(obj);
+				if (!v.ok) {
+					fitError = v.error;
+					return null;
+				}
+				applyFit(obj);
+				return obj;
+			} catch (err) {
+				fitError = 'fit-сервис: ' + (err?.message ?? err);
+				return null;
+			} finally {
 				if (fitTimer) {
 					clearInterval(fitTimer);
 					fitTimer = null;
 				}
 				fitting = false;
 				fitPromise = null;
-				if (msg && msg.ok) {
-					let obj = null;
-					let v = null;
-					try {
-						obj = JSON.parse(msg.json);
-						v = validateFitJson(obj);
-						if (v.ok) {
-							applyFit(obj);
-						} else {
-							fitError = v.error;
-						}
-					} catch (err) {
-						fitError = 'фиттер вернул не-JSON: ' + (err?.message ?? err);
-					}
-					resolve(obj && v && v.ok ? obj : null);
-				} else {
-					fitError = (msg && msg.error) || 'fit failed';
-					resolve(null);
-				}
-			};
-		});
-		fitPromise = p;
-		// Ensure a live, ping-verified worker (module scope). On failure the
-		// error goes through fitDone — the regular error path (timer
-		// cleared, fitError set, promise resolves null).
-		let workerOk = false;
-		try {
-			workerOk = await ensureFitWorker();
-		} catch {
-			workerOk = false;
-		}
-		if (!workerOk) {
-			fitDone({ ok: false, error: 'fit-worker не запустился (нет ответа на ping)', ms: 0 });
-		} else if (fitDone && fitWorker) {
-			// Live worker: send the fit. No transfer list — the ~1 KB byte
-			// copy is negligible.
-			fitWorker.postMessage({ bytes: fitBytes, budget: 'fast' });
-		}
-		return p;
+			}
+		})();
+		return fitPromise;
 	}
 
 	// Send the file to the WASM backend and draw the result. `file` is the
@@ -758,6 +628,11 @@
 	onMount(() => {
 		canvasCtx = canvas?.getContext('2d') ?? null;
 		draw();
+		// Liveness probe (1.5 s cap): publishes { ok, version, threads } or
+		// null — the Fit button's title/hint and the error path both read it.
+		void pingFitService().then((s) => {
+			if (!fitting) fitService = s;
+		});
 		// Re-paint on theme switch (same MutationObserver pattern as the
 		// scope canvases in core.ts).
 		const observer = new MutationObserver(() => {
@@ -807,34 +682,6 @@
 		if (!e.currentTarget.contains(e.relatedTarget)) dragging = false;
 	}
 </script>
-
-	<!-- Fit-worker bootstrap (see <script module> above for the full
-	     rationale). This classic script runs DURING HTML parse — SSR places
-	     it in <head> — i.e. before the deferred app bundle and therefore
-	     before the drone-chain audio worker exists. It creates the worker
-	     once and parks it on window; the component's module scope adopts it.
-	     Idempotent + self-guarding: a failed creation yields null and the
-	     module scope falls back to its own (late) creation. -->
-	<svelte:head>
-		<script>
-			window.__fitWorkerEarly =
-				window.__fitWorkerEarly ||
-				(function () {
-					try {
-						var shim =
-							"import '" +
-							new URL('wtefit/worker.js', document.baseURI).href +
-							"';";
-						return new Worker(
-							URL.createObjectURL(new Blob([shim], { type: 'text/javascript' })),
-							{ type: 'module' }
-						);
-					} catch (err) {
-						return null;
-					}
-				})();
-		</script>
-	</svelte:head>
 
 <div class="flex flex-col gap-3 iw">
 	<!-- Header -->
@@ -897,24 +744,33 @@
 			}}
 		/>
 
-		<!-- Fit control: single budget (the old fast/precise select was
-		     removed — REPORT §12; ≈1.5–6 min in the browser — stage 2:
-		     most frames now fit with 5-8 voices, which takes longer).
-		     Disabled until a .wav is loaded (fitBytes) or while a fit is
-		     in flight; the badge shows the elapsed seconds (100 ms
-		     interval). -->
+		<!-- Fit control: the NATIVE sidecar (wtefit-server, HTTP — see the
+		     <script module> block above) does the fit on the host CPU with
+		     a 4-thread pool; typical wall time ≈6–35 s (corpus 64:
+		     median 19 s, quiet frames ~6 s, 5-8-voice frames ~32 s).
+		     Disabled until a .wav is
+		     loaded (fitBytes) or while a fit is in flight; the badge shows
+		     the elapsed seconds (100 ms interval). -->
 		<div class="flex items-center gap-2 flex-wrap text-xs">
 			<button
 				type="button"
 				class="btn btn-primary btn-xs"
 				disabled={!fitBytes || fitting}
 				onclick={() => void runFit()}
-				title="Fit the loaded .wav into a WaveConfig recipe (Rust fitter in a Web Worker, ≈1.5–6 min — most frames now use 5-8 voices; quiet frames are faster; result is tab-local only)"
+				title="Fit the loaded .wav into a WaveConfig recipe (native Rust fitter over HTTP, ≈6–35 s — quiet frames ~6 s, 5-8-voice frames ~32 s; result is tab-local only)"
 			>
 				Fit
 			</button>
 			{#if fitting}
 				<span class="badge badge-soft badge-sm font-mono">…{fitElapsed.toFixed(1)}s</span>
+			{/if}
+			{#if fitService}
+				<span
+					class="badge badge-soft badge-sm font-mono"
+					title={"Native fit service (wtefit-server) is up: POST /fit, " + fitService.threads + "-thread pool per fit. URL: " + FIT_URL}
+				>
+					fit-сервис {fitService.version} · {fitService.threads} тр.
+				</span>
 			{/if}
 		</div>
 

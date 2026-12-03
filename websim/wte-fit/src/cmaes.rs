@@ -187,6 +187,8 @@ impl Cmaes {
     }
 
     /// Run until the eval budget is exhausted. Returns the global best.
+    /// Sequential evaluator (`FnMut` — the objective may hold per-eval
+    /// scratch state). For the threaded path see [`Cmaes::run_sync`].
     pub fn run<F: FnMut(&[f64]) -> f64>(
         &mut self,
         mut f: F,
@@ -196,39 +198,73 @@ impl Cmaes {
         let mut baseline = f64::INFINITY; // best_f at the last progress point
         let mut stalled = 0usize;
         while self.evals + self.lam as u64 <= budget as u64 {
-            self.step(&mut f);
-            if !self.sigma.is_finite() || self.sigma > 1e30 || self.sigma < 1e-15 {
+            if !self.gen(&plateau, &mut baseline, &mut stalled, |c| c.step(&mut f)) {
                 break;
-            }
-            if plateau.window > 0 {
-                if self.best_f < plateau.floor {
-                    break;
-                }
-                let tol = plateau.tol * baseline.max(1.0);
-                if self.best_f < baseline - tol {
-                    baseline = self.best_f;
-                    stalled = 0;
-                } else {
-                    stalled += 1;
-                    if stalled >= plateau.window {
-                        break;
-                    }
-                }
             }
         }
         (self.best_x.clone(), self.best_f)
     }
 
-    fn step<F: FnMut(&[f64]) -> f64>(&mut self, f: &mut F) {
-        let n = self.n;
-        let Some(l) = self.cholesky() else {
-            return; // covariance collapsed — stop
-        };
+    /// Like [`Cmaes::run`] with a SHARED pure evaluator: the population
+    /// evals are fanned out over `workers` threads (objective must be
+    /// `Fn + Sync`). Determinism: sampling (seeded RNG) stays sequential,
+    /// results land in fixed slots, and every state update replays in the
+    /// original j-order — bit-identical trajectory to the sequential build.
+    pub fn run_sync<F: Fn(&[f64]) -> f64 + Sync>(
+        &mut self,
+        f: &F,
+        budget: usize,
+        plateau: Plateau,
+        workers: usize,
+    ) -> (Vec<f64>, f64) {
+        let mut baseline = f64::INFINITY;
+        let mut stalled = 0usize;
+        while self.evals + self.lam as u64 <= budget as u64 {
+            if !self.gen(&plateau, &mut baseline, &mut stalled, |c| c.step_sync(f, workers)) {
+                break;
+            }
+        }
+        (self.best_x.clone(), self.best_f)
+    }
 
-        // ---- sample the population (x = mean + sigma * L z) ----
+    /// One generation (`do_step`) + the stop checks. Returns true if the
+    /// loop should continue.
+    fn gen<S: FnOnce(&mut Cmaes)>(
+        &mut self,
+        plateau: &Plateau,
+        baseline: &mut f64,
+        stalled: &mut usize,
+        do_step: S,
+    ) -> bool {
+        do_step(self);
+        if !self.sigma.is_finite() || self.sigma > 1e30 || self.sigma < 1e-15 {
+            return false;
+        }
+        if plateau.window > 0 {
+            if self.best_f < plateau.floor {
+                return false;
+            }
+            let tol = plateau.tol * baseline.max(1.0);
+            if self.best_f < *baseline - tol {
+                *baseline = self.best_f;
+                *stalled = 0;
+            } else {
+                *stalled += 1;
+                if *stalled >= plateau.window {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Sample the population x_j = mean + sigma·L·z_j. The z draws MUST stay
+    /// strictly sequential (seeded RNG: the trajectory is bit-identical to
+    /// the pre-parallel build no matter how the evals below are scheduled).
+    fn sample(&mut self, l: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let n = self.n;
         let mut xs: Vec<Vec<f64>> = Vec::with_capacity(self.lam);
-        let mut fs = vec![0.0f64; self.lam];
-        for j in 0..self.lam {
+        for _ in 0..self.lam {
             let z: Vec<f64> = (0..n).map(|_| self.gauss()).collect();
             let mut x = self.mean.clone();
             for i in 0..n {
@@ -238,15 +274,53 @@ impl Cmaes {
                 }
                 x[i] += self.sigma * y;
             }
-            self.evals += 1;
-            let fv = f(&x);
-            fs[j] = fv;
-            if fv < self.best_f {
-                self.best_f = fv;
-                self.best_x = x.clone();
-            }
             xs.push(x);
         }
+        xs
+    }
+
+    /// Commit one evaluated generation: the eval counter and the running
+    /// best. Strict `<` in j-order (the FIRST minimum wins) — identical to
+    /// the original interleaved per-eval updates.
+    fn commit(&mut self, xs: &[Vec<f64>], fs: &[f64]) {
+        self.evals += self.lam as u64;
+        for j in 0..self.lam {
+            if fs[j] < self.best_f {
+                self.best_f = fs[j];
+                self.best_x = xs[j].clone();
+            }
+        }
+    }
+
+    /// Sequential generation: sample, evaluate one by one, commit, update.
+    fn step<F: FnMut(&[f64]) -> f64>(&mut self, f: &mut F) {
+        let Some(l) = self.cholesky() else {
+            return; // covariance collapsed — stop
+        };
+        let xs = self.sample(&l);
+        let fs: Vec<f64> = xs.iter().map(|x| f(x)).collect();
+        self.commit(&xs, &fs);
+        self.tail(&xs, &fs);
+    }
+
+    /// Parallel generation: same sample/commit/tail, population evals on
+    /// `workers` threads. `f` must be pure + Sync (each thread evaluates
+    /// disjoint candidates; fixed slots keep the state update identical to
+    /// the sequential path). `workers <= 1` = sequential.
+    fn step_sync<F: Fn(&[f64]) -> f64 + Sync>(&mut self, f: &F, workers: usize) {
+        let Some(l) = self.cholesky() else {
+            return;
+        };
+        let xs = self.sample(&l);
+        let fs = par_eval(&xs, f, workers);
+        self.commit(&xs, &fs);
+        self.tail(&xs, &fs);
+    }
+
+    /// Post-eval machinery: selection, evolution paths, step-size, mean and
+    /// covariance updates (verbatim from the original `step`).
+    fn tail(&mut self, xs: &[Vec<f64>], fs: &[f64]) {
+        let n = self.n;
 
         // ---- select (ascending fitness) ----
         let mut idx: Vec<usize> = (0..self.lam).collect();
@@ -355,6 +429,36 @@ impl Cmaes {
     }
 }
 
+/// Evaluate a pure objective over a population in parallel: `workers`
+/// threads claim candidates round-robin, results land in FIXED slots — the
+/// returned order is identical to a sequential `xs.iter().map(f)`.
+fn par_eval<F: Fn(&[f64]) -> f64 + Sync>(xs: &[Vec<f64>], f: &F, workers: usize) -> Vec<f64> {
+    let n = xs.len();
+    if workers <= 1 {
+        return xs.iter().map(|x| f(x)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let fs = std::sync::Mutex::new(vec![0.0f64; n]);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers.min(n))
+            .map(|_| {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        return;
+                    }
+                    let v = f(&xs[i]);
+                    fs.lock().unwrap()[i] = v;
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    fs.into_inner().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +498,24 @@ mod tests {
         let mut cma3 = Cmaes::new(x0.clone(), 0.2, 43);
         let (_xb3, fb3) = cma3.run(&mut quad, 4000, Plateau::disabled());
         assert!(fb3 <= f0 + 1e-12);
+    }
+
+    /// Regression (REPORT §17.2): the threaded population path must produce
+    /// the EXACT same trajectory as the sequential one — same seed, same
+    /// budget, same (best_x, best_f, evals) bit-for-bit. This is the
+    /// in-crate twin of the 64-frame corpus gate.
+    #[test]
+    fn run_sync_bitidentical_to_run() {
+        let n = 8;
+        let x0 = vec![0.42; n];
+        let plateau = Plateau::production();
+        let mut a = Cmaes::new(x0.clone(), 0.2, 42);
+        let (xa, fa) = a.run(&mut quad, 1200, plateau);
+        let mut b = Cmaes::new(x0.clone(), 0.2, 42);
+        let (xb, fb) = b.run_sync(&quad, 1200, plateau, 4);
+        assert_eq!(fa, fb, "best fitness");
+        assert!(xa.iter().zip(&xb).all(|(p, q)| p == q), "best position bit-identical");
+        assert_eq!(a.evals, b.evals, "eval counter");
     }
 
     #[test]

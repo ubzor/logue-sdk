@@ -3,7 +3,7 @@
 //
 // A LocalRecipeStore is a drop-in mirror of EditorStore for exactly ONE
 // recipe (one wave). It exists for the "Import Wave" tab: the Rust fitter
-// (wtefit wasm in a Web Worker) turns an uploaded .wav into a WaveConfig
+// (the native Rust fit sidecar, wtefit-server over HTTP) turns an uploaded .wav into a WaveConfig
 // recipe, and that recipe is edited in a SourceEdit bound to THIS store —
 // not the global `editor`. Nothing in this store ever touches the engine's
 // 16x256 wavetable (no compressWteDoc / setWteDocument path): it is pure

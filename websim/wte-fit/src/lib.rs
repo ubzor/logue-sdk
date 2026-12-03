@@ -14,11 +14,12 @@
 //!   * `wav`       — RIFF/WAVE parser (mirror wavimport.cc)
 //!   * `resample`  — 512→256 decimation (windowed-sinc FIR)
 //!   * `fit`       — the fit pipeline (greedy skeleton, combine, warps, CMA-ES)
-//!   * `cmaes`     — the CMA-ES optimizer
-//!   * `wasm`      — wasm-bindgen exports (wasm32 target only)
+//!   * `cmaes`     — the CMA-ES optimizer (sequential + threaded population)
 //!
 //! Public entry points:
-//!   * [`fit::fit_bytes`] — the fitter (native + wasm share this code)
+//!   * [`fit::fit_bytes`] — the fitter (shared by the CLI and the HTTP
+//!     sidecar; the browser is an HTTP client of the sidecar — the old
+//!     wasm32 target was retired 2026-12-03, REPORT §17)
 //!   * [`mech::render`] / [`mech::RenderCfg::from_wave`] — the render utility
 //!     used by the CLI `--render` mirror-test mode
 
@@ -28,6 +29,3 @@ pub mod mech;
 pub mod resample;
 pub mod types;
 pub mod wav;
-
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;

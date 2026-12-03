@@ -1432,3 +1432,169 @@ competed on true rms and lost; best-of wins, as designed since Design C.
 - The stage-2 JSON contract is packed variable length; old .fit.json files
   (4-slot, disabled tails) keep loading — the validator accepts 1..8 and
   `packWave()` normalizes (verified by the smoke's legacy-00 case).
+
+## 17. Native fit service + intra-fit parallelism: the browser wasm fitter is gone (2026-12-03)
+
+### 17.1 What changed and why
+
+One wave fit took ≈2 min in the browser (median 84 s native × ~2.2–2.5 wasm
+slowdown — the stage-2 corpus is 5-8-voice frames, REPORT §16.5). The
+decision: **retire the in-browser `wtefit_bg.wasm` fitter entirely** and run
+the fitter as a **native Rust service** the browser calls over HTTP, with
+**intra-fit thread parallelism** (bit-identical output). Not a priority:
+batching 8 waves in 8 workers — the pain is ONE wave.
+
+Two independent halves:
+
+1. **Parallelism** (fitter-only, `WTEFIT_THREADS`, default 4): every
+   embarrassingly-parallel site in the pipeline gets a scoped-thread pool;
+   determinism is by construction, the corpus is the safety net.
+2. **The service** (`wtefit-server` bin + UI rewire + serve.sh sidecar):
+   the browser becomes a plain HTTP client; the old worker/blobshim/
+   `<svelte:head>` bootstrap and `app/static/wtefit/*` are deleted (from git).
+
+### 17.2 Parallelism design — determinism by construction
+
+`WTEFIT_THREADS` (env; 1 = the sequential reference, same code paths).
+Every parallel site follows the same two rules:
+
+- **fixed slots**: results are collected into slots indexed by the
+  ORIGINAL candidate order (a `par_collect(n, workers, f)` helper: pool
+  threads claim indices round-robin, results land in slot `i`);
+- **in-order stateful updates**: everything with order semantics — RNG
+  draws (CMA z-samples stay sequential in `sample()`), best-tracking,
+  winner reduction, tie-breaks (strict `<`, first-wins) — replays in the
+  original sequential order AFTER the parallel reduce.
+
+Per-thread state: the scratch row is `thread_local! FIT_ROW` accessed via a
+`with_fit_row(|row| …)` callback (a returned `RefMut` does not type-check);
+`FitTiming` gained `merge` (bucket sums are order-independent; the
+first-seen key order is diagnostic-only).
+
+Parallel sites (all in `fit.rs` + `cmaes.rs`):
+
+| site | shape |
+|---|---|
+| CMA-ES population | `cmaes.rs` refactored `run`/`step` into `gen`/`sample`/`commit`/`tail` + `run_sync` (parallel population: `par_eval` fans the samples over the pool, round-robin claim, fixed slots; `sample` keeps the RNG sequential, `commit` + best-tracking + plateau stop replay in order). The sequential `run` is unchanged and still the WTEFIT_THREADS=1 path. |
+| skeleton rank (30 types) / rescan (top pairs) / score (≤5) | `par_collect` per list |
+| add_warps screen + refine (output warps AND per-source warps) | candidate list fanned; survivors refined independently; winner reduced in survivor order |
+| cmaes_polish main + restarts | main → `run_sync`; restarts fan the seed list (each seed = its own base + own seeded RNG = independent runs); winner reduced in seed order; a shared `AtomicUsize` eval counter replaces the per-eval cell |
+| dft_rival CMA | `run_sync` |
+| pass-1 symmetry combos (4) / pass-2 survivors | `par_collect` (per-thread `FitTiming`, merged; the per-thread target is a 256-f64 copy) |
+| **srcmin snapshot re-polish** | the big structural one: the re-polish of the smaller-k skeleton snapshots is a PURE function of the snapshots (it never reads the main chain's output — only the final selection does). So it is pre-launched in a `std::thread::scope` that spans steps 3–7: the snapshot jobs run on the pool WHILE the main chain (combine → warps → CMA → rivals → prune) runs on the main thread; the (rms, min-k) selection replays over {main, snapshots-by-index} exactly as before. `fit_one`'s tail (steps 3–7) was factored into `fit_tail` for this (a scoped pool built around a value-`move`d closure does not type-check against the shadowed outer `cfg`; the proven shape is a non-`move` scope closure over locally-mutated state — the `par_collect` pattern). |
+
+Corpus-gated result: **WTEFIT_THREADS=1 is bit-identical to the pre-parallel
+build on all 64 frames** (JSON compare excluding `ms`), and **WTEFIT_THREADS=4
+is bit-identical to WTEFIT_THREADS=1** (spot 00/04/07 + full corpus).
+
+### 17.3 The service — `wtefit-server`
+
+New `[[bin]]` in the crate (`src/bin/server.rs`), **zero external
+dependencies** (`std::net::TcpListener` + a minimal HTTP/1.1 reader,
+thread per request):
+
+- `GET /health` → `{ok, version, threads}` (the UI's liveness probe);
+- `POST /fit` — body = raw .wav bytes; optional `x-fit-seed` header
+  (u64, default **12345** — the exact default of the retired wasm
+  `fit_wav`, i.e. `fit_bytes(&data, None, Budget, 12345)`); → 200 FitOutput
+  JSON (the SAME contract — `validateFitJson` and .fit.json files keep
+  working) / 400 `{error}` (parser `WavError::Display`).
+- `OPTIONS *` — CORS preflight; `Access-Control-Allow-Origin: *` on
+  everything (the sim is another origin/port; no SharedArrayBuffer is
+  involved, so a plain cross-origin `fetch` works from the COOP/COEP page).
+
+Crate changes: `src/wasm.rs` deleted, `wasm32`/`cdylib` target + the
+wasm-bindgen/js-sys dependency gates gone from Cargo.toml (`crate-type =
+["rlib"]`, plain `rand` with `small_rng`); `fit_threads()` is now `pub`
+(health reports it). One OS thread per request, each with the full
+intra-fit pool — several simultaneous fits just work.
+
+### 17.4 UI + serve.sh
+
+- `ImportWave.svelte`: `runFit()` is now a `fetch(FIT_URL + '/fit')` (URL
+  overridable via `VITE_WTEFIT_URL`, default `http://127.0.0.1:8001`).
+  Liveness = `pingFitService()` (1.5 s `AbortController` timeout) checked on
+  mount (publishes `{ok, version, threads}` → the «fit-сервис … · N тр.»
+  badge) and re-checked before every fit; a dead sidecar is a fast,
+  friendly fitError («fit-сервис не запущен (URL) — serve.sh поднимает его
+  сам»), never a hang (same contract as the old worker ping-verify).
+  Deleted: the module-scope worker machine (blob shim, ping/adopt, ~150
+  lines), the `<svelte:head>` document-start bootstrap,
+  `app/static/wtefit/*` (4 artifacts, git rm); `relink-glue.mjs` now also
+  sweeps `build/client/wtefit/` (stale precompressed copies).
+  FitOutput JSON, all badges (rmsErr/rel/maxErr/corr/пол/механизм/clip/
+  «сид N B»), A/B listen, `.fit.json` drop — unchanged.
+- `serve.sh`: step 4 rebuilds the crate (`cargo build --release`) when
+  `src/`/`Cargo.toml` are newer than the binary, kills any stale instance
+  on `WTEFIT_PORT` (default 8001), starts the sidecar, verifies
+  `/health`, and a trap kills it with the sim (Ctrl+C reaches both via the
+  process group; the trap covers node exiting on its own). The old
+  final `exec node build` became a foreground `node build` under the trap.
+- The Chrome-146 worker gotchas (module workers after the audio worker,
+  the document-start bootstrap — CLAUDE.md «Known limitations») are now
+  IRRELEVANT: no worker hosts the fitter anymore.
+
+### 17.5 Timings
+
+Full 64-frame corpus (Roikat_6042), same contention setup for the two
+new-code runs (par_old: 8 sequential fits in flight; par_seq: 8 × T=1;
+par4: 2 fits × T=4 = all 8 logical cores). Per-frame wall time (the
+JSON `ms` field, incl. ~100 ms process startup):
+
+| | median | mean | worst | best | corpus total |
+|---|---|---|---|---|---|
+| old code, sequential (the browser path was ×2.2–2.5 of this) | 88.8 s | 88.9 s | 146.3 s (07) | 22.1 s (00) | 94.9 min |
+| new code, WTEFIT_THREADS=1 | 79.9 s | 80.4 s | 136.9 s (22) | 20.5 s (00) | 85.8 min |
+| **new code, WTEFIT_THREADS=4** | **19.1 s** | **19.4 s** | 33.9 s (32) | 5.9 s (06) | **20.7 min** |
+
+Speedup T=4 vs T=1 (same code, same contention): **median ×4.2**
+(79.9 → 19.1), **min ×2.9** (62), **max ×7.2** (54: 96.7 → 13.4 s).
+T=1 vs the old code is ≈×1.1 median — the two are the SAME algorithm
+(the T=1 path IS the pre-parallel code paths; the ~11% gap is contention
+noise: the par_old run overlapped my HTTP smoke fits).
+
+Spot frames (T=1 → T=4, old code in parentheses):
+- 00 (k=2, quiet): 20.5 s → 6.1 s (old 22.1) — the browser smoke's 5.5 s
+  end-to-end (incl. fetch + JSON parse) is this frame.
+- 07 (k=8, cosine comb, the pain): 113.2 s → **30.5 s** (×3.7; the honest
+  standalone old baseline was 77.3 s → ×2.5).
+- 22/32/04 (5-8-voice heavy): 136.9/125.0/107.4 s → 31.9/33.9/31.6 s
+  (×3.4–4.3).
+
+What the 4 threads buy, per stage: pass-1 skeleton rank/rescan ≈×3.5
+(the 30-type fan-out), add_warps screen/refine ≈×3.5, main CMA ≈×3
+(population λ≈25 on 4 lanes, sharing cores with the srcmin pool),
+srcmin re-polish ≈ FREE (it overlaps the main chain — wall time is
+max(main chain, longest snapshot polish), not the sum), rivals ≈×3.
+The ~34 s floor of the heavy frames is the SEQUENTIAL part: the greedy
+skeleton slot loop (each slot needs the previous residual) and the CMA
+generation loop (λ is small — a GPU round-trip per generation would cost
+as much as it saves; see §17.7).
+
+Browser delta: the old in-browser wasm paid ×2.2–2.5 on top of the old
+native times (07 ≈ 3 min); the service path is native + ~100 ms HTTP —
+**07: ≈3 min → ≈25–30 s; quiet frames: ≈30–40 s → ≈6 s**.
+
+### 17.6 Why not the GPU (yet)
+
+The render itself is only ~5–10 s of a heavy frame's wall time; the rest
+is SEARCH STRUCTURE (how many renders get issued). A GPU (Vulkan/wgpu in
+the native service) would batch the screen fan-outs (thousands of
+independent candidates → one kernel) and maybe the CMA populations:
+realistically ×2–4 on the whole frame, for months of infra (drivers,
+headless validation) — AND it breaks the bit-identity contract (GPU
+reduction order ≠ CPU f64 order), so it could only ship as a separately
+quality-gated engine, not a drop-in. The cheaper CPU levers that keep the
+contract (the next iterations): a base-row cache in the warp screens
+(render the base recipe once per candidate, re-apply only the tested warp
+per grid point — bit-identical, ~×1.5–2 on the whole frame), moving
+dft_rival's CMA to overlap the main chain, `target-cpu=native`+LTO, and
+early exit when the fit is already at the mechanism floor.
+
+### 17.7 Gates
+
+- cargo 16/16; corpus 64: T=1 ≡ pre-parallel build (bit-identical JSON
+  minus `ms`), T=4 ≡ T=1; spot 00/04/07 via the HTTP service ≡ sequential
+  CLI (recipe + metrics bit-identical; `source` is null as in the old wasm).
+- svelte-check 0 err / 3 pre-existing warn; wte-wire/mirror/3-way formally
+  untouched (no wire, no renderer changes).

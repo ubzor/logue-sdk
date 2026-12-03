@@ -90,6 +90,101 @@ impl FitTiming {
             self.stages.push((name, ms));
         }
     }
+    /// Fold another timing's buckets into this one. The phase-parallel
+    /// threads (symmetry combos, snapshot re-polish) each run with their own
+    /// FitTiming; merging their buckets reproduces the sequential totals
+    /// (per-bucket sums are order-independent; the bucket FIRST-SEEN order in
+    /// `stages` may differ — it is diagnostic-only).
+    pub fn merge(&mut self, o: FitTiming) {
+        for (name, ms) in o.stages {
+            if let Some(e) = self.stages.iter_mut().find(|s| s.0 == name) {
+                e.1 += ms;
+            } else {
+                self.stages.push((name, ms));
+            }
+        }
+        self.cmaes_evals += o.cmaes_evals;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intra-fit parallelism
+// ---------------------------------------------------------------------------
+//
+// WTEFIT_THREADS (default 4, 1 = fully sequential — the pre-parallel build,
+// for A/B calibration): the worker budget for every parallel site in a fit
+// (skeleton rank/rescan screens, warp candidate screens, CMA-ES populations,
+// the four symmetry pre-passes, the snapshot re-polish pool). Determinism:
+// every site collects into FIXED slots and every stateful update (RNG draws,
+// best-tracking, candidate selection) replays in the original sequential
+// order, so WTEFIT_THREADS=1..N produce BIT-IDENTICAL recipes (gate: the
+// 64-frame corpus, cmp_json.py).
+
+/// The shared worker budget for one fit (`WTEFIT_SERVER`/the UI's health
+/// probe report it).
+pub fn fit_threads() -> usize {
+    std::env::var("WTEFIT_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .max(1)
+}
+
+/// Run `f(i)` for i in 0..n over up to `workers` threads, collecting the
+/// results in FIXED slots — the returned order is identical to a sequential
+/// `(0..n).map(f)` regardless of scheduling. `workers <= 1` runs in place.
+fn par_collect<R: Send>(
+    n: usize,
+    workers: usize,
+    f: impl Fn(usize) -> R + Send + Sync,
+) -> Vec<R> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if workers <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // (Option::None per slot — no Clone requirement on R.)
+    let out: std::sync::Mutex<Vec<Option<R>>> =
+        std::sync::Mutex::new((0..n).map(|_| std::option::Option::<R>::None).collect());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers.min(n))
+            .map(|_| {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        return;
+                    }
+                    out.lock().unwrap()[i] = Some(f(i));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    out.into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|o| o.unwrap())
+        .collect()
+}
+
+// Per-thread scratch render row for the parallel evaluators (the sequential
+// build allocated a fresh 256-f64 buffer per call site; this reuses one per
+// thread). Re-entrancy is impossible: a thread never evaluates two
+// candidates concurrently, and nested parallel sites spawn their own pool.
+// The buffer is the EXACT `[f64; 256]` array the row functions take.
+thread_local! {
+    static FIT_ROW: std::cell::RefCell<[f64; EDITOR_POINTS]> =
+        const { std::cell::RefCell::new([0.0f64; EDITOR_POINTS]) };
+}
+/// Run `f` with a mutable per-thread scratch row. (The borrow lives inside
+/// the `with` call — returning a RefMut across it would not type-check;
+/// the callback is the idiom.)
+fn with_fit_row<R>(f: impl FnOnce(&mut [f64; EDITOR_POINTS]) -> R) -> R {
+    FIT_ROW.with(|b| f(&mut b.borrow_mut()))
 }
 
 // ---------------------------------------------------------------------------
@@ -257,29 +352,48 @@ pub fn fit_bytes_timed(
     // never wins after polish (corpus-gated: any regression on the benchmark
     // flips the margin).
     // The natural-space metrics are compared as before.
+    let workers = fit_threads();
     let combos = [(false, false), (true, false), (false, true), (true, true)];
-    let mut skel: Vec<(bool, bool, f64, FitParts)> = Vec::new();
-    for &(invert, mirror) in &combos {
-        let mut t = target;
-        if mirror {
-            t.reverse();
-        }
-        if invert {
-            for x in t.iter_mut() {
-                *x = -*x;
+    // The search fits the TRANSFORMED target with a modifier-free config
+    // (double-applying the modifier inside the search would cancel it).
+    // The four combos are INDEPENDENT (own transformed target, own
+    // skeleton): fan them over the pool — each with its own FitTiming,
+    // merged back in combo order.
+    let skel_par: Vec<(bool, bool, f64, FitParts, FitTiming)> =
+        par_collect(combos.len(), workers, |i| {
+            let (invert, mirror) = combos[i];
+            let mut t = target;
+            if mirror {
+                t.reverse();
             }
+            if invert {
+                for x in t.iter_mut() {
+                    *x = -*x;
+                }
+            }
+            let mut tt = if timing.on {
+                FitTiming::enabled()
+            } else {
+                FitTiming::disabled()
+            };
+            tt.begin();
+            let p = fit_one(&t, budget, seed, &mut tt, Phase::Skeleton, None);
+            tt.end("symfit");
+            let mut cfg = p.cfg.clone();
+            cfg.invert = invert;
+            cfg.mirror = mirror;
+            let r = with_fit_row(|row| {
+                render(&cfg, EDITOR_POINTS, 0, row);
+                rms_err(&target, row)
+            });
+            (invert, mirror, r, p, tt) // NATURAL space
+        });
+    let mut skel: Vec<(bool, bool, f64, FitParts)> = Vec::new();
+    for (invert, mirror, r, p, t) in skel_par {
+        if timing.on {
+            timing.merge(t);
         }
-        // The search fits the TRANSFORMED target with a modifier-free config
-        // (double-applying the modifier inside the search would cancel it).
-        timing.begin();
-        let p = fit_one(&t, budget, seed, timing, Phase::Skeleton, None);
-        timing.end("symfit");
-        let mut cfg = p.cfg.clone();
-        cfg.invert = invert;
-        cfg.mirror = mirror;
-        let mut row = vec![0.0f64; EDITOR_POINTS];
-        render(&cfg, EDITOR_POINTS, 0, &mut row);
-        skel.push((invert, mirror, rms_err(&target, &row), p)); // NATURAL space
+        skel.push((invert, mirror, r, p));
     }
     skel.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
     // Stage-1 tuning knobs (env-overridable for calibration; defaults ship):
@@ -292,32 +406,51 @@ pub fn fit_bytes_timed(
     // source-prune tolerance (max(1e-3, 0.25%·targetRms)) of the current best
     // wins ONLY if it uses fewer voices. Equal voice count → strict rms.
     let voice_count = |c: &RenderCfg| c.src.iter().filter(|s| s.enabled).count();
-    let mut best: Option<(RenderCfg, Metrics, usize)> = None;
-    for (i, e) in skel.iter().enumerate() {
-        let (invert, mirror, s, p) = (e.0, e.1, e.2, &e.3);
-        // The best skeleton always gets the full pipeline; the rest only if
-        // their skeleton is close enough to potentially win after polish.
-        if i > 0 && s > cutoff {
-            break; // skel is sorted — the rest are no closer
-        }
+    // The best skeleton always gets the full pipeline; the rest only if
+    // their skeleton is close enough to potentially win after polish
+    // (skel is sorted — the survivors are a PREFIX).
+    let n_full = skel
+        .iter()
+        .enumerate()
+        .take_while(|(i, e)| *i == 0 || e.2 <= cutoff)
+        .count();
+    // The surviving combos' full pipelines are INDEPENDENT of each other:
+    // fan them over the pool (per-thread FitTiming, merged in sorted order);
+    // the winner reduction replays in the original order with the exact
+    // (rms, min-voices) tie-break.
+    let fulls: Vec<(RenderCfg, Metrics, FitTiming)> = par_collect(n_full, workers, |i| {
+        let (invert, mirror, _s, p) = &skel[i];
         let mut t = target;
-        if mirror {
+        if *mirror {
             t.reverse();
         }
-        if invert {
+        if *invert {
             for x in t.iter_mut() {
                 *x = -*x;
             }
         }
-        timing.begin();
-        let p2 = fit_one(&t, budget, seed, timing, Phase::Full, Some(p));
-        timing.end("symfit");
+        let mut tt = if timing.on {
+            FitTiming::enabled()
+        } else {
+            FitTiming::disabled()
+        };
+        tt.begin();
+        let p2 = fit_one(&t, budget, seed, &mut tt, Phase::Full, Some(p));
+        tt.end("symfit");
         let mut cfg = p2.cfg;
-        cfg.invert = invert;
-        cfg.mirror = mirror;
-        let mut row = vec![0.0f64; EDITOR_POINTS];
-        render(&cfg, EDITOR_POINTS, 0, &mut row);
-        let m = compute_metrics(&target, &row); // NATURAL space (original wav)
+        cfg.invert = *invert;
+        cfg.mirror = *mirror;
+        let m = with_fit_row(|row| {
+            render(&cfg, EDITOR_POINTS, 0, row);
+            compute_metrics(&target, row) // NATURAL space (original wav)
+        });
+        (cfg, m, tt)
+    });
+    let mut best: Option<(RenderCfg, Metrics, usize)> = None;
+    for (cfg, m, t) in fulls {
+        if timing.on {
+            timing.merge(t);
+        }
         let k = voice_count(&cfg);
         let wins = best.as_ref().map_or(true, |(_, bm, bm_k)| {
             if m.rms_err < bm.rms_err {
@@ -970,6 +1103,7 @@ fn fit_one(
     let ctx = FitCtx::new(budget, seed);
     timing.end("ctx");
     let mut cfg = RenderCfg::empty();
+    let workers = fit_threads();
 
     // ---- Step 2: greedy skeleton (Sum) -------------------------------------
     // (or the pre-pass skeleton passed in `cached` — the loop is skipped)
@@ -1023,38 +1157,53 @@ fn fit_one(
             // demoted, and the promoted skeleton lost to the true winner
             // after full optimization. The φ16 floor is calibrated in BOTH
             // directions now; do not re-try per-type φ without a corpus gate.
+            // Coarse screen over (type, h, φ) — each (type, q) pair is
+            // independent: fan the 30 types over the worker pool (fixed
+            // slots, ty-ordered concat = the sequential pair order, so the
+            // stable sort below sees identical input).
             let cphi = budget.coarse_phi();
+            let by_ty: Vec<Vec<(f64, u8, u16, u16)>> =
+                par_collect(30usize, workers, |tyi| {
+                    let ty = tyi as u8;
+                    let mut ps: Vec<(f64, u8, u16, u16)> = Vec::with_capacity(254);
+                    let has_lut = ty != NOISE && ty != WAVE_PKT;
+                    for q in 1..255u16 {
+                        let h = dq8_harmonic(q as u8);
+                        if ty == NOISE {
+                            // phase does not enter the noise seed — single evaluation
+                            let sse = with_fit_row(|row| {
+                                ctx.shape_row(ty, h, 0.0, row);
+                                lsq_gb(&residual, row).2
+                            });
+                            ps.push(((sse / EDITOR_POINTS as f64).sqrt(), ty, q, 0));
+                            continue;
+                        }
+                        let (best_sse, best_m) = with_fit_row(|row| {
+                            let mut best_sse = f64::INFINITY;
+                            let mut best_m = 0u16;
+                            for ci in 0..cphi {
+                                let m = (ci * 256) / cphi;
+                                let phi = dq8_phase(m as u8);
+                                if has_lut {
+                                    ctx.lut_row_fast(ty, h, phi, row);
+                                } else {
+                                    ctx.shape_row(ty, h, phi, row);
+                                }
+                                let (_, _, sse) = lsq_gb(&residual, row);
+                                if sse < best_sse {
+                                    best_sse = sse;
+                                    best_m = m as u16;
+                                }
+                            }
+                            (best_sse, best_m)
+                        });
+                        ps.push(((best_sse / EDITOR_POINTS as f64).sqrt(), ty, q, best_m));
+                    }
+                    ps
+                });
             let mut pairs: Vec<(f64, u8, u16, u16)> = Vec::with_capacity(30 * 255);
-            let mut row = [0.0f64; EDITOR_POINTS];
-            for ty in 0..30u8 {
-                let has_lut = ty != NOISE && ty != WAVE_PKT;
-                for q in 1..255u16 {
-                    let h = dq8_harmonic(q as u8);
-                    if ty == NOISE {
-                        // phase does not enter the noise seed — single evaluation
-                        ctx.shape_row(ty, h, 0.0, &mut row);
-                        let (_, _, sse) = lsq_gb(&residual, &row);
-                        pairs.push(((sse / EDITOR_POINTS as f64).sqrt(), ty, q, 0));
-                        continue;
-                    }
-                    let mut best_sse = f64::INFINITY;
-                    let mut best_m = 0u16;
-                    for ci in 0..cphi {
-                        let m = (ci * 256) / cphi;
-                        let phi = dq8_phase(m as u8);
-                        if has_lut {
-                            ctx.lut_row_fast(ty, h, phi, &mut row);
-                        } else {
-                            ctx.shape_row(ty, h, phi, &mut row);
-                        }
-                        let (_, _, sse) = lsq_gb(&residual, &row);
-                        if sse < best_sse {
-                            best_sse = sse;
-                            best_m = m as u16;
-                        }
-                    }
-                    pairs.push(((best_sse / EDITOR_POINTS as f64).sqrt(), ty, q, best_m));
-                }
+            for mut ps in by_ty {
+                pairs.append(&mut ps);
             }
             pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             pairs.truncate(budget.top_pairs());
@@ -1065,25 +1214,30 @@ fn fit_one(
             // corpus calibration frame (search-only precision is not free), and
             // the rescan is only ~1.3 s (top_pairs×256 exact evals).
             timing.begin();
-            let mut cands: Vec<SlotCand> = Vec::new();
-            for &(_, ty, q, _) in &pairs {
+            // The top pairs are independent: fan them over the pool (fixed
+            // slots keep the pair order, hence the sort/selection order).
+            let mut cands: Vec<SlotCand> = par_collect(pairs.len(), workers, |i| {
+                let (_, ty, q, _) = pairs[i];
                 let h = dq8_harmonic(q as u8);
-                let mut best_sse = f64::INFINITY;
-                let mut best_m = 0u16;
-                let mut best_g = 0.0;
-                let mut best_b = 0.0;
-                for m in 0..256u16 {
-                    let phi = dq8_phase(m as u8);
-                    ctx.shape_row(ty, h, phi, &mut row);
-                    let (g, b, sse) = lsq_gb(&residual, &row);
-                    if sse < best_sse {
-                        best_sse = sse;
-                        best_m = m;
-                        best_g = g;
-                        best_b = b;
+                let (best_sse, best_m, best_g, best_b) = with_fit_row(|row| {
+                    let mut best_sse = f64::INFINITY;
+                    let mut best_m = 0u16;
+                    let mut best_g = 0.0;
+                    let mut best_b = 0.0;
+                    for m in 0..256u16 {
+                        let phi = dq8_phase(m as u8);
+                        ctx.shape_row(ty, h, phi, row);
+                        let (g, b, sse) = lsq_gb(&residual, row);
+                        if sse < best_sse {
+                            best_sse = sse;
+                            best_m = m;
+                            best_g = g;
+                            best_b = b;
+                        }
                     }
-                }
-                cands.push(SlotCand {
+                    (best_sse, best_m, best_g, best_b)
+                });
+                SlotCand {
                     type_idx: ty,
                     q,
                     m: best_m,
@@ -1091,8 +1245,8 @@ fn fit_one(
                     b: best_b,
                     lsq_rms: (best_sse / EDITOR_POINTS as f64).sqrt(),
                     score: f64::INFINITY,
-                });
-            }
+                }
+            });
             cands.sort_by(|a, b| a.lsq_rms.partial_cmp(&b.lsq_rms).unwrap());
             // Top-5 pool (was 3): the exact-scored winner commits the
             // skeleton; the rest feed the beam — a wider pool = more
@@ -1108,12 +1262,17 @@ fn fit_one(
             // Exact (quantized) scoring of the top-3; commit the best if the
             // improvement is meaningful (stop rule: < 1e-4).
             timing.begin();
-            for c in cands.iter_mut() {
+            // ≤5 exact (quantized) renders — independent per candidate.
+            let scores: Vec<f64> = par_collect(cands.len(), workers, |i| {
                 let mut try_cfg = cfg.clone();
-                try_cfg.src[slot] = source_from_cand(c);
-                let mut rrow = vec![0.0f64; EDITOR_POINTS];
-                render(&try_cfg, EDITOR_POINTS, 0, &mut rrow);
-                c.score = rms_err(target, &rrow);
+                try_cfg.src[slot] = source_from_cand(&cands[i]);
+                with_fit_row(|row| {
+                    render(&try_cfg, EDITOR_POINTS, 0, row);
+                    rms_err(target, row)
+                })
+            });
+            for (c, s) in cands.iter_mut().zip(scores) {
+                c.score = s;
             }
             cands.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap());
             timing.end("score");
@@ -1213,81 +1372,207 @@ fn fit_one(
     let skeleton = cfg.clone();
     let skeleton_cfgs: Vec<RenderCfg> = skeletons.into_iter().map(|(_, c)| c).collect();
 
-    // ---- Step 3: combine ----------------------------------------------------
-    if k_sources >= 2 {
-        timing.begin();
-        cfg = try_combine(&ctx, &cfg, target, k_sources, budget);
-        timing.end("combine");
-    }
-
-    // ---- Step 4: warps -------------------------------------------------------
-    timing.begin();
-    cfg = add_warps(&ctx, &cfg, target, budget);
-    timing.end("warps");
-
-    // ---- Step 5: CMA-ES polish (+ multi-restart) -----------------------------
-    cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeleton_cfgs, target, budget, seed, timing);
-
-    // ---- Step 5b: B1 DFT rival (spectral-comb frames) -------------------------
-    cfg = dft_rival(&cfg, target, k_sources, budget, seed, timing);
-
-    // ---- Step 5c: C1 cosine-part rival (cosine-comb frames, REPORT §13) -------
-    cfg = cos_rival(&ctx, &cfg, target, budget, seed, timing);
-
-    // ---- Step 6: prune redundant sources, then degenerate warps --------------
-    // Sources first (their per-source stacks die with them), warps second,
-    // then one more source sweep (warp removals can orphan a source).
-    timing.begin();
-    let (cfg, _rms) = prune_sources(&cfg, target);
-    let (cfg, _rms) = prune_warps(&cfg, target);
-    let (mut cfg, _rms) = prune_sources(&cfg, target);
-    timing.end("prune");
-
-    // ---- Step 7: minimal-voices candidates (stage 0, REPORT §14) --------------
-    // The polish pipeline above keeps every source that buys ANY rms, so the
-    // result uses k_max voices even when a structurally leaner recipe sits
-    // inside the perceptual budget (6042_00: Sine + a 7%-amplitude 3rd
-    // harmonic was carried by THREE tiny sources). Re-polish the greedy
-    // skeleton snapshots at each smaller k and keep the best of
-    // {full pipeline, snapshots} under the (rms, min-k) rule: a smaller-k
-    // candidate wins when strictly better OR within max(1e-3, 0.25%·targetRms)
-    // of the current best. Cutoff (each polish costs a CMA budget): a
-    // snapshot is worth polishing while its SKELETON rms ≤
+    // ---- Steps 3..7, scoped: the snapshot re-polish overlaps the main chain --
+    // Minimal-voices candidates (step 7, REPORT §14): the polish pipeline
+    // above keeps every source that buys ANY rms, so the result uses k_max
+    // voices even when a structurally leaner recipe sits inside the
+    // perceptual budget (6042_00: Sine + a 7%-amplitude 3rd harmonic was
+    // carried by THREE tiny sources). Re-polish the greedy skeleton
+    // snapshots at each smaller k and keep the best of {full pipeline,
+    // snapshots} under the (rms, min-k) rule: a smaller-k candidate wins
+    // when strictly better OR within max(1e-3, 0.25%·targetRms) of the
+    // current best. Cutoff (each polish costs a CMA budget): a snapshot is
+    // worth polishing while its SKELETON rms ≤
     // skel(k_max) + max(0.015, 0.5·skel(k_max)) — 6042_00's k=2 snapshot
     // (0.0193 vs k_max 0.0083) passes, and the additive polish then recovers
     // the 3rd harmonic exactly; on 6042_07 all smaller snapshots fail the
     // cutoff and the pass is free.
-    if snapshots.len() >= 2 {
-        let target_rms = {
-            let mut ss = 0.0;
-            for &x in target.iter() {
-                ss += x * x;
+    //
+    // The re-polish is a PURE function of the skeleton snapshots — it never
+    // reads the main chain's output (only the final selection does) — so it
+    // starts NOW, on the worker pool, and runs WHILE the main chain
+    // (combine → warps → CMA → rivals → prune) runs on the main thread.
+    // The (rms, min-k) selection replays on candidates in the original
+    // order (main first, then snapshots by index), so the winner is
+    // identical to the sequential build.
+    let cfg = fit_tail(
+        &ctx,
+        cfg,
+        &skeleton,
+        &skeleton_cfgs,
+        &snapshots,
+        target,
+        budget,
+        seed,
+        timing,
+        k_sources,
+        workers,
+    );
+
+    FitParts { cfg: cfg.snapped(), slot_tops, snapshots }
+}
+
+/// Steps 3..7 of [`fit_one`], factored out: the scoped snapshot re-polish
+/// pool is built around a value-`move`d scope closure (the pool threads and
+/// the main chain share the scope; `cfg` and the pool state are owned by the
+/// closure). The same shape inlined into `fit_one`'s body does not
+/// type-check against the shadowed outer `cfg`.
+fn fit_tail(
+    ctx: &FitCtx,
+    cfg: RenderCfg,
+    skeleton: &RenderCfg,
+    skeleton_cfgs: &[RenderCfg],
+    snapshots: &[(RenderCfg, f64)],
+    target: &[f64; EDITOR_POINTS],
+    budget: Budget,
+    seed: u64,
+    timing: &mut FitTiming,
+    k_sources: usize,
+    workers: usize,
+) -> RenderCfg {
+    let timing_on = timing.on;
+
+    let snap_jobs: Vec<usize> = {
+        let skel_max = snapshots.last().map(|(_, r)| *r);
+        match skel_max {
+            Some(skel_max) if snapshots.len() >= 2 => {
+                let cutoff = skel_max + 0.015_f64.max(0.5 * skel_max);
+                snapshots
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, (_snap, skel_rms))| {
+                        *skel_rms <= cutoff && *k + 1 < k_sources
+                    })
+                    .map(|(k, _)| k)
+                    .collect()
             }
-            (ss / EDITOR_POINTS as f64).sqrt()
-        };
-        let tol = 1e-3_f64.max(0.0025 * target_rms);
-        let skel_max = snapshots.last().unwrap().1;
-        let cutoff = skel_max + 0.015_f64.max(0.5 * skel_max);
-        let mut cands: Vec<(f64, usize, RenderCfg)> = vec![(
+            _ => Vec::new(),
+        }
+    };
+    // (Declared OUTSIDE the scope: the spawned threads capture them and
+    // their borrows must span the whole scope.)
+    type SnapRes = (usize, f64, usize, RenderCfg, FitTiming);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let snap_results: std::sync::Mutex<Vec<Option<SnapRes>>> = std::sync::Mutex::new(
+        (0..snap_jobs.len())
+            .map(|_| std::option::Option::<SnapRes>::None)
+            .collect(),
+    );
+    // Non-`move` scope closure (the par_collect pattern): the spawned pool
+    // borrows fit_tail's locals, which outlive the scope guard.
+    let mut cfg = cfg;
+    std::thread::scope(|s| {
+        // Fire the snapshot re-polish: up to `workers` pool threads claim
+        // jobs round-robin; results land in fixed slots (job order).
+        let snap_handles: Vec<_> = (0..workers.min(snap_jobs.len()))
+            .map(|_| {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= snap_jobs.len() {
+                        return;
+                    }
+                    let k = snap_jobs[i];
+                    let (snap, _) = &snapshots[k];
+                    let mut t = if timing_on {
+                        FitTiming::enabled()
+                    } else {
+                        FitTiming::disabled()
+                    };
+                    let mut c = snap.clone();
+                    c = add_warps(&ctx, &c, target, budget);
+                    c = cmaes_polish(&ctx, &c, &c, std::slice::from_ref(&c), target, budget, seed, &mut t);
+                    let (c, _) = prune_warps(&c, target);
+                    let (c, r) = prune_sources(&c, target);
+                    snap_results.lock().unwrap()[i] = Some((
+                        k,
+                        r,
+                        c.src.iter().filter(|x| x.enabled).count(),
+                        c,
+                        t,
+                    ));
+                })
+            })
+            .collect();
+
+        // ---- Step 3: combine ----------------------------------------------------
+        if k_sources >= 2 {
+            timing.begin();
+            cfg = try_combine(&ctx, &cfg, target, k_sources, budget);
+            timing.end("combine");
+        }
+
+        // ---- Step 4: warps -------------------------------------------------------
+        timing.begin();
+        cfg = add_warps(&ctx, &cfg, target, budget);
+        timing.end("warps");
+
+        // ---- Step 5: CMA-ES polish (+ multi-restart) -----------------------------
+        cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeleton_cfgs, target, budget, seed, timing);
+
+        // ---- Step 5b: B1 DFT rival (spectral-comb frames) -------------------------
+        cfg = dft_rival(&cfg, target, k_sources, budget, seed, timing);
+
+        // ---- Step 5c: C1 cosine-part rival (cosine-comb frames, REPORT §13) -------
+        cfg = cos_rival(&ctx, &cfg, target, budget, seed, timing);
+
+        // ---- Step 6: prune redundant sources, then degenerate warps --------------
+        // Sources first (their per-source stacks die with them), warps second,
+        // then one more source sweep (warp removals can orphan a source).
+        timing.begin();
+        {
+            let c1 = prune_sources(&cfg, target).0;
+            let c2 = prune_warps(&c1, target).0;
+            cfg = prune_sources(&c2, target).0;
+        }
+        timing.end("prune");
+
+        // ---- Step 7a: join the re-polish ---------------------------------------
+        // (already running since the scope started). The pool state is
+        // consumed AFTER the scope ends — the spawned closures' borrows of
+        // it are only proven dead once the guard is dropped.
+        for h in snap_handles {
+            h.join().unwrap();
+        }
+    });
+
+    // ---- Step 7b: minimal-voices selection (post-scope) --------------------------
+    // Collect the re-polish results (job order) and merge the per-thread
+    // timings (the inner cmaes_* buckets; the sequential build's "srcmin"
+    // outer bucket is wall-time only — diagnostic).
+    let target_rms = {
+        let mut ss = 0.0;
+        for &x in target.iter() {
+            ss += x * x;
+        }
+        (ss / EDITOR_POINTS as f64).sqrt()
+    };
+    let tol = 1e-3_f64.max(0.0025 * target_rms);
+    let cands: Vec<(f64, usize, RenderCfg)> = if snap_jobs.is_empty() {
+        vec![]
+    } else {
+        snap_results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.unwrap())
+            .map(|(_k, r, vc, c, t)| {
+                if timing_on {
+                    timing.merge(t);
+                }
+                (r, vc, c)
+            })
+            .collect()
+    };
+    if !snap_jobs.is_empty() {
+        // (rms, min-k) selection over {full pipeline, snapshots}: best
+        // rms, then the fewest voices among the candidates within `tol`
+        // of it.
+        let mut cands = cands;
+        cands.insert(0, (
             rms_of(&cfg, target),
             cfg.src.iter().filter(|s| s.enabled).count(),
             cfg.clone(),
-        )];
-        timing.begin();
-        for (k, (snap, skel_rms)) in snapshots.iter().enumerate() {
-            if *skel_rms > cutoff || k + 1 >= k_sources {
-                continue; // too far / the k_max snapshot IS `cfg`
-            }
-            let mut c = snap.clone();
-            c = add_warps(&ctx, &c, target, budget);
-            c = cmaes_polish(&ctx, &c, &c, std::slice::from_ref(&c), target, budget, seed, timing);
-            let (c, _) = prune_warps(&c, target);
-            let (c, r) = prune_sources(&c, target);
-            cands.push((r, c.src.iter().filter(|s| s.enabled).count(), c));
-        }
-        timing.end("srcmin");
-        // (rms, min-k) selection: best rms, then the fewest voices among the
-        // candidates within `tol` of it.
+        ));
         let r_star = cands.iter().map(|(r, _, _)| *r).fold(f64::INFINITY, f64::min);
         cfg = cands
             .iter()
@@ -1298,8 +1583,7 @@ fn fit_one(
             .map(|(_, _, c)| c.clone())
             .unwrap();
     }
-
-    FitParts { cfg: cfg.snapped(), slot_tops, snapshots }
+    cfg
 }
 
 /// rms of a (modifier-bearing) config against the target — one render.
@@ -1778,20 +2062,26 @@ fn dft_rival(
     timing.begin();
     let space = VarSpace::build(&dsk);
     let u0 = norm_cfg(&space, &dsk);
-    let mut evals = 0usize;
+    let evals = std::sync::atomic::AtomicUsize::new(0);
+    let workers = fit_threads();
     let budget_main = (budget.cmaes_evals() as f64 * budget.cmaes_main_frac()).max(500.0) as usize;
     let mut objective = |u: &[f64]| {
-        evals += 1;
+        evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let c = space.apply(&dsk, u).snapped();
-        let mut r = vec![0.0f64; EDITOR_POINTS];
-        render(&c, EDITOR_POINTS, 0, &mut r);
-        rms_err(target, &r)
+        with_fit_row(|row| {
+            render(&c, EDITOR_POINTS, 0, row);
+            rms_err(target, row)
+        })
     };
     objective(&u0);
     let mut cma = Cmaes::new(u0, 0.15, seed + 999);
-    let (u, f) = cma.run(&mut objective, budget_main, Plateau::production());
+    let (u, f) = if workers > 1 {
+        cma.run_sync(&objective, budget_main, Plateau::production(), workers)
+    } else {
+        cma.run(&mut objective, budget_main, Plateau::production())
+    };
     timing.end("dft_rival");
-    timing.cmaes_evals += evals;
+    timing.cmaes_evals += evals.load(std::sync::atomic::Ordering::Relaxed);
     // Best of {main, probe (exact DFT split), CMA result} on true rms.
     // The probe is the structural floor — CMA usually (not always) improves
     // on it, but a stalled CMA must not mask the exact init.
@@ -2430,6 +2720,7 @@ fn optimize_warp(
 
 /// The iterative warp-adding phase (output stack, then per-source).
 fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budget: Budget) -> RenderCfg {
+    let workers = fit_threads();
     let mut cfg = cfg.clone();
     let mut best_rms = {
         let mut r = vec![0.0f64; EDITOR_POINTS];
@@ -2448,35 +2739,50 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
         if cfg.nout >= 8 {
             break;
         }
+        // Screen: every output-warp candidate is independent — fan the
+        // candidate list over the pool (fixed slots = OUT_CANDIDATES order).
+        let screened: Vec<Option<(RenderCfg, f64)>> =
+            par_collect(OUT_CANDIDATES.len(), workers, |i| {
+                if cfg.nout >= 8 {
+                    return None;
+                }
+                let ty = OUT_CANDIDATES[i];
+                let mut trial = cfg.clone();
+                let pos = trial.nout as usize;
+                trial.out[pos] = RWarp {
+                    type_idx: ty,
+                    enabled: true,
+                    p: default_params(ty),
+                };
+                trial.nout += 1;
+                let r = optimize_warp(ctx, &mut trial, WarpPos::Out(pos), target, budget, best_rms, false);
+                if r < best_rms - 1e-5 {
+                    Some((trial, r))
+                } else {
+                    None
+                }
+            });
         let mut survivors: Vec<(RenderCfg, f64)> = Vec::new();
-        for &ty in OUT_CANDIDATES.iter() {
-            if cfg.nout >= 8 {
-                break;
-            }
-            let mut trial = cfg.clone();
-            let pos = trial.nout as usize;
-            trial.out[pos] = RWarp {
-                type_idx: ty,
-                enabled: true,
-                p: default_params(ty),
-            };
-            trial.nout += 1;
-            let r = optimize_warp(ctx, &mut trial, WarpPos::Out(pos), target, budget, best_rms, false);
-            if r < best_rms - 1e-5 {
-                survivors.push((trial, r));
-            }
+        for s in screened.into_iter().flatten() {
+            survivors.push(s);
         }
         if survivors.is_empty() {
             break;
         }
         survivors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
         survivors.truncate(topn);
-        let mut best_trial: Option<(RenderCfg, f64)> = None;
-        for (mut trial, r0) in survivors {
-            // Full-grid treatment (each survivor refines its own coarse
-            // optimum independently).
+        // Refine: the survivors polish their own coarse optima independently;
+        // the winner reduction replays in survivor order (strict `<`,
+        // first-wins on ties — sequential semantics).
+        let refined: Vec<(RenderCfg, f64)> = par_collect(survivors.len(), workers, |i| {
+            let mut trial = survivors[i].0.clone();
+            let r0 = survivors[i].1;
             let pos = trial.nout as usize - 1;
             let r = optimize_warp(ctx, &mut trial, WarpPos::Out(pos), target, budget, r0, true);
+            (trial, r)
+        });
+        let mut best_trial: Option<(RenderCfg, f64)> = None;
+        for (trial, r) in refined {
             if best_trial.as_ref().map_or(true, |(_, rb)| r < *rb) {
                 best_trial = Some((trial, r));
             }
@@ -2493,15 +2799,23 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
     // Per-source loop: Wavefold/Asym/Waveshape per enabled source.
     // Same two-pass scheme as the output loop (screen all, refine top-N).
     loop {
-        let mut survivors: Vec<(RenderCfg, f64, WarpPos)> = Vec::new();
-        for s in 0..8 {
-            if !cfg.src[s].enabled {
-                continue;
+        // Candidate list in the ORIGINAL (source, type) order, then the same
+        // screen fan-out as the output loop.
+        let cand: Vec<(usize, u8)> = {
+            let mut v = Vec::new();
+            for s in 0..8 {
+                if !cfg.src[s].enabled || cfg.src[s].nwarps >= 7 {
+                    continue;
+                }
+                for &ty in SRC_CANDIDATES.iter() {
+                    v.push((s, ty));
+                }
             }
-            if cfg.src[s].nwarps >= 7 {
-                continue;
-            }
-            for &ty in SRC_CANDIDATES.iter() {
+            v
+        };
+        let screened: Vec<Option<(RenderCfg, f64, WarpPos)>> =
+            par_collect(cand.len(), workers, |i| {
+                let (s, ty) = cand[i];
                 let mut trial = cfg.clone();
                 let pos = trial.src[s].nwarps as usize;
                 trial.src[s].warps[pos] = RWarp {
@@ -2513,18 +2827,30 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
                 let pos_ref = WarpPos::Source(s, pos);
                 let r = optimize_warp(ctx, &mut trial, pos_ref, target, budget, best_rms, false);
                 if r < best_rms - 1e-5 {
-                    survivors.push((trial, r, pos_ref));
+                    Some((trial, r, pos_ref))
+                } else {
+                    None
                 }
-            }
+            });
+        let mut survivors: Vec<(RenderCfg, f64, WarpPos)> = Vec::new();
+        for s3 in screened.into_iter().flatten() {
+            survivors.push(s3);
         }
         if survivors.is_empty() {
             break;
         }
         survivors.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
         survivors.truncate(topn);
-        let mut best_trial: Option<(RenderCfg, f64, WarpPos)> = None;
-        for (mut trial, r0, pos_ref) in survivors {
+        // Refine (see the output loop's note on order/tie semantics).
+        let refined: Vec<(RenderCfg, f64, WarpPos)> = par_collect(survivors.len(), workers, |i| {
+            let mut trial = survivors[i].0.clone();
+            let r0 = survivors[i].1;
+            let pos_ref = survivors[i].2;
             let r = optimize_warp(ctx, &mut trial, pos_ref, target, budget, r0, true);
+            (trial, r, pos_ref)
+        });
+        let mut best_trial: Option<(RenderCfg, f64, WarpPos)> = None;
+        for (trial, r, pos_ref) in refined {
             if best_trial.as_ref().map_or(true, |(_, rb, _)| r < *rb) {
                 best_trial = Some((trial, r, pos_ref));
             }
@@ -2730,21 +3056,31 @@ fn cmaes_polish(
     // VarSpace only spans the continuous params), so keeping only best_u and
     // re-applying it to the main cfg at the end would silently revert the
     // winning restart to the main cfg's types, throwing away its structure.
-    let mut cma_evals = 0usize;
+    // Thread-safe objective (Fn + Sync): the atomic counter replaces the
+    // per-eval mutable cell, the scratch row is per-thread — the sequential
+    // `run` path uses the SAME closure, so WTEFIT_THREADS=1 stays
+    // bit-identical to the pre-parallel build.
+    let cma_evals = std::sync::atomic::AtomicUsize::new(0);
+    let workers = fit_threads();
     let mut best_cfg = cfg.snapped();
     let mut best_rms = {
-        let mut row = vec![0.0f64; EDITOR_POINTS];
         let mut objective = |u: &[f64]| {
-            cma_evals += 1;
+            cma_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let c = space.apply(cfg, u);
             let c = c.snapped();
-            render(&c, EDITOR_POINTS, 0, &mut row);
-            rms_err(target, &row)
+            with_fit_row(|row| {
+                render(&c, EDITOR_POINTS, 0, row);
+                rms_err(target, row)
+            })
         };
         timing.begin();
         let start = objective(&best_u);
         let mut cma = Cmaes::new(best_u.clone(), 0.15, seed);
-        let (u, f) = cma.run(&mut objective, main_budget, Plateau::production());
+        let (u, f) = if workers > 1 {
+            cma.run_sync(&objective, main_budget, Plateau::production(), workers)
+        } else {
+            cma.run(&mut objective, main_budget, Plateau::production())
+        };
         timing.end("cmaes_main");
         if f < start {
             best_u = u;
@@ -2801,33 +3137,45 @@ fn cmaes_polish(
             .unwrap_or_else(Plateau::production);
         let per = remaining / seeds.len().max(1);
         timing.begin();
-        for (u0, base, s) in &seeds {
-            if per <= 50 {
-                break;
-            }
-            let space_i = VarSpace::build(base);
-            let mut row = vec![0.0f64; EDITOR_POINTS];
-            let mut obj_i = |u: &[f64]| {
-                cma_evals += 1;
-                let c = space_i.apply(base, u);
-                let c = c.snapped();
-                render(&c, EDITOR_POINTS, 0, &mut row);
-                rms_err(target, &row)
-            };
-            let mut cma = Cmaes::new(u0.clone(), 0.15, *s);
-            let (u, f) = cma.run(&mut obj_i, per, restart_plateau);
-            if f < best_rms {
-                best_rms = f;
-                // keep the winner's OWN base (its source types / skeleton
-                // structure) — see the best_cfg note at the top. (best_u is
-                // not updated here: it is only consumed by the seed
-                // construction before the loop.)
-                best_cfg = space_i.apply(base, &u).snapped();
+        if per > 50 {
+            // The restarts are INDEPENDENT CMA-ES runs (each in its own
+            // base's VarSpace, own seeded RNG) — fan the seed list over the
+            // pool; the winner reduction replays in seed order (strict `<`,
+            // first-wins on ties).
+            let seed_runs: Vec<(Vec<f64>, f64)> = par_collect(seeds.len(), workers, |i| {
+                let (u0, base, s) = &seeds[i];
+                let space_i = VarSpace::build(base);
+                let mut obj_i = |u: &[f64]| {
+                    cma_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let c = space_i.apply(base, u);
+                    let c = c.snapped();
+                    with_fit_row(|row| {
+                        render(&c, EDITOR_POINTS, 0, row);
+                        rms_err(target, row)
+                    })
+                };
+                let mut cma = Cmaes::new(u0.clone(), 0.15, *s);
+                if workers > 1 {
+                    cma.run_sync(&obj_i, per, restart_plateau, workers)
+                } else {
+                    cma.run(&mut obj_i, per, restart_plateau)
+                }
+            });
+            for (i, (u, f)) in seed_runs.iter().enumerate() {
+                if *f < best_rms {
+                    best_rms = *f;
+                    let (_u0, base, _s) = &seeds[i];
+                    // keep the winner's OWN base (its source types /
+                    // skeleton structure) — see the best_cfg note at the
+                    // top. (best_u is not updated here: it is only consumed
+                    // by the seed construction before the loop.)
+                    best_cfg = VarSpace::build(base).apply(base, u).snapped();
+                }
             }
         }
         timing.end("cmaes_restart");
     }
-    timing.cmaes_evals += cma_evals;
+    timing.cmaes_evals += cma_evals.load(std::sync::atomic::Ordering::Relaxed);
 
     best_cfg
 }

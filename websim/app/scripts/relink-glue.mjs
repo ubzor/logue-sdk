@@ -16,7 +16,7 @@
 // Запускать ПОСЛЕ `npm run build`:
 //   node scripts/relink-glue.mjs
 
-import { copyFileSync, existsSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, rmSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,10 +29,16 @@ if (!existsSync(clientDir)) {
 	process.exit(1);
 }
 
-// 1) Удалить legacy-артефакты (setup-web-audio.js, qwerty-hancock.js).
+// 1) Удалить legacy-артефакты (setup-web-audio.js, qwerty-hancock.js,
+//    static/wtefit/ — in-browser wasm-фиттер, retired 2026-12-03, REPORT §17:
+//    фит теперь делает нативный wtefit-server, браузер — HTTP-клиент).
 //    Вариант B не использует ни UI-wiring-модуль, ни qwerty-hancock
 //    (клавиатура в +page.svelte рендерится Svelte'ом, не через QwertyHancock).
 const legacyFiles = ['setup-web-audio.js', 'qwerty-hancock.js'];
+for (const dir of [staticDir, clientDir]) {
+	const wtefitDir = join(dir, 'wtefit');
+	if (existsSync(wtefitDir)) rmSync(wtefitDir, { recursive: true, force: true });
+}
 for (const f of legacyFiles) {
 	for (const dir of [staticDir, clientDir]) {
 		const p = join(dir, f);
