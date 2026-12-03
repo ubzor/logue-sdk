@@ -188,6 +188,7 @@
 	import { renderWave, EDITOR_POINTS } from '$lib/wavetable/render';
 	import { LISTEN, playSegment, renderFrame } from '$lib/importWave/listen';
 	import { ceilingPct, spanFloorPct } from '$lib/importWave/ceiling';
+	import { singleWaveSeed, waveRawBits } from '$lib/editor/wte_compress';
 	import SourceEdit from '$lib/components/SourceEdit.svelte';
 
 	// Parser output cap (parseWavFrameImpl returns WAV_ERR_RANGE=-5 for files
@@ -630,6 +631,36 @@
 		return t ? spanFloorPct(t) : null;
 	});
 
+	// «сид N B» — how much of the DEVICE packet ("сид" = the WTE wire v3
+	// packet: 11-byte header + raw-deflate compact stream) this wave
+	// occupies: the local recipe as wave 0 of a 16-wave document, the other
+	// 15 waves empty (sc=0). LIVE: recomputed on every local-recipe mutation
+	// (fit apply, .fit.json load, +Add/− voice, sliders, warps) via the
+	// localStore revision — the same pattern as fitRow. The raw
+	// (uncompressed) recipe size and the full packet hex ride along in the
+	// badge's title.
+	const seed = $derived.by(() => {
+		const r = localStore ? localStore.revision : -1;
+		void r;
+		const w = localStore ? localStore.waves[0] : null;
+		if (!w || !w.sources || w.sources.length === 0) return null;
+		try {
+			const pkt = singleWaveSeed(w);
+			let hex = '';
+			for (let i = 0; i < pkt.length; i++)
+				hex += pkt[i].toString(16).padStart(2, '0');
+			return {
+				bytes: pkt.length,
+				title:
+					`Сколько волна займёт в пакете для устройства («сид», wire v3): 11-байтовый заголовок + deflate; волна — слот 0 из 16 (остальные пусты).\n` +
+					`Сырой размер рецепта (без заголовка/deflate): ${waveRawBits(w)} бит.\n` +
+					`Пакет (hex): ${hex}`,
+			};
+		} catch {
+			return null; // the packed editor model can't produce an unencodable wave — stay quiet
+		}
+	});
+
 	$effect(() => {
 		void samples;
 		void busy;
@@ -1030,6 +1061,16 @@
 		     never reach the global editor or the engine. -->
 		{#if localStore}
 			<div class="iw-editor">
+				{#if seed}
+					<div class="iw-seed">
+						<span
+							class="badge badge-soft badge-sm font-mono"
+							title={seed.title}
+						>
+							сид {seed.bytes} B
+						</span>
+					</div>
+				{/if}
 				<SourceEdit active={0} store={localStore} />
 			</div>
 		{:else}
@@ -1065,6 +1106,12 @@
 	.iw-canvas-sub {
 		font-size: 10px;
 		opacity: 0.5;
+	}
+
+	/* «сид» badge row — sits directly above the source cards (the user's
+	   "перед sources"): how much of the device packet this wave occupies. */
+	.iw-seed {
+		margin-bottom: 0.375rem;
 	}
 
 	/* The SourceEdit panel wants a row of 5 columns — keep it usable even
