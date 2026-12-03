@@ -90,3 +90,21 @@ tools/gcc/gcc-arm-none-eabi-*
 
 # Vite HMR temporary files (never commit)
 **/vite.config.js.timestamp-*.mjs
+
+# Python bytecode caches
+**/__pycache__/
+
+# Rust build output (cargo) — 385 MB+, never commit
+websim/wte-fit/target/
+
+# esbuild bundles (regenerated from the .ts entries next to them)
+websim/wte-fit/mirror-test/bundle.cjs
+platform/nts-1_mkii/drone-chain/wte_harness/sweep_js.bundle.mjs
+
+# wte_harness build + sweep intermediates (regenerable: build.sh, sweep.py)
+platform/nts-1_mkii/drone-chain/wte_harness/harness.wasm
+platform/nts-1_mkii/drone-chain/wte_harness/harness.js
+platform/nts-1_mkii/drone-chain/wte_harness/verify_fixes
+platform/nts-1_mkii/drone-chain/wte_harness/_sweep_in.json
+platform/nts-1_mkii/drone-chain/wte_harness/_sweep_out.json
+platform/nts-1_mkii/drone-chain/wte_harness/test_sine1.wte

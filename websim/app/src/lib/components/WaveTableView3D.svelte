@@ -3,6 +3,10 @@
 	//
 	// The surface is N frames (default 16), each rendered as a POLYLINE of P
 	// points (default 256) along X, laid out along Z, with Y = amplitude.
+	// Each frame is additionally shifted in X by -z*tan(30°) (a "staircase"
+	// cascade): every next wave sits slightly to the right of the previous
+	// one, so the 16 waves form an angle with the line of sight instead of
+	// stacking flat in a row.
 	// A polyline is P independent vertices, so a frame may be straight (all
 	// points collinear) OR curved (arbitrary points) — the renderer never
 	// assumes straightness; it just plots the P points the data gives it.
@@ -67,6 +71,19 @@
 	// (Previously 1.2, which made the wave ~2.8x too tall / "вытянута".)
 	const Y_SPAN = 0.4365;
 
+	// Staircase cascade: every frame is shifted in X relative to the one
+	// before it, so the 16 waves form an angle with the line of sight
+	// (30° between the row of waves and the Z axis) instead of a flat stack
+	// seen straight-on. The shift is linear in Z: xOffset(z) = -z*tan(30°).
+	// The minus sign: the camera sits at (0, 3, -4.5) on the -Z side, so its
+	// screen-right is world -X — each later frame (larger Z, farther from
+	// the camera) therefore lands further RIGHT on screen.
+	const STAIR_ANGLE = THREE.MathUtils.degToRad(30);
+	const STAIR_TAN = Math.tan(STAIR_ANGLE);
+	function xOfZ(z) {
+		return -z * STAIR_TAN;
+	}
+
 	function cssColor(varName, fallback) {
 		if (typeof window === 'undefined') return fallback;
 		const v = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
@@ -125,10 +142,12 @@
 			const row = data[f];
 			const N = row.length;
 			const pos = new Float32Array(N * 3);
+			const zf = zOf(f);
+			const xf = xOfZ(zf); // staircase shift for this frame
 			for (let i = 0; i < N; i++) {
-				pos[i * 3 + 0] = (i / Math.max(1, N - 1) - 0.5) * X_SPAN;
+				pos[i * 3 + 0] = (i / Math.max(1, N - 1) - 0.5) * X_SPAN + xf;
 				pos[i * 3 + 1] = row[i] * Y_SPAN;
-				pos[i * 3 + 2] = zOf(f);
+				pos[i * 3 + 2] = zf;
 			}
 			const geo = new THREE.BufferGeometry();
 			geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
@@ -169,7 +188,10 @@
 			}
 		}
 		const boxH = Math.max(Y_SPAN * 2, maxAbs * 2) + pad;
-		const boxGeo = new THREE.BoxGeometry(X_SPAN + pad, boxH, Z_SPAN + pad);
+		// The staircase shifts frames by up to ±Z_SPAN*STAIR_TAN/2 in X, so the
+		// surface's total X extent grows to X_SPAN + Z_SPAN*STAIR_TAN (still
+		// centred on X=0). Widen the box to keep 100% click coverage.
+		const boxGeo = new THREE.BoxGeometry(X_SPAN + Z_SPAN * STAIR_TAN + pad, boxH, Z_SPAN + pad);
 		pickBox = new THREE.Mesh(boxGeo, new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide }));
 		lineGroup.add(pickBox);
 
@@ -206,11 +228,13 @@
 			const gridPos = new Float32Array(F * N * 3);
 			for (let f = 0; f < F; f++) {
 				const row = data[f];
+				const zf = zOf(f);
+				const xf = xOfZ(zf); // same staircase shift as the frame line
 				for (let i = 0; i < N; i++) {
 					const idx = (f * N + i) * 3;
-					gridPos[idx]     = (i / Math.max(1, N - 1) - 0.5) * X_SPAN;
+					gridPos[idx]     = (i / Math.max(1, N - 1) - 0.5) * X_SPAN + xf;
 					gridPos[idx + 1] = row[i] * Y_SPAN;
-					gridPos[idx + 2] = zOf(f);
+					gridPos[idx + 2] = zf;
 				}
 			}
 			const gridIdx = new Uint32Array((F - 1) * (N - 1) * 6);
@@ -359,7 +383,12 @@
 			0.1, 100
 		);
 		camera.position.set(0, 3, -4.5);
-		camera.zoom = 1.9;
+		// Fit the staircase cascade in the 640x480 view: its total X extent is
+		// X_SPAN + Z_SPAN*tan(30°) (the flat stack was just X_SPAN, which is
+		// why the old 1.9 zoom fit). Compute the zoom so the widened surface
+		// still fits horizontally with a small margin.
+		const stairX = X_SPAN + Z_SPAN * STAIR_TAN;
+		camera.zoom = (frustumSize * aspect) / (stairX + 0.4);
 		camera.updateProjectionMatrix();
 		camera.lookAt(0, 0, 0);
 
@@ -520,12 +549,13 @@
 		const i = Math.min(F - 2, Math.floor(pos));
 		const frac = pos - i;
 		const z = (pos / (F - 1) - 0.5) * Z_SPAN;
+		const x = xOfZ(z); // same staircase shift as the surface at this Z
 		const rowA = data[i];
 		const rowB = data[i + 1];
 		for (let k = 0; k < N; k++) {
 			const amp = rowA[k] * (1 - frac) + rowB[k] * frac;
 			const idx = k * 3;
-			morphPositions[idx]     = (k / Math.max(1, N - 1) - 0.5) * X_SPAN;
+			morphPositions[idx]     = (k / Math.max(1, N - 1) - 0.5) * X_SPAN + x;
 			morphPositions[idx + 1] = amp * Y_SPAN;
 			morphPositions[idx + 2] = z;
 		}
@@ -537,18 +567,20 @@
 		const row = data[frame];
 		const pos = L.positions;
 		const N = row.length;
+		const F = data.length;
+		const zf = (F > 1 ? frame / (F - 1) - 0.5 : 0) * Z_SPAN;
+		const xf = xOfZ(zf); // Z is unchanged, so the staircase shift is too
 		for (let i = 0; i < N; i++) {
-			pos[i * 3 + 0] = (i / Math.max(1, N - 1) - 0.5) * X_SPAN;
+			pos[i * 3 + 0] = (i / Math.max(1, N - 1) - 0.5) * X_SPAN + xf;
 			pos[i * 3 + 1] = row[i] * Y_SPAN;
 		}
 		L.line.geometry.attributes.position.needsUpdate = true;
 		// Also update the corresponding row in the surface mesh
 		if (surfaceMesh) {
-			const F = data.length;
 			const surfAttr = surfaceMesh.geometry.attributes.position;
 			for (let i = 0; i < N; i++) {
 				const idx = (frame * N + i) * 3;
-				surfAttr.setX(idx, (i / Math.max(1, N - 1) - 0.5) * X_SPAN);
+				surfAttr.setX(idx, (i / Math.max(1, N - 1) - 0.5) * X_SPAN + xf);
 				surfAttr.setY(idx, row[i] * Y_SPAN);
 				// Z stays the same (zOf(frame))
 			}
