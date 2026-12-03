@@ -1,0 +1,50 @@
+# wte-fit — parametric WTE wavetable fitter.
+#
+# Input:  one .wav file holding a single waveform period (typically 512 PCM16
+#         samples @ 44.1 kHz, the Roikat wavetable export format).
+# Output: a `WaveConfig` recipe (the exact JSON shape of
+#         websim/app/src/lib/editor/types.ts) that renders the waveform with
+#         maximum fidelity through the wavetable-editor mechanism (30 source
+#         shapes, 6 combine methods, 15 warps, quantized to the wire grids).
+#
+# Two targets from one codebase:
+#   * native  — `wtefit-cli` (fit + `--render` mirror-test utility)
+#   * wasm32  — wasm-bindgen module for a browser Web Worker
+#               (synchronous `fit_wav(bytes, budget) -> JSON string`)
+
+[package]
+name = "wte-fit"
+version = "0.1.0"
+edition = "2021"
+description = "Parametric WTE wavetable fitter: .wav period -> WaveConfig recipe (native CLI + wasm worker module)"
+
+[lib]
+name = "wte_fit"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "wtefit-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Native: default features are fine (getrandom works on host targets).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rand = { version = "0.9", features = ["small_rng"] }
+
+# Wasm target only — the `#[cfg(target_arch = "wasm32")] pub mod wasm;` in
+# lib.rs is the only consumer. Kept target-gated so native builds stay lean.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+# Only what the code uses: SmallRng (pure-Rust xoshiro128++ on 32-bit) + the
+# core Rng/SeedableRng traits. default-features OFF on purpose — the default
+# `thread_rng`/`os_rng` chain pulls `getrandom`, which does not compile for
+# wasm32-unknown-unknown (no WASI, no `js` feature requested).
+rand = { version = "0.9", default-features = false, features = ["std", "small_rng"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

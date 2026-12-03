@@ -1,0 +1,254 @@
+//! wtefit-cli — native command-line front-end.
+//!
+//! Usage:
+//!   wtefit-cli <file.wav> [--fast | --precise] [--seed N] [--out FILE]
+//!       Fit one wav to a WaveConfig recipe. The JSON result (the fixed
+//!       contract: version/source/points/config/metrics/budget/ms) goes to
+//!       stdout, or to FILE with --out. A one-line summary goes to stderr.
+//!
+//!   wtefit-cli --render <recipe.json> [--frame N]
+//!       Render a WaveConfig (the "config" object of a fit result — the bare
+//!       WaveConfig JSON with name/sources/combine/modifiers/perSourceWarp/
+//!       outputWarp). Output JSON (documented format, one object):
+//!         {
+//!           "points": 256,
+//!           "frame": <N, default 0 — only the Noise seed depends on it>,
+//!           "unquantized": [ <256 f64 — renderWave(config) as given> ],
+//!           "quantized":   [ <256 f64 — renderWave with all params snapped
+//!                            to the wire grids> ]
+//!         }
+//!       (f64 full precision — for the Rust<->JS mirror test.)
+//!
+//!   wtefit-cli --version
+
+use std::fs;
+use std::io::Write;
+
+use wte_fit::fit::{Budget, FitOutput};
+use wte_fit::mech::{self, RenderCfg};
+use wte_fit::types::WaveConfig;
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: wtefit-cli <file.wav> [--fast | --precise] [--seed N] [--out FILE]\n\
+         \x20      wtefit-cli --render <recipe.json> [--frame N]\n\
+         \x20      wtefit-cli --version"
+    );
+    std::process::exit(1);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("wtefit-cli {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    // ---- --render mode ------------------------------------------------------
+    if let Some(pos) = args.iter().position(|a| a == "--render") {
+        let mut frame: u32 = 0;
+        let mut recipe: Option<String> = None;
+        let mut i = pos + 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--frame" => {
+                    i += 1;
+                    frame = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                s if s.starts_with('-') => {
+                    eprintln!("unknown flag in --render mode: {s}");
+                    usage();
+                }
+                s => {
+                    if recipe.is_none() {
+                        recipe = Some(s.to_string());
+                    } else {
+                        eprintln!("extra argument: {s}");
+                        usage();
+                    }
+                }
+            }
+            i += 1;
+        }
+        let Some(path) = recipe else { usage() };
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: cannot read recipe '{path}': {e}");
+                std::process::exit(2);
+            }
+        };
+        let cfg: WaveConfig = match serde_json::from_str(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: recipe JSON parse: {e}");
+                std::process::exit(2);
+            }
+        };
+        let rcfg: RenderCfg = match RenderCfg::from_wave(&cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: bad config: {e}");
+                std::process::exit(2);
+            }
+        };
+        let points = wte_fit::types::EDITOR_POINTS;
+        let mut unq = vec![0.0f64; points];
+        let quantized_cfg = rcfg.snapped();
+        let mut q = vec![0.0f64; points];
+        mech::render(&rcfg, points, frame, &mut unq);
+        mech::render(&quantized_cfg, points, frame, &mut q);
+        #[derive(serde::Serialize)]
+        struct Out<'a> {
+            points: usize,
+            frame: u32,
+            unquantized: &'a [f64],
+            quantized: &'a [f64],
+        }
+        let json = serde_json::to_string_pretty(&Out {
+            points,
+            frame,
+            unquantized: &unq,
+            quantized: &q,
+        })
+        .unwrap();
+        println!("{json}");
+        return;
+    }
+
+    // ---- fit mode ------------------------------------------------------------
+    let mut wav_path: Option<String> = None;
+    let mut budget = Budget::Fast;
+    let mut seed: u64 = 12345;
+    let mut out_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fast" => budget = Budget::Fast,
+            "--precise" => budget = Budget::Precise,
+            "--seed" => {
+                i += 1;
+                seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(seed);
+            }
+            "--out" => {
+                i += 1;
+                out_path = args.get(i).cloned();
+            }
+            s if s.starts_with('-') => {
+                eprintln!("unknown flag: {s}");
+                usage();
+            }
+            s => {
+                if wav_path.is_none() {
+                    wav_path = Some(s.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(path) = wav_path else { usage() };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: cannot read '{path}': {e}");
+            std::process::exit(2);
+        }
+    };
+    let source_name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    let result: Result<FitOutput, _> =
+        wte_fit::fit::fit_bytes(&bytes, Some(&source_name), budget, seed);
+    let out = match result {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    // one-line summary on stderr
+    let c = &out.config;
+    let srcs: Vec<String> = c
+        .sources
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            format!(
+                "{} h={:.3} p={:.3} g={:.3} b={:.3}",
+                s.type_name, s.harmonic, s.phase, s.gain, s.bias
+            )
+        })
+        .collect();
+    let ow: Vec<String> = c
+        .output_warp
+        .iter()
+        .filter(|w| w.enabled)
+        .map(|w| {
+            let ps: Vec<String> = w
+                .params
+                .iter()
+                .map(|(k, v)| {
+                    let vs = match v {
+                        wte_fit::types::ParamValue::Number(x) => format!("{x:.4}"),
+                        wte_fit::types::ParamValue::Enum(s) => s.clone(),
+                    };
+                    format!("{k}={vs}")
+                })
+                .collect();
+            format!("{}({})", w.type_name, ps.join(","))
+        })
+        .collect();
+    let pw: Vec<String> = c
+        .per_source_warp
+        .iter()
+        .enumerate()
+        .flat_map(|(s, list)| {
+            list.iter()
+                .filter(|w| w.enabled)
+                .map(move |w| {
+                    let ps: Vec<String> = w
+                        .params
+                        .iter()
+                        .map(|(k, v)| {
+                            let vs = match v {
+                                wte_fit::types::ParamValue::Number(x) => format!("{x:.4}"),
+                                wte_fit::types::ParamValue::Enum(s) => s.clone(),
+                            };
+                            format!("{k}={vs}")
+                        })
+                        .collect();
+                    format!("src{s}:{}({})", w.type_name, ps.join(","))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let m = &out.metrics;
+    eprintln!(
+        "[wtefit] {} ({}): {} source(s) [{}] combine={} invert={} mirror={} out=[{}] psr=[{}] \
+         rmsErr={:.4} maxErr={:.4} corr={:.4} targetRms={:.4} fitRms={:.4} ms={}",
+        source_name,
+        out.budget,
+        srcs.len(),
+        srcs.join(" | "),
+        c.combine,
+        c.modifiers.invert,
+        c.modifiers.mirror,
+        ow.join(" "),
+        pw.join(" "),
+        m.rms_err,
+        m.max_err,
+        m.corr,
+        m.target_rms,
+        m.fit_rms,
+        out.ms
+    );
+
+    let json = serde_json::to_string_pretty(&out).unwrap();
+    match out_path {
+        Some(p) => {
+            let mut f = fs::File::create(&p).expect("create out file");
+            f.write_all(json.as_bytes()).expect("write out file");
+            eprintln!("[wtefit] wrote {p}");
+        }
+        None => println!("{json}"),
+    }
+}
