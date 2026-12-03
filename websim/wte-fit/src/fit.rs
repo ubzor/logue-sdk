@@ -216,6 +216,12 @@ pub struct MetricsJson {
     #[serde(default)]
     pub max_err_idx: usize,
     pub corr: f64,
+    /// Mentor point 4: clip diagnostics (additive — old files lack them).
+    /// % of points at/beyond the rail (|x| ≥ 0.999) in target and fit.
+    #[serde(default)]
+    pub target_clipped_pct: f64,
+    #[serde(default)]
+    pub fit_clipped_pct: f64,
 }
 
 /// The fixed JSON contract (the UI agent consumes this shape).
@@ -357,6 +363,8 @@ pub fn fit_bytes_timed(
             max_err: m.max_err,
             max_err_idx: m.max_err_idx,
             corr: m.corr,
+            target_clipped_pct: m.target_clipped_pct,
+            fit_clipped_pct: m.fit_clipped_pct,
         },
         budget: budget.name().to_string(),
         ms: (now_ms() - t0).max(0.0) as u64,
@@ -721,6 +729,15 @@ fn fit_one(
             }
 
             // Coarse (type, h, φ) rank: LUT rows (exact for Wave Pkt/Noise).
+            // NOTE (B2 calibration trap, 2026-12-03): the five NARROW forms
+            // (Pulse/Wave Pkt/Spike/Two Bumps/Asym Tri) were ranked on a
+            // finer φ64 grid on the theory that their sub-grid phases lose
+            // the cut at φ16. The corpus gate REJECTED it: Roikat_6042_09
+            // went 0.0673 → 0.0905 — the finer screen promoted narrow forms
+            // into the top_pairs cut that the coarse grid had (correctly)
+            // demoted, and the promoted skeleton lost to the true winner
+            // after full optimization. The φ16 floor is calibrated in BOTH
+            // directions now; do not re-try per-type φ without a corpus gate.
             let cphi = budget.coarse_phi();
             let mut pairs: Vec<(f64, u8, u16, u16)> = Vec::with_capacity(30 * 255);
             let mut row = [0.0f64; EDITOR_POINTS];
@@ -848,17 +865,55 @@ fn fit_one(
     // Cost: ≤16 renders (~2 ms). WTEFIT_BEAM=0 disables (calibration).
     timing.begin();
     let greedy_base = cfg.clone();
-    let skeletons = if std::env::var("WTEFIT_BEAM")
+    let mut skeletons = if std::env::var("WTEFIT_BEAM")
         .ok()
         .as_deref()
         == Some("0")
     {
-        vec![greedy_base.clone()]
+        let mut rrow = vec![0.0f64; EDITOR_POINTS];
+        render(&greedy_base, EDITOR_POINTS, 0, &mut rrow);
+        vec![(rms_err(target, &rrow), greedy_base.clone())]
     } else {
         beam_skeletons(&greedy_base, &slot_tops, target)
     };
+    // B2: narrow-feature restarts. The two strongest tall-narrow extrema of
+    // the target get a Spike (h=1, peak at the feature phase, g≈|v|) in the
+    // LAST (weakest) slot of a copy of the greedy base. Even the φ64 rank
+    // screen can miss a sub-grid feature's exact phase, and the greedy
+    // skeleton has no mechanism to place a local bump at all; these are
+    // cheap exact-scored restart candidates (≤2 renders) that ride the
+    // structure-preserving CMA restarts. WTEFIT_FEATREST=0 disables.
+    if std::env::var("WTEFIT_FEATREST")
+        .ok()
+        .as_deref()
+        != Some("0")
+        && k_sources >= 1
+    {
+        let last = k_sources - 1;
+        for (fi, fv) in narrow_features(target) {
+            let mut c = greedy_base.clone();
+            // Spike peak at u=0.5 → t_peak=(0.5-p)/h → p = 0.5 - fi/N
+            let p = (0.5 - fi as f64 / EDITOR_POINTS as f64).rem_euclid(1.0);
+            c.src[last] = RSource {
+                enabled: true,
+                type_idx: 18, // Spike
+                h: 1.0,
+                p: dq8_phase(q8_phase(p)),
+                g: dq8_gain(q8_gain(fv.abs())),
+                b: 0.0,
+                warps: [ZERO_WARP; 8],
+                nwarps: 0,
+            };
+            let mut rrow = vec![0.0f64; EDITOR_POINTS];
+            render(&c, EDITOR_POINTS, 0, &mut rrow);
+            skeletons.push((rms_err(target, &rrow), c));
+        }
+        skeletons.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        skeletons.truncate(3);
+    }
     timing.end("altskel");
     let skeleton = cfg.clone();
+    let skeleton_cfgs: Vec<RenderCfg> = skeletons.into_iter().map(|(_, c)| c).collect();
 
     // ---- Step 3: combine ----------------------------------------------------
     if k_sources >= 2 {
@@ -873,7 +928,10 @@ fn fit_one(
     timing.end("warps");
 
     // ---- Step 5: CMA-ES polish (+ multi-restart) -----------------------------
-    cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeletons, target, budget, seed, timing);
+    cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeleton_cfgs, target, budget, seed, timing);
+
+    // ---- Step 5b: B1 DFT rival (spectral-comb frames) -------------------------
+    cfg = dft_rival(&cfg, target, k_sources, budget, seed, timing);
 
     // ---- Step 6: prune degenerate warps --------------------------------------
     timing.begin();
@@ -990,14 +1048,16 @@ fn source_from_cand(c: &SlotCand) -> RSource {
 
 /// Beam skeletons: enumerate the TOP-2 candidates per slot (product ≤ 2^4 = 16
 /// Sum-only skeletons — the greedy base, all top-1s, is one of them), score
-/// each by an exact full render, return the 3 best. Cost: ≤16 renders.
-/// beam[0] is never worse than the greedy skeleton (the base is in the
-/// product). The returned list doubles as the CMA-ES restart structures.
+/// each by an exact full render, return the 3 best WITH their exact scores
+/// (the scores let the DFT-skeleton competitor (B1) insert at its true rank).
+/// Cost: ≤16 renders. beam[0] is never worse than the greedy skeleton (the
+/// base is in the product). The returned list doubles as the CMA-ES restart
+/// structures.
 fn beam_skeletons(
     base: &RenderCfg,
     slot_tops: &[Vec<SlotCand>],
     target: &[f64; EDITOR_POINTS],
-) -> Vec<RenderCfg> {
+) -> Vec<(f64, RenderCfg)> {
     let mut cfgs: Vec<RenderCfg> = vec![base.clone()];
     for (slot, tops) in slot_tops.iter().enumerate() {
         let n2 = tops.len().min(2);
@@ -1022,7 +1082,283 @@ fn beam_skeletons(
         scored.push((rms_err(target, &rrow), c));
     }
     scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    scored.into_iter().take(3).map(|(_, c)| c).collect()
+    scored.into_iter().take(3).collect()
+}
+
+/// B1: DFT-skeleton competitor. A skeleton built DIRECTLY from the target's
+/// strongest DFT coefficients: the top-k harmonics (k=1..16 — the source-h
+/// grid ceiling) become Sine sources with matching amplitude/phase
+/// (g·sin(2π(ht+p)) = B_k·sin + A_k·cos  ⇒  g=|c_k|, p=atan2(A_k,B_k)/2π),
+/// the DC goes to the first source's bias. The greedy skeleton optimizes
+/// per-slot variance and can land on nonlinear carriers where a pure-sine
+/// skeleton would match a spectral-comb target directly (6042_04: odd comb
+/// k≤31, five 1–7%-wide peaks, 99% of the energy in k≤16). Returns the
+/// skeleton and the source harmonics (the additive init zeroes those — see
+/// dft_rival). Cost: one 256×16 DFT (ms).
+/// One-division-free least squares against a FIXED column set: returns the
+/// coefficients minimizing Σ(target − Σ c_j·col_j)². `cols` need not be
+/// orthogonal (the render grid t = i/(N-1) breaks the DFT orthogonality —
+/// the doubled period endpoint leaks energy across all columns), so a real
+/// Gram solve is used. Gram is SPD for distinct harmonics; the 1e-12
+/// regularization in invert_matrix is the guard.
+fn lsq_columns(cols: &[Vec<f64>], target: &[f64]) -> Vec<f64> {
+    let nc = cols.len();
+    let n = target.len();
+    let mut gram = vec![0.0f64; nc * nc];
+    let mut rhs = vec![0.0f64; nc];
+    for c in 0..nc {
+        for i in 0..n {
+            rhs[c] += cols[c][i] * target[i];
+        }
+        for d in c..nc {
+            let mut s = 0.0;
+            for i in 0..n {
+                s += cols[c][i] * cols[d][i];
+            }
+            gram[c * nc + d] = s;
+            gram[d * nc + c] = s;
+        }
+    }
+    let ginv = invert_matrix(&gram);
+    (0..nc)
+        .map(|c| {
+            let mut x = 0.0;
+            for d in 0..nc {
+                x += ginv[c * nc + d] * rhs[d];
+            }
+            x
+        })
+        .collect()
+}
+
+/// B1: the DFT rival's SKELETON (Design B — the source/additive split that
+/// is EXACT for the additive floor). The additive warps can only add SINE
+/// (a_k·sin(k t)), so each source slot carries the COSINE part A_k·cos(k t)
+/// of one harmonic (a Sine source with p=0.25 gives +cos, p=0.75 gives −cos,
+/// g=|A_k|), while Additive Shape/Hi carry the SINE part B_k at EVERY
+/// harmonic (no zeroing — source and additive occupy orthogonal halves of
+/// each bin). Source slots go to the k with the largest |A_k| (the cosine is
+/// the ONLY part the additive cannot cover; the top-|C_k| choice of the
+/// earlier Design A wasted a slot on a tiny cosine and zeroed a large sine —
+/// measured 0.0924 vs 0.069 on 6042_04). The init is a real LSQ on the
+/// RENDER grid (t = i/(N-1), 21 cols: DC + cos(C) + sin(1..16)) — DFT
+/// coefficients from the i/N grid miss the doubled-endpoint leakage and cost
+/// 0.004 rms on 04 (0.0732 vs 0.0692). Slot 0 is always enabled (g=0 when
+/// there is no cosine to carry) so the DC has a home (bias is a source
+/// param; the additive warps have none).
+fn dft_rival_init(target: &[f64; EDITOR_POINTS], k_sources: usize) -> RenderCfg {
+    let n = EDITOR_POINTS;
+    // Stage 1: COSINE set selection via DFT on the i/N grid — the |A_k|
+    // ordering is insensitive to the grid detail; the exact coefficients
+    // come from the stage-2 LSQ.
+    let mut a_c = [0.0f64; 17];
+    for kk in 1..=16usize {
+        let mut a = 0.0;
+        for i in 0..n {
+            let t = (2.0 * std::f64::consts::PI * (kk as f64) * (i as f64)) / n as f64;
+            a += target[i] * t.cos();
+        }
+        a_c[kk] = 2.0 * a / n as f64;
+    }
+    let mut cand: Vec<(f64, usize)> = (1..=16).map(|k| (a_c[k].abs(), k)).collect();
+    cand.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+    let cos_h: Vec<usize> = cand
+        .iter()
+        .take(k_sources)
+        .filter(|&&(pa, _)| pa >= 1e-3)
+        .map(|&(_, k)| k)
+        .collect();
+    // Stage 2: exact init on the render grid.
+    let mut cols: Vec<Vec<f64>> = vec![vec![1.0f64; n]]; // DC
+    for &kk in &cos_h {
+        cols.push((0..n).map(|i| (TAU * (kk as f64) * FitCtx::t(i)).cos()).collect());
+    }
+    for kk in 1..=16usize {
+        cols.push((0..n).map(|i| (TAU * (kk as f64) * FitCtx::t(i)).sin()).collect());
+    }
+    let coef = lsq_columns(&cols, target);
+    let dc = coef[0];
+    let a_of = |j: usize| coef[1 + j];
+    let b_of = |kk: usize| coef[1 + cos_h.len() + (kk - 1)];
+    let mut cfg = RenderCfg::empty();
+    // Source 0: the DC carrier (g=0 when cos_h is empty — the slot exists so
+    // the bias has a home).
+    let dc_src = RSource {
+        enabled: true,
+        type_idx: 0, // Sine
+        h: dq8_harmonic(q8_harmonic(1.0)),
+        p: 0.0,
+        g: if !cos_h.is_empty() && a_of(0).abs() >= 1e-3 {
+            dq8_gain(q8_gain(a_of(0).abs()))
+        } else {
+            0.0
+        },
+        b: dq8_bias(q8_bias(dc)),
+        warps: [ZERO_WARP; 8],
+        nwarps: 0,
+    };
+    cfg.src[0] = if !cos_h.is_empty() && a_of(0).abs() >= 1e-3 {
+        // slot 0 carries the largest cosine too
+        let a = a_of(0);
+        RSource {
+            p: dq8_phase(q8_phase(if a >= 0.0 { 0.25 } else { 0.75 })),
+            h: dq8_harmonic(q8_harmonic(cos_h[0] as f64)),
+            ..dc_src
+        }
+    } else {
+        dc_src
+    };
+    for (j, &kk) in cos_h.iter().enumerate().skip(1) {
+        if a_of(j).abs() < 1e-3 {
+            continue;
+        }
+        let a = a_of(j);
+        cfg.src[j] = RSource {
+            enabled: true,
+            type_idx: 0, // Sine
+            h: dq8_harmonic(q8_harmonic(kk as f64)),
+            p: dq8_phase(q8_phase(if a >= 0.0 { 0.25 } else { 0.75 })),
+            g: dq8_gain(q8_gain(a.abs())),
+            b: 0.0,
+            warps: [ZERO_WARP; 8],
+            nwarps: 0,
+        };
+    }
+    // Additive init: sine B_k at ALL harmonics (Shape k=1..8, Hi k=9..16),
+    // Mix=1 (pure addition).
+    let mut lo8 = [0.0f64; 8];
+    let mut hi8 = [0.0f64; 8];
+    for kk in 1..=16usize {
+        let v = clampf(b_of(kk), -1.0, 1.0);
+        if kk <= 8 {
+            lo8[kk - 1] = v;
+        } else {
+            hi8[kk - 9] = v;
+        }
+    }
+    cfg.out[0] = RWarp {
+        type_idx: 13, // Additive Shape
+        enabled: true,
+        p: [lo8[0], lo8[1], lo8[2], lo8[3], lo8[4], lo8[5], lo8[6], lo8[7], 1.0],
+    };
+    cfg.out[1] = RWarp {
+        type_idx: 14, // Additive Hi
+        enabled: true,
+        p: [hi8[0], hi8[1], hi8[2], hi8[3], hi8[4], hi8[5], hi8[6], hi8[7], 1.0],
+    };
+    cfg.nout = 2;
+    cfg.snapped()
+}
+
+/// B2: narrow-feature census. Tall (|v| ≥ 0.25) AND narrow (width @ 50%
+/// height ≤ 8 pts ≈ 3% of period) local extrema of `target`, up to the two
+/// strongest by |v|/width, as (phase index, signed value). They seed Spike
+/// restart skeletons: even the φ64 rank screen can still miss a sub-grid
+/// feature's exact phase, and the greedy skeleton has no mechanism to place
+/// a local bump at all.
+fn narrow_features(target: &[f64; EDITOR_POINTS]) -> Vec<(usize, f64)> {
+    let n = EDITOR_POINTS;
+    let mut feats: Vec<(f64, usize, f64)> = Vec::new();
+    for i in 0..n {
+        let v = target[i];
+        let up = v > target[(i - 1 + n) % n] && v > target[(i + 1) % n];
+        let dn = v < target[(i - 1 + n) % n] && v < target[(i + 1) % n];
+        if (!up && !dn) || v.abs() < 0.25 {
+            continue;
+        }
+        let lvl = v / 2.0;
+        let crossed = |x: f64| if v > 0.0 { x < lvl } else { x > lvl };
+        let mut d = n / 2;
+        for d2 in 0..n / 2 {
+            if crossed(target[(i - d2 + n) % n]) && crossed(target[(i + d2) % n]) {
+                d = d2;
+                break;
+            }
+        }
+        let width = 2 * d + 1;
+        if width <= 8 {
+            feats.push((v.abs() / width as f64, i, v));
+        }
+    }
+    feats.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    feats.into_iter().take(2).map(|(_, i, v)| (i, v)).collect()
+}
+
+/// B1: the DFT rival (Design B — see `dft_rival_init`). A structurally-
+/// "human" competing recipe that competes on TRUE rms against the greedy
+/// main pipeline: the DFT split (cosine in ≤4 sine-source slots, sine in the
+/// Additive Shape/Hi warps, Mix=1) + a full main-budget CMA polish. The
+/// init render error IS the structural floor (uncovered non-source cosines
+/// + the k>16 band), so a probe render decides whether polishing is worth
+/// it. Gate: WTEFIT_DFTSKEL — 0 off / 1 always polish / 2 (SHIP DEFAULT)
+/// polish only when the probe already beats the main. One known asymmetry:
+/// the probe is measured in the combo's TRANSFORMED space, and `invert`
+/// does not commute with the additive output warps (they sit after the
+/// invert in render) — so an invert-combo probe can look better than its
+/// natural-space value. Harmless: the final selection is always on the
+/// natural rms, and such combos simply lose.
+fn dft_rival(
+    main_cfg: &RenderCfg,
+    target: &[f64; EDITOR_POINTS],
+    k_sources: usize,
+    budget: Budget,
+    seed: u64,
+    timing: &mut FitTiming,
+) -> RenderCfg {
+    // Ship default: "2" (probe-gated — the rival competes on true rms and
+    // only wins when its exact DFT-split init already beats the main, so it
+    // can never regress the final selection; CMA is spent only when the
+    // probe passes). WTEFIT_DFTSKEL=0 disables entirely (A/B calibration).
+    let gate = std::env::var("WTEFIT_DFTSKEL")
+        .ok()
+        .as_deref()
+        .unwrap_or("2")
+        .to_string();
+    if gate == "0" {
+        return main_cfg.clone();
+    }
+
+    let dsk = dft_rival_init(target, k_sources);
+
+    let mut rrow = vec![0.0f64; EDITOR_POINTS];
+    render(&dsk, EDITOR_POINTS, 0, &mut rrow);
+    let probe = rms_err(target, &rrow);
+
+    let mut mrow = vec![0.0f64; EDITOR_POINTS];
+    render(main_cfg, EDITOR_POINTS, 0, &mut mrow);
+    let main_rms = rms_err(target, &mrow);
+    if gate == "2" && probe > main_rms {
+        return main_cfg.clone();
+    }
+
+    timing.begin();
+    let space = VarSpace::build(&dsk);
+    let u0 = norm_cfg(&space, &dsk);
+    let mut evals = 0usize;
+    let budget_main = (budget.cmaes_evals() as f64 * budget.cmaes_main_frac()).max(500.0) as usize;
+    let mut objective = |u: &[f64]| {
+        evals += 1;
+        let c = space.apply(&dsk, u).snapped();
+        let mut r = vec![0.0f64; EDITOR_POINTS];
+        render(&c, EDITOR_POINTS, 0, &mut r);
+        rms_err(target, &r)
+    };
+    objective(&u0);
+    let mut cma = Cmaes::new(u0, 0.15, seed + 999);
+    let (u, f) = cma.run(&mut objective, budget_main, Plateau::production());
+    timing.end("dft_rival");
+    timing.cmaes_evals += evals;
+    // Best of {main, probe (exact DFT split), CMA result} on true rms.
+    // The probe is the structural floor — CMA usually (not always) improves
+    // on it, but a stalled CMA must not mask the exact init.
+    let mut best: (f64, RenderCfg) = (main_rms, main_cfg.clone());
+    if probe < best.0 {
+        best = (probe, dsk.clone());
+    }
+    if f < best.0 {
+        best = (f, space.apply(&dsk, &u).snapped());
+    }
+    best.1
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,8 +2134,14 @@ fn cmaes_polish(
     };
 
     // Main run (scoped so the `objective` closure — and its `row` borrow —
-    // are dropped before the restart objectives).
+    // are dropped before the restart objectives). `best_cfg` tracks the
+    // WINNER'S FULL CONFIG: a restart runs in its own base's VarSpace (the
+    // beam/DFT skeletons may have different SOURCE TYPES than the main cfg —
+    // VarSpace only spans the continuous params), so keeping only best_u and
+    // re-applying it to the main cfg at the end would silently revert the
+    // winning restart to the main cfg's types, throwing away its structure.
     let mut cma_evals = 0usize;
+    let mut best_cfg = cfg.snapped();
     let mut best_rms = {
         let mut row = vec![0.0f64; EDITOR_POINTS];
         let mut objective = |u: &[f64]| {
@@ -1816,6 +2158,7 @@ fn cmaes_polish(
         timing.end("cmaes_main");
         if f < start {
             best_u = u;
+            best_cfg = space.apply(cfg, &best_u).snapped();
             f
         } else {
             start
@@ -1856,6 +2199,16 @@ fn cmaes_polish(
             seeds.push((u1, cfg.clone(), seed + 20));
         }
 
+        // B4: restarts may use a DIFFERENT (more aggressive) plateau floor
+        // than the main run — WTEFIT_RESTART_FLOOR (default = the production
+        // floor, i.e. behavior unchanged). A higher floor stops a stalled
+        // restart earlier (speed); a lower one (e.g. 1e-9) lets restarts
+        // spend their full eval budget (quality). Corpus-gated.
+        let restart_plateau = std::env::var("WTEFIT_RESTART_FLOOR")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map(|floor| Plateau { window: 25, tol: 1e-6, floor })
+            .unwrap_or_else(Plateau::production);
         let per = remaining / seeds.len().max(1);
         timing.begin();
         for (u0, base, s) in &seeds {
@@ -1872,17 +2225,21 @@ fn cmaes_polish(
                 rms_err(target, &row)
             };
             let mut cma = Cmaes::new(u0.clone(), 0.15, *s);
-            let (u, f) = cma.run(&mut obj_i, per, Plateau::production());
+            let (u, f) = cma.run(&mut obj_i, per, restart_plateau);
             if f < best_rms {
                 best_rms = f;
-                best_u = u;
+                // keep the winner's OWN base (its source types / skeleton
+                // structure) — see the best_cfg note at the top. (best_u is
+                // not updated here: it is only consumed by the seed
+                // construction before the loop.)
+                best_cfg = space_i.apply(base, &u).snapped();
             }
         }
         timing.end("cmaes_restart");
     }
     timing.cmaes_evals += cma_evals;
 
-    space.apply(cfg, &best_u).snapped()
+    best_cfg
 }
 
 #[cfg(test)]

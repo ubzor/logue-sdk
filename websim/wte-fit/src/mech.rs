@@ -551,6 +551,13 @@ pub struct Metrics {
     /// Index of the first point achieving `max_err` (0 for empty input).
     pub max_err_idx: usize,
     pub corr: f64,
+    /// % of points with |x| ≥ 0.999 (mentor point 4: clip diagnostics — a
+    /// clipped TARGET means the mechanism must reproduce hard rails; a
+    /// clipped FIT means the optimizer is punching peaks past the rail).
+    #[serde(default)]
+    pub target_clipped_pct: f64,
+    #[serde(default)]
+    pub fit_clipped_pct: f64,
 }
 
 #[inline]
@@ -606,6 +613,12 @@ pub fn corr(a: &[f64], b: &[f64]) -> f64 {
     cov / (va.sqrt() * vb.sqrt())
 }
 
+/// % of points at (or beyond) the rail: |x| ≥ 0.999.
+pub fn clip_pct(x: &[f64]) -> f64 {
+    let c = x.iter().filter(|&&v| v.abs() >= 0.999).count();
+    100.0 * c as f64 / x.len().max(1) as f64
+}
+
 pub fn compute_metrics(target: &[f64], fit: &[f64]) -> Metrics {
     Metrics {
         target_rms: rms(target),
@@ -614,5 +627,7 @@ pub fn compute_metrics(target: &[f64], fit: &[f64]) -> Metrics {
         max_err: max_err(target, fit),
         max_err_idx: max_err_idx(target, fit),
         corr: corr(target, fit),
+        target_clipped_pct: clip_pct(target),
+        fit_clipped_pct: clip_pct(fit),
     }
 }

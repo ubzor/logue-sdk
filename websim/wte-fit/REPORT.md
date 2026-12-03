@@ -609,3 +609,145 @@ k≤16 mechanism; the catalog's "Spike" source is a WIDE bump, half-width
 ~46% — the narrowness here is comb interference, not a local feature).
 → Stage 3B: **Additive Ultra (k=17..31)** for the sharp corners; and the
 per-frame ceiling badge (package C) should flag 04 as mechanism-limited.
+## 9. B+ — sharp-frame package: DFT rival, feature restarts, clip diagnostics (2026-12-03)
+
+User report on the shipped Additive Hi (package 3A): on `Roikat_6042_04`
+"некоторые пики пропущены совсем, острых углов нет" — some peaks missing
+entirely, no sharp corners. §8.8 had measured exactly this: 04 is a
+spectral-comb frame whose fit residual carries 68% of its power in k≥17,
+while the fit's OWN spectrum leaks power into k>16 the target doesn't have
+(sharp shape edges → broad harmonics). The agreed package, corpus-gated in
+order: B1 (DFT-skeleton competitor) → B2 (narrow-aware ranking) → B3
+(extremum candidates) → B4 (restart plateau) + clip diagnostics, then
+Additive Ultra (§10), then the ceiling badge (§11).
+
+### 9.1 B1 — the DFT rival, and the two design reversals it went through
+
+**Design A (first attempt — measured INERT).** DFT-skeleton sources
+(top-k by |complex coefficient|, full A·cos+B·sin via phase) inserted into
+the CMA restart pool: restarts got ~1200 evals each and inherited the
+greedy warp stack, so the DFT structure was never actually optimized.
+DFTSKEL=0/1/2 all gave identical 0.0797/0.0540 on 04/02.
+
+**Design A′ (rival config — still structurally blind).** A full rival
+recipe (skeleton + Additive Shape/Hi with amplitudes = the target's DFT
+SINE coefficients, Mix=1) + probe render + full-budget CMA polish,
+competing on true rms. Measured on the corpus: **0 frames won in 64** —
+still inert. Root cause found by direct decomposition on 04: the additive
+warps are SINE-ONLY (a_k·sin kt), but 04's target has a large COSINE
+component (power 0.048 in k≤16, mostly at the low odd harmonics). Design A
+assigned source slots by |A·cos+B·sin| (top = 1,3,5,9 — k=9's cosine is
+≈0) and ZEROED the additive sine at source harmonics (throwing away
+B₉=0.214). Structural floor of that recipe: **0.0924 — WORSE than the
+incumbent 0.0797**. The rival was structurally doomed, not poorly tuned.
+
+**Design B (shipped).** The source/additive split that matches the
+mechanism's actual basis: each source slot carries the COSINE part of one
+harmonic (a Sine source with p=0.25 is +cos, p=0.75 is −cos, g=|A_k|),
+slots go to the largest |A_k| (the cosine is the only part the additive
+cannot cover), and Additive Shape/Hi carry the SINE part B_k at **every**
+harmonic (no zeroing — source and additive occupy orthogonal halves of
+each bin). On 04 the floor drops 0.0797 → **0.0692** (ksrc=4, render
+grid).
+
+**LSQ on the render grid (found by the probe-vs-floor gap).** The first
+Design-B init used DFT coefficients (2/N·Σ over t=i/N). The probe came out
+0.0732 — 0.004 above the floor — because the renderer's grid is
+t = i/(N−1) (256 points including the doubled period endpoint), where the
+sine/cosine columns are NOT exactly orthogonal. The init is now a real
+21-column least-squares solve (DC + cos(C) + sin(1..16)) ON the render
+grid (`lsq_columns`, one 21×21 Gram inverse): probe 0.0732 → 0.0716, and
+the init is exact up to wire quantization (q8 gain/phase, q12 amplitudes).
+CMA polish on top (main-budget CMA-ES, Plateau::production) — final 04
+result 0.0716 (0.0703 in the mirror combo, discarded: see §9.5).
+
+**Gate.** `WTEFIT_DFTSKEL`: 0 off / 1 always polish / **2 ship default**
+(polish only when the probe already beats the main — the rival then
+cannot regress the final selection; best-of-{main, probe, CMA} on true
+rms; the winner passes to the prune step like any config).
+
+### 9.2 B2 — narrow-aware ranking: built, measured, REVERTED
+
+The five narrow source forms (Pulse, Wave Pkt, Spike, Two Bumps, Asym Tri)
+ranked on a finer φ64 coarse screen on the theory that their sub-grid
+phases lose the top_pairs cut at φ16. The corpus gate rejected it in the
+opposite direction of the §7 φ8 lesson: **Roikat_6042_09 went 0.0673 →
+0.0905** — the finer screen PROMOTED narrow forms into the cut that the
+coarse grid had correctly demoted; the promoted skeleton lost to the true
+winner after full optimization (final recipe degenerated into a repeated
+Additive-Shape/Formant stack). The φ16 floor is now corpus-calibrated in
+BOTH directions; the per-type φ idea is documented in the source as a
+trap. Kept from B2: the narrow-FEATURE census below.
+
+### 9.3 B2′/B3 — narrow-feature restarts (kept)
+
+`narrow_features(target)`: local extrema that are tall (|v| ≥ 0.25) AND
+narrow (width @50% height ≤ 8 pts ≈ 3% of period), top-2 by |v|/width.
+Each gets a Spike (h=1, peak at the feature phase, g=|v|) placed in the
+LAST (weakest) slot of a copy of the greedy base — the greedy skeleton has
+no mechanism to place a local bump at all, and even a φ16 rank screen can
+miss a sub-grid feature's exact phase. ≤2 exact-scored renders per frame;
+the candidates ride the structure-preserving CMA restarts (B3's intent —
+candidates at the target's extrema — folded into this: the feature census
+IS the extremum census, with a narrowness/tallness gate).
+`WTEFIT_FEATREST=0` disables. Corpus: **0 frames changed** on the Roikat
+corpus (none is spiky enough to trigger it) — pure safeguard, zero cost
+when inert, kept default-on.
+
+### 9.4 B4 — restart plateau floor knob
+
+`WTEFIT_RESTART_FLOOR` (default = the production floor 3e-5, i.e. behavior
+unchanged): the CMA-ES restarts may stop at a different plateau floor than
+the main run. Corpus run with the default: no behavior change (gated with
+the package anyway).
+
+### 9.5 The invert/additive commutation finding (pre-existing, benign)
+
+Instrumenting the symmetry combos exposed a latent asymmetry: `invert` is
+applied BEFORE the output warps in `render`, and the Additive warps are
+`v + a·Mix` — so `W(−v) = −v + a·Mix ≠ −W(v)`. An invert-combo probe can
+therefore look much better than its natural-space value (04: probe
+0.0703 vs natural 0.99). Pre-existing (the main pipeline also puts
+additive output warps on frames); BENIGN because the final selection is
+always on the natural rms — such combos simply lose. Documented on
+`dft_rival`; not fixed (fixing it would change the golden semantics).
+
+### 9.6 Clip diagnostics (mentor point 4)
+
+Additive contract fields (old .fit.json deserialize to 0 via
+`#[serde(default)]`): `targetClippedPct` / `fitClippedPct` — % of points
+at/beyond the rail (|x| ≥ 0.999) in target and fit. A clipped TARGET means
+the mechanism must reproduce hard rails; a clipped FIT means the
+optimizer is punching peaks past the rail. Measured: 04 0.0/0.0%,
+02 2.3/3.1%, 00 2.0/7.4% (fit overshoots the rail on 00 — the mechanism
+cannot ring that hard without the k≥17 band).
+
+### 9.7 Gates (final binary — DFTSKEL=2 default, featrest on, B4 default)
+
+| gate | result |
+|---|---|
+| corpus fast 64 (vs pre-3A baseline) | **43 improved / 21 same / 0 regressed** (tol max(1e-4,5%)), mean rmsErr **0.1332 → 0.1213** (better than the Additive-Hi 0.1217 — the rival gains on 04 and 03) |
+| corpus precise 10 | **6 improved / 4 same / 0 regressed**, mean 0.1868 → 0.1647 (identical to Additive-Hi — the rival is inert at precise on this corpus; no regression) |
+| featrest-only run (isolation) | 42 improved / 22 same / 0 regressed, mean 0.1217 (= baseline — inert safeguard) |
+| B2 narrow-φ64 run (isolation, REVERTED) | 09: 0.0673 → 0.0905 (1 regression — the trap that killed it) |
+| cargo test | 16/16 |
+| wte-wire round-trip | ALL PASS; GUL fixture byte-identical (214 B — no wire changes in this package) |
+| 3-way sweep | **414 = 407 PASS / 7 RESIDUAL (documented caps) / 0 FAIL** — unchanged (no TS/C++ changes) |
+| mirror (Rust↔JS) | 78 configs, max Δ 4.94e-14 (unchanged) |
+| three-way selfcheck | rust↔js 8.6e-16, C++ 1.346e-4 (unchanged) |
+| svelte-check | 0 err / 3 pre-existing warn |
+| ARM unit + drone-chain wasm | provably unaffected — the changed files are `websim/wte-fit/src/{fit,mech}.rs` only (the fitter is not in the ARM unit or the chain worklet) |
+| wtefit wasm artifact | regenerated (bindgen 0.2.130 bundler + hand-written loader restored); Node 22 ↔ native **bit-identical** (rmsErr 0.07158743647210379 both) |
+
+### 9.8 6042_04 before/after (the user's frame)
+
+| | rmsErr | maxErr | recipe |
+|---|---|---|---|
+| pre-B+ (Additive Hi) | 0.0797 | 0.3427 | Trapezoid 0.38 + Cubed 3.01 + Sharkfin 5.15 + PD Sine 10.98, out = degenerate 8-warp stack (3× Exponent, 2× Additive Hi, 3× Additive Shape) |
+| B+ (DFT rival wins) | **0.0716** | 0.2660 | 4 pure-cosine Sines (k=1 g≈0.243, k=3 g≈0.165, k=5 g≈0.071, k=11 g≈0.078, all p=0.25/0.75) + Additive Shape + Additive Hi (B_k init, Mix=1) |
+
+The recipe now LOOKS like the frame: a 16-term odd comb — the mechanism's
+own structure instead of shape edges leaking into k>16. The remaining
+0.0716 → 0.0534 gap (render-grid LSQ floor WITH the k=17..31 sine band) is
+exactly the Additive Ultra (§10) — it converts 0.0716 → ~0.053, and the
+ceiling badge (§11) then flags the rest as "механизм ограничен".
