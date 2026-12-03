@@ -1,0 +1,477 @@
+# WTE 3-way sweep — C++ (production decoder+renderer) vs JS golden (render.ts, f64)
+# tag=before  date=2026-12-03 02:10:40
+# threshold 0.0005; RESIDUAL caps: Waveshape-Tahn 0.03; Bitcrush(bits<=4) 2^(1-bits)+0.0005; 'Bit Crush' source 2^-3+0.0005
+# recipes: 410; encode/harness errors: 0
+
+id                                               max|d| worst  status
+c1_Sine_h0.25_p0                              7.378e-05   232  PASS
+c1_Sine_h0.25_p0.5                            7.575e-05   242  PASS
+c1_Sine_h0.5_p0                               7.386e-05   138  PASS
+c1_Sine_h0.5_p0.5                             7.580e-05   131  PASS
+c1_Sine_h1_p0                                 7.580e-05   193  PASS
+c1_Sine_h1_p0.5                               4.047e-05   159  PASS
+c1_Sine_h2_p0                                 7.575e-05    94  PASS
+c1_Sine_h2_p0.5                               4.097e-05   208  PASS
+c1_Sine_h4_p0                                 7.575e-05    47  PASS
+c1_Sine_h4_p0.5                               4.097e-05   104  PASS
+c1_Triangle_h0.25_p0                          1.413e-07   226  PASS
+c1_Triangle_h0.25_p0.5                        3.144e-07   231  PASS
+c1_Triangle_h0.5_p0                           2.480e-07   227  PASS
+c1_Triangle_h0.5_p0.5                         4.804e-07   228  PASS
+c1_Triangle_h1_p0                             4.059e-07   224  PASS
+c1_Triangle_h1_p0.5                           7.331e-07   227  PASS
+c1_Triangle_h2_p0                             7.149e-07   224  PASS
+c1_Triangle_h2_p0.5                           1.070e-06   224  PASS
+c1_Triangle_h4_p0                             1.398e-06   160  PASS
+c1_Triangle_h4_p0.5                           2.217e-06   224  PASS
+c1_Saw_h0.25_p0                               1.018e-07    36  PASS
+c1_Saw_h0.25_p0.5                             1.966e-07   162  PASS
+c1_Saw_h0.5_p0                                1.018e-07    18  PASS
+c1_Saw_h0.5_p0.5                              2.806e-07   236  PASS
+c1_Saw_h1_p0                                  2.480e-07   227  PASS
+c1_Saw_h1_p0.5                                3.367e-07   227  PASS
+c1_Saw_h2_p0                                  4.054e-07   224  PASS
+c1_Saw_h2_p0.5                                5.772e-07   161  PASS
+c1_Saw_h4_p0                                  7.144e-07   224  PASS
+c1_Saw_h4_p0.5                                1.071e-06   226  PASS
+c1_Square_h0.25_p0                            0.000e+00     0  PASS
+c1_Square_h0.25_p0.5                          0.000e+00     0  PASS
+c1_Square_h0.5_p0                             0.000e+00     0  PASS
+c1_Square_h0.5_p0.5                           0.000e+00     0  PASS
+c1_Square_h1_p0                               0.000e+00     0  PASS
+c1_Square_h1_p0.5                             0.000e+00     0  PASS
+c1_Square_h2_p0                               0.000e+00     0  PASS
+c1_Square_h2_p0.5                             0.000e+00     0  PASS
+c1_Square_h4_p0                               0.000e+00     0  PASS
+c1_Square_h4_p0.5                             0.000e+00     0  PASS
+c1_Pulse_h0.25_p0                             0.000e+00     0  PASS
+c1_Pulse_h0.25_p0.5                           0.000e+00     0  PASS
+c1_Pulse_h0.5_p0                              0.000e+00     0  PASS
+c1_Pulse_h0.5_p0.5                            0.000e+00     0  PASS
+c1_Pulse_h1_p0                                0.000e+00     0  PASS
+c1_Pulse_h1_p0.5                              0.000e+00     0  PASS
+c1_Pulse_h2_p0                                0.000e+00     0  PASS
+c1_Pulse_h2_p0.5                              0.000e+00     0  PASS
+c1_Pulse_h4_p0                                0.000e+00     0  PASS
+c1_Pulse_h4_p0.5                              0.000e+00     0  PASS
+c1_Half Sine_h0.25_p0                         7.574e-05   244  PASS
+c1_Half Sine_h0.25_p0.5                       2.992e-08     0  PASS
+c1_Half Sine_h0.5_p0                          7.576e-05   132  PASS
+c1_Half Sine_h0.5_p0.5                        8.615e-07   254  PASS
+c1_Half Sine_h1_p0                            7.576e-05    66  PASS
+c1_Half Sine_h1_p0.5                          4.051e-05   159  PASS
+c1_Half Sine_h2_p0                            7.585e-05   160  PASS
+c1_Half Sine_h2_p0.5                          4.097e-05   208  PASS
+c1_Half Sine_h4_p0                            7.593e-05   207  PASS
+c1_Half Sine_h4_p0.5                          4.097e-05   104  PASS
+c1_Parabola_h0.25_p0                          2.291e-07   165  PASS
+c1_Parabola_h0.25_p0.5                        3.111e-07   247  PASS
+c1_Parabola_h0.5_p0                           2.067e-07   115  PASS
+c1_Parabola_h0.5_p0.5                         8.475e-07   228  PASS
+c1_Parabola_h1_p0                             6.171e-07   236  PASS
+c1_Parabola_h1_p0.5                           1.109e-06   129  PASS
+c1_Parabola_h2_p0                             1.059e-06   249  PASS
+c1_Parabola_h2_p0.5                           1.740e-06   187  PASS
+c1_Parabola_h4_p0                             1.982e-06   254  PASS
+c1_Parabola_h4_p0.5                           4.174e-06   224  PASS
+c1_Bell_h0.25_p0                              1.751e-07   246  PASS
+c1_Bell_h0.25_p0.5                            1.260e-07   247  PASS
+c1_Bell_h0.5_p0                               1.751e-07   123  PASS
+c1_Bell_h0.5_p0.5                             3.897e-07   244  PASS
+c1_Bell_h1_p0                                 2.781e-07   228  PASS
+c1_Bell_h1_p0.5                               5.767e-07   133  PASS
+c1_Bell_h2_p0                                 4.998e-07   249  PASS
+c1_Bell_h2_p0.5                               8.405e-07   187  PASS
+c1_Bell_h4_p0                                 9.600e-07   191  PASS
+c1_Bell_h4_p0.5                               2.102e-06   224  PASS
+c1_S-Curve_h0.25_p0                           1.890e-01     0  FAIL
+c1_S-Curve_h0.25_p0.5                         1.379e-01   160  FAIL
+c1_S-Curve_h0.5_p0                            1.890e-01     0  FAIL
+c1_S-Curve_h0.5_p0.5                          1.878e-01   254  FAIL
+c1_S-Curve_h1_p0                              1.890e-01     0  FAIL
+c1_S-Curve_h1_p0.5                            1.878e-01   127  FAIL
+c1_S-Curve_h2_p0                              1.890e-01     0  FAIL
+c1_S-Curve_h2_p0.5                            1.854e-01   191  FAIL
+c1_S-Curve_h4_p0                              1.890e-01     0  FAIL
+c1_S-Curve_h4_p0.5                            1.854e-01   159  FAIL
+c1_Trapezoid_h0.25_p0                         1.018e-07    18  PASS
+c1_Trapezoid_h0.25_p0.5                       0.000e+00     0  PASS
+c1_Trapezoid_h0.5_p0                          1.018e-07     9  PASS
+c1_Trapezoid_h0.5_p0.5                        1.751e-07   255  PASS
+c1_Trapezoid_h1_p0                            1.751e-07   255  PASS
+c1_Trapezoid_h1_p0.5                          6.863e-07   162  PASS
+c1_Trapezoid_h2_p0                            4.263e-07   130  PASS
+c1_Trapezoid_h2_p0.5                          7.942e-07   193  PASS
+c1_Trapezoid_h4_p0                            9.143e-07   192  PASS
+c1_Trapezoid_h4_p0.5                          2.217e-06   224  PASS
+c1_Stairs_h0.25_p0                            1.000e+00   255  FAIL
+c1_Stairs_h0.25_p0.5                          1.494e+00   253  FAIL
+c1_Stairs_h0.5_p0                             1.490e+00   255  FAIL
+c1_Stairs_h0.5_p0.5                           1.490e+00   127  FAIL
+c1_Stairs_h1_p0                               1.490e+00   191  FAIL
+c1_Stairs_h1_p0.5                             1.490e+00   254  FAIL
+c1_Stairs_h2_p0                               1.482e+00   191  FAIL
+c1_Stairs_h2_p0.5                             1.490e+00   254  FAIL
+c1_Stairs_h4_p0                               1.482e+00   159  FAIL
+c1_Stairs_h4_p0.5                             1.490e+00   254  FAIL
+c1_Sine²_h0.25_p0                             1.512e-04   244  PASS
+c1_Sine²_h0.25_p0.5                           1.512e-04   242  PASS
+c1_Sine²_h0.5_p0                              1.513e-04   132  PASS
+c1_Sine²_h0.5_p0.5                            1.513e-04   131  PASS
+c1_Sine²_h1_p0                                1.513e-04    66  PASS
+c1_Sine²_h1_p0.5                              6.347e-05   168  PASS
+c1_Sine²_h2_p0                                1.514e-04   160  PASS
+c1_Sine²_h2_p0.5                              6.473e-05   212  PASS
+c1_Sine²_h4_p0                                1.516e-04   207  PASS
+c1_Sine²_h4_p0.5                              6.590e-05   233  PASS
+c1_FM Sine_h0.25_p0                           1.721e+00   143  FAIL
+c1_FM Sine_h0.25_p0.5                         1.721e+00   141  FAIL
+c1_FM Sine_h0.5_p0                            2.000e+00   154  FAIL
+c1_FM Sine_h0.5_p0.5                          1.720e+00   182  FAIL
+c1_FM Sine_h1_p0                              2.000e+00    77  FAIL
+c1_FM Sine_h1_p0.5                            1.720e+00   218  FAIL
+c1_FM Sine_h2_p0                              2.000e+00    39  FAIL
+c1_FM Sine_h2_p0.5                            1.720e+00   236  FAIL
+c1_FM Sine_h4_p0                              2.000e+00    20  FAIL
+c1_FM Sine_h4_p0.5                            1.720e+00   245  FAIL
+c1_Sinc_h0.25_p0                              1.633e+00   250  FAIL
+c1_Sinc_h0.25_p0.5                            7.376e-05    36  PASS
+c1_Sinc_h0.5_p0                               1.633e+00   125  FAIL
+c1_Sinc_h0.5_p0.5                             7.376e-05    18  PASS
+c1_Sinc_h1_p0                                 1.628e+00    62  FAIL
+c1_Sinc_h1_p0.5                               7.376e-05     9  PASS
+c1_Sinc_h2_p0                                 1.628e+00    31  FAIL
+c1_Sinc_h2_p0.5                               7.226e-05     5  PASS
+c1_Sinc_h4_p0                                 1.607e+00    15  FAIL
+c1_Sinc_h4_p0.5                               7.031e-05     3  PASS
+c1_Chirp_h0.25_p0                             7.437e-05   246  PASS
+c1_Chirp_h0.25_p0.5                           7.469e-05    74  PASS
+c1_Chirp_h0.5_p0                              7.437e-05   123  PASS
+c1_Chirp_h0.5_p0.5                            7.469e-05    37  PASS
+c1_Chirp_h1_p0                                7.469e-05   146  PASS
+c1_Chirp_h1_p0.5                              7.499e-05   158  PASS
+c1_Chirp_h2_p0                                7.572e-05   143  PASS
+c1_Chirp_h2_p0.5                              7.499e-05    79  PASS
+c1_Chirp_h4_p0                                7.519e-05   238  PASS
+c1_Chirp_h4_p0.5                              7.645e-05   250  PASS
+c1_Wave Pkt_h0.25_p0                          1.988e-01   255  FAIL
+c1_Wave Pkt_h0.25_p0.5                        1.987e-01   255  FAIL
+c1_Wave Pkt_h0.5_p0                           1.148e-02    12  FAIL
+c1_Wave Pkt_h0.5_p0.5                         1.246e-02    11  FAIL
+c1_Wave Pkt_h1_p0                             2.271e-02    12  FAIL
+c1_Wave Pkt_h1_p0.5                           2.365e-02    11  FAIL
+c1_Wave Pkt_h2_p0                             4.365e-02    11  FAIL
+c1_Wave Pkt_h2_p0.5                           4.453e-02    11  FAIL
+c1_Wave Pkt_h4_p0                             7.709e-02     9  FAIL
+c1_Wave Pkt_h4_p0.5                           7.785e-02     9  FAIL
+c1_Smooth Sq_h0.25_p0                         5.490e-03   255  FAIL
+c1_Smooth Sq_h0.25_p0.5                       1.081e-01    38  FAIL
+c1_Smooth Sq_h0.5_p0                          1.082e-01   234  FAIL
+c1_Smooth Sq_h0.5_p0.5                        1.081e-01    19  FAIL
+c1_Smooth Sq_h1_p0                            1.082e-01   117  FAIL
+c1_Smooth Sq_h1_p0.5                          9.646e-02    10  FAIL
+c1_Smooth Sq_h2_p0                            8.315e-02   196  FAIL
+c1_Smooth Sq_h2_p0.5                          9.657e-02   132  FAIL
+c1_Smooth Sq_h4_p0                            8.334e-02   225  FAIL
+c1_Smooth Sq_h4_p0.5                          9.680e-02   193  FAIL
+c1_Sharkfin_h0.25_p0                          1.013e-02   127  FAIL
+c1_Sharkfin_h0.25_p0.5                        5.160e-02     0  FAIL
+c1_Sharkfin_h0.5_p0                           5.160e-02   255  FAIL
+c1_Sharkfin_h0.5_p0.5                         5.160e-02     0  FAIL
+c1_Sharkfin_h1_p0                             4.560e-02   128  FAIL
+c1_Sharkfin_h1_p0.5                           5.165e-02   254  FAIL
+c1_Sharkfin_h2_p0                             4.565e-02   191  FAIL
+c1_Sharkfin_h2_p0.5                           5.169e-02   254  FAIL
+c1_Sharkfin_h4_p0                             4.570e-02   159  FAIL
+c1_Sharkfin_h4_p0.5                           5.178e-02   254  FAIL
+c1_Spike_h0.25_p0                             4.027e-01     0  FAIL
+c1_Spike_h0.25_p0.5                           0.000e+00     0  PASS
+c1_Spike_h0.5_p0                              4.027e-01     0  FAIL
+c1_Spike_h0.5_p0.5                            4.025e-01   253  FAIL
+c1_Spike_h1_p0                                4.027e-01     0  FAIL
+c1_Spike_h1_p0.5                              3.709e-01   127  FAIL
+c1_Spike_h2_p0                                4.027e-01     0  FAIL
+c1_Spike_h2_p0.5                              3.704e-01    63  FAIL
+c1_Spike_h4_p0                                4.027e-01     0  FAIL
+c1_Spike_h4_p0.5                              3.702e-01    95  FAIL
+c1_Noise_h0.25_p0                             1.851e+00    11  FAIL
+c1_Noise_h0.25_p0.5                           1.851e+00    11  FAIL
+c1_Noise_h0.5_p0                              1.901e+00   182  FAIL
+c1_Noise_h0.5_p0.5                            1.901e+00   182  FAIL
+c1_Noise_h1_p0                                1.961e+00   176  FAIL
+c1_Noise_h1_p0.5                              1.961e+00   176  FAIL
+c1_Noise_h2_p0                                1.894e+00   207  FAIL
+c1_Noise_h2_p0.5                              1.894e+00   207  FAIL
+c1_Noise_h4_p0                                1.917e+00    83  FAIL
+c1_Noise_h4_p0.5                              1.917e+00    83  FAIL
+c1_Cubed_h0.25_p0                             5.586e-02   220  FAIL
+c1_Cubed_h0.25_p0.5                           5.633e-02   220  FAIL
+c1_Cubed_h0.5_p0                              5.586e-02   144  FAIL
+c1_Cubed_h0.5_p0.5                            5.634e-02   142  FAIL
+c1_Cubed_h1_p0                                5.587e-02   199  FAIL
+c1_Cubed_h1_p0.5                              5.634e-02    71  FAIL
+c1_Cubed_h2_p0                                5.586e-02    91  FAIL
+c1_Cubed_h2_p0.5                              5.566e-02    36  FAIL
+c1_Cubed_h4_p0                                5.586e-02    18  FAIL
+c1_Cubed_h4_p0.5                              5.566e-02   145  FAIL
+c1_Two Bumps_h0.25_p0                         1.362e+00     0  FAIL
+c1_Two Bumps_h0.25_p0.5                       1.160e+00    50  FAIL
+c1_Two Bumps_h0.5_p0                          1.362e+00     0  FAIL
+c1_Two Bumps_h0.5_p0.5                        1.362e+00   253  FAIL
+c1_Two Bumps_h1_p0                            1.362e+00     0  FAIL
+c1_Two Bumps_h1_p0.5                          1.358e+00   127  FAIL
+c1_Two Bumps_h2_p0                            1.362e+00     0  FAIL
+c1_Two Bumps_h2_p0.5                          1.358e+00    63  FAIL
+c1_Two Bumps_h4_p0                            1.362e+00     0  FAIL
+c1_Two Bumps_h4_p0.5                          1.358e+00    95  FAIL
+c1_Folded_h0.25_p0                            1.085e-07   238  PASS
+c1_Folded_h0.25_p0.5                          1.463e-07   231  PASS
+c1_Folded_h0.5_p0                             1.600e-07   237  PASS
+c1_Folded_h0.5_p0.5                           2.051e-07   224  PASS
+c1_Folded_h1_p0                               1.687e-07   225  PASS
+c1_Folded_h1_p0.5                             4.259e-07   227  PASS
+c1_Folded_h2_p0                               4.087e-07   160  PASS
+c1_Folded_h2_p0.5                             5.833e-07   224  PASS
+c1_Folded_h4_p0                               6.740e-07   225  PASS
+c1_Folded_h4_p0.5                             1.131e-06   224  PASS
+c1_Asym Tri_h0.25_p0                          1.829e-07   228  PASS
+c1_Asym Tri_h0.25_p0.5                        3.348e-07   186  PASS
+c1_Asym Tri_h0.5_p0                           2.047e-07   224  PASS
+c1_Asym Tri_h0.5_p0.5                         3.514e-07   255  PASS
+c1_Asym Tri_h1_p0                             3.689e-07   160  PASS
+c1_Asym Tri_h1_p0.5                           1.154e-06   162  PASS
+c1_Asym Tri_h2_p0                             1.190e-06   163  PASS
+c1_Asym Tri_h2_p0.5                           1.786e-06   224  PASS
+c1_Asym Tri_h4_p0                             1.586e-06   191  PASS
+c1_Asym Tri_h4_p0.5                           3.715e-06   224  PASS
+c1_Pinch_h0.25_p0                             2.829e-02    85  FAIL
+c1_Pinch_h0.25_p0.5                           2.830e-02    83  FAIL
+c1_Pinch_h0.5_p0                              2.762e-02   212  FAIL
+c1_Pinch_h0.5_p0.5                            2.763e-02   211  FAIL
+c1_Pinch_h1_p0                                2.763e-02   233  FAIL
+c1_Pinch_h1_p0.5                              2.722e-02   148  FAIL
+c1_Pinch_h2_p0                                2.764e-02   180  FAIL
+c1_Pinch_h2_p0.5                              2.723e-02   201  FAIL
+c1_Pinch_h4_p0                                2.769e-02   217  FAIL
+c1_Pinch_h4_p0.5                              2.725e-02   164  FAIL
+c1_PD Sine_h0.25_p0                           1.273e+00   255  FAIL
+c1_PD Sine_h0.25_p0.5                         1.347e+00   212  FAIL
+c1_PD Sine_h0.5_p0                            1.347e+00   147  FAIL
+c1_PD Sine_h0.5_p0.5                          1.347e+00   106  FAIL
+c1_PD Sine_h1_p0                              1.347e+00   181  FAIL
+c1_PD Sine_h1_p0.5                            1.347e+00   200  FAIL
+c1_PD Sine_h2_p0                              1.347e+00   164  FAIL
+c1_PD Sine_h2_p0.5                            1.347e+00   227  FAIL
+c1_PD Sine_h4_p0                              1.347e+00   209  FAIL
+c1_PD Sine_h4_p0.5                            1.347e+00   177  FAIL
+c1_Organ_h0.25_p0                             4.998e-05   132  PASS
+c1_Organ_h0.25_p0.5                           3.862e-05   127  PASS
+c1_Organ_h0.5_p0                              4.998e-05    66  PASS
+c1_Organ_h0.5_p0.5                            4.989e-05   187  PASS
+c1_Organ_h1_p0                                5.001e-05   221  PASS
+c1_Organ_h1_p0.5                              4.963e-05   159  PASS
+c1_Organ_h2_p0                                4.978e-05   112  PASS
+c1_Organ_h2_p0.5                              4.976e-05   207  PASS
+c1_Organ_h4_p0                                5.006e-05   199  PASS
+c1_Organ_h4_p0.5                              4.993e-05   167  PASS
+c1_Sync Saw_h0.25_p0                          1.219e-07   252  PASS
+c1_Sync Saw_h0.25_p0.5                        1.458e-07   231  PASS
+c1_Sync Saw_h0.5_p0                           1.600e-07   237  PASS
+c1_Sync Saw_h0.5_p0.5                         2.046e-07   224  PASS
+c1_Sync Saw_h1_p0                             1.682e-07   225  PASS
+c1_Sync Saw_h1_p0.5                           4.259e-07   227  PASS
+c1_Sync Saw_h2_p0                             4.087e-07   160  PASS
+c1_Sync Saw_h2_p0.5                           5.833e-07   224  PASS
+c1_Sync Saw_h4_p0                             6.736e-07   225  PASS
+c1_Sync Saw_h4_p0.5                           1.131e-06   224  PASS
+c1_Bit Crush_h0.25_p0                         7.410e-08   123  PASS
+c1_Bit Crush_h0.25_p0.5                       7.456e-08   121  PASS
+c1_Bit Crush_h0.5_p0                          7.410e-08    62  PASS
+c1_Bit Crush_h0.5_p0.5                        7.456e-08    61  PASS
+c1_Bit Crush_h1_p0                            7.456e-08   158  PASS
+c1_Bit Crush_h1_p0.5                          7.456e-08    31  PASS
+c1_Bit Crush_h2_p0                            7.456e-08    79  PASS
+c1_Bit Crush_h2_p0.5                          7.456e-08    16  PASS
+c1_Bit Crush_h4_p0                            7.456e-08    40  PASS
+c1_Bit Crush_h4_p0.5                          7.456e-08     8  PASS
+c1_Ring Sine_h0.25_p0                         1.510e-04   252  PASS
+c1_Ring Sine_h0.25_p0.5                       1.511e-04   254  PASS
+c1_Ring Sine_h0.5_p0                          1.511e-04   128  PASS
+c1_Ring Sine_h0.5_p0.5                        1.511e-04   127  PASS
+c1_Ring Sine_h1_p0                            1.511e-04   191  PASS
+c1_Ring Sine_h1_p0.5                          5.870e-05   224  PASS
+c1_Ring Sine_h2_p0                            1.511e-04   159  PASS
+c1_Ring Sine_h2_p0.5                          5.870e-05   112  PASS
+c1_Ring Sine_h4_p0                            1.511e-04   143  PASS
+c1_Ring Sine_h4_p0.5                          6.047e-05   204  PASS
+c2_Wavefold_0                                 9.999e-01   191  FAIL
+c2_Wavefold_1                                 9.997e-01   191  FAIL
+c2_Wavefold_2                                 9.973e-01   233  FAIL
+c2_Hard Sync_0                                6.040e-05    76  PASS
+c2_Hard Sync_1                                6.792e-05   225  PASS
+c2_Hard Sync_2                                6.252e-05   152  PASS
+c2_FM_0                                       1.394e-04   208  PASS
+c2_FM_1                                       1.999e+00   235  FAIL
+c2_FM_2                                       2.000e+00   118  FAIL
+c2_Waveshape_0                                3.741e-03    64  RESIDUAL (Waveshape-Tahn (fastertanh2f, do-not-fix))
+c2_Waveshape_1                                2.350e-02    36  RESIDUAL (Waveshape-Tahn (fastertanh2f, do-not-fix))
+c2_Waveshape_2                                8.328e-03   231  FAIL
+c2_Waveshape_3                                1.082e-01    21  FAIL
+c2_Waveshape_4                                2.050e-05   224  PASS
+c2_Waveshape_5                                2.050e-05   224  PASS
+c2_Waveshape_6                                9.672e-01   128  FAIL
+c2_Waveshape_7                                9.672e-01   128  FAIL
+c2_Bitcrush_0                                 0.000e+00     0  PASS
+c2_Bitcrush_1                                 0.000e+00     0  PASS
+c2_Bitcrush_2                                 0.000e+00     0  PASS
+c2_Bitcrush_3                                 9.155e-05    51  PASS
+c2_Exponent_0                                 7.686e-05   189  PASS
+c2_Exponent_1                                 2.807e-02    21  FAIL
+c2_Exponent_2                                 5.591e-02    73  FAIL
+c2_Exponent_3                                 1.823e-01    74  FAIL
+c2_CZ Reso_0                                  5.687e-05   193  PASS
+c2_CZ Reso_1                                  3.790e-05   193  PASS
+c2_CZ Reso_2                                  7.580e-05   193  PASS
+c2_Bend_0                                     6.040e-05    76  PASS
+c2_Bend_1                                     7.541e-05    35  PASS
+c2_Bend_2                                     8.269e-05    97  PASS
+c2_PWM_0                                      7.580e-05   193  PASS
+c2_PWM_1                                      7.580e-05   193  PASS
+c2_PWM_2                                      7.580e-05   193  PASS
+c2_Asym_0                                     7.580e-05   193  PASS
+c2_Asym_1                                     7.386e-05    69  PASS
+c2_Asym_2                                     7.580e-05   193  PASS
+c2_Formant_0                                  7.580e-05   193  PASS
+c2_Formant_1                                  5.368e-05   225  PASS
+c2_Formant_2                                  3.790e-05   193  PASS
+c2_Spectral Tilt_0                            5.687e-05   193  PASS
+c2_Spectral Tilt_1                            7.580e-05   193  PASS
+c2_Spectral Tilt_2                            3.793e-05   193  PASS
+c2_Ring Mod_0                                 1.338e-04   188  PASS
+c2_Ring Mod_1                                 8.305e-05   172  PASS
+c2_Ring Mod_2                                 8.389e-05   188  PASS
+c2_Additive Shape_0                           7.580e-05   193  PASS
+c2_Additive Shape_1                           6.773e-05   166  PASS
+c2_Additive Shape_2                           7.490e-05    64  PASS
+c2_Math_0                                     7.580e-05   193  PASS
+c3_2src_0_Sum                                 2.917e-05   229  PASS
+c3_2src_0_Multiply                            7.491e-05   191  PASS
+c3_2src_0_Min                                 7.580e-05   193  PASS
+c3_2src_0_Max                                 7.386e-05    69  PASS
+c3_2src_0_AM                                  7.488e-05    65  PASS
+c3_2src_0_Wrap                                1.997e+00   228  FAIL
+c3_2src_1_Sum                                 7.571e-05    66  PASS
+c3_2src_1_Multiply                            5.737e-05    61  PASS
+c3_2src_1_Min                                 7.580e-05   193  PASS
+c3_2src_1_Max                                 7.386e-05    69  PASS
+c3_2src_1_AM                                  2.891e-05   193  PASS
+c3_2src_1_Wrap                                1.987e+00   213  FAIL
+c3_2src_2_Sum                                 7.573e-05    66  PASS
+c3_2src_2_Multiply                            7.580e-05   193  PASS
+c3_2src_2_Min                                 3.896e-05   223  PASS
+c3_2src_2_Max                                 7.580e-05   193  PASS
+c3_2src_2_AM                                  3.906e-05   223  PASS
+c3_2src_2_Wrap                                1.997e+00    69  FAIL
+c3_2src_3_Sum                                 2.146e-07   239  PASS
+c3_2src_3_Multiply                            1.695e-07    75  PASS
+c3_2src_3_Min                                 8.399e-08   225  PASS
+c3_2src_3_Max                                 1.018e-07    18  PASS
+c3_2src_3_AM                                  1.318e-07    79  PASS
+c3_2src_3_Wrap                                1.502e+00   190  FAIL
+c3_2src_inv_Sum                               2.917e-05   229  PASS
+c3_2src_mir_Sum                               7.571e-05   189  PASS
+c3_2src_inv_Multiply                          7.491e-05   191  PASS
+c3_2src_mir_Multiply                          5.737e-05   194  PASS
+c3_2src_inv_Min                               7.580e-05   193  PASS
+c3_2src_mir_Min                               7.580e-05    62  PASS
+c3_2src_inv_Max                               7.386e-05    69  PASS
+c3_2src_mir_Max                               7.386e-05   186  PASS
+c3_2src_inv_AM                                7.488e-05    65  PASS
+c3_2src_mir_AM                                2.891e-05    62  PASS
+c3_2src_inv_Wrap                              1.997e+00   228  FAIL
+c3_2src_mir_Wrap                              1.987e+00    42  FAIL
+c3_3src_Sum                                   6.926e-05    51  PASS
+c3_4src_Sum                                   7.535e-05    61  PASS
+c3_3src_Multiply                              5.663e-05    63  PASS
+c3_4src_Multiply                              5.663e-05    63  PASS
+c3_3src_Min                                   7.580e-05   193  PASS
+c3_4src_Min                                   7.580e-05   193  PASS
+c3_3src_Max                                   7.386e-05    69  PASS
+c3_4src_Max                                   7.378e-05    58  PASS
+c3_3src_AM                                    7.488e-05    65  PASS
+c3_4src_AM                                    7.488e-05    65  PASS
+c3_3src_Wrap                                  1.998e+00   141  FAIL
+c3_4src_Wrap                                  1.998e+00   141  FAIL
+c4_wavefold_bitcrush_wrap_exp                 1.969e+00     0  FAIL
+c4_wavefold_bitcrush4_tahn                    8.094e-01   229  FAIL
+c4_sharkfin_atan_mir                          1.085e-01     1  FAIL
+c4_twobumps_exp05                             1.602e+00     0  FAIL
+c4_scurve_smoothsq_atan                       1.406e-01    53  FAIL
+c4_stairs_tahn                                1.365e+00   191  FAIL
+c4_noise2_wavefold                            9.890e-01    50  FAIL
+c4_bitcrushsrc_wavefold                       9.985e-01   158  FAIL
+c4_spike_pinch_tilt                           6.732e-02   252  FAIL
+c4_wavepkt_fmsine_am_inv                      1.705e+00    81  FAIL
+c4_triangle_exp8_bitcrush2                    5.000e-01     3  RESIDUAL (Bitcrush bits=2 (level-straddle))
+c4_sine_sub_sinsq_ringmod                     1.197e-04    97  PASS
+
+=== category summary ===
+category                      n     max|d|  PASS  RESID  FAIL
+complex                      12  1.969e+00     1      1    10
+multi2-invert                 6  1.997e+00     5      0     1
+multi2-mirror                 6  1.987e+00     5      0     1
+multi2:AM                     4  7.488e-05     4      0     0
+multi2:Max                    4  7.580e-05     4      0     0
+multi2:Min                    4  7.580e-05     4      0     0
+multi2:Multiply               4  7.580e-05     4      0     0
+multi2:Sum                    4  7.573e-05     4      0     0
+multi2:Wrap                   4  1.997e+00     0      0     4
+multi3                        6  1.998e+00     5      0     1
+multi4                        6  1.998e+00     5      0     1
+src:Asym Tri                 10  3.715e-06    10      0     0
+src:Bell                     10  2.102e-06    10      0     0
+src:Bit Crush                10  7.456e-08    10      0     0
+src:Chirp                    10  7.645e-05    10      0     0
+src:Cubed                    10  5.634e-02     0      0    10
+src:FM Sine                  10  2.000e+00     0      0    10
+src:Folded                   10  1.131e-06    10      0     0
+src:Half Sine                10  7.593e-05    10      0     0
+src:Noise                    10  1.961e+00     0      0    10
+src:Organ                    10  5.006e-05    10      0     0
+src:PD Sine                  10  1.347e+00     0      0    10
+src:Parabola                 10  4.174e-06    10      0     0
+src:Pinch                    10  2.830e-02     0      0    10
+src:Pulse                    10  0.000e+00    10      0     0
+src:Ring Sine                10  1.511e-04    10      0     0
+src:S-Curve                  10  1.890e-01     0      0    10
+src:Saw                      10  1.071e-06    10      0     0
+src:Sharkfin                 10  5.178e-02     0      0    10
+src:Sinc                     10  1.633e+00     5      0     5
+src:Sine                     10  7.580e-05    10      0     0
+src:Sine²                    10  1.516e-04    10      0     0
+src:Smooth Sq                10  1.082e-01     0      0    10
+src:Spike                    10  4.027e-01     1      0     9
+src:Square                   10  0.000e+00    10      0     0
+src:Stairs                   10  1.494e+00     0      0    10
+src:Sync Saw                 10  1.131e-06    10      0     0
+src:Trapezoid                10  2.217e-06    10      0     0
+src:Triangle                 10  2.217e-06    10      0     0
+src:Two Bumps                10  1.362e+00     0      0    10
+src:Wave Pkt                 10  1.988e-01     0      0    10
+warp:Additive Shape           3  7.580e-05     3      0     0
+warp:Asym                     3  7.580e-05     3      0     0
+warp:Bend                     3  8.269e-05     3      0     0
+warp:Bitcrush                 4  9.155e-05     4      0     0
+warp:CZ Reso                  3  7.580e-05     3      0     0
+warp:Exponent                 4  1.823e-01     1      0     3
+warp:FM                       3  2.000e+00     1      0     2
+warp:Formant                  3  7.580e-05     3      0     0
+warp:Hard Sync                3  6.792e-05     3      0     0
+warp:Math                     1  7.580e-05     1      0     0
+warp:PWM                      3  7.580e-05     3      0     0
+warp:Ring Mod                 3  1.338e-04     3      0     0
+warp:Spectral Tilt            3  7.580e-05     3      0     0
+warp:Wavefold                 3  9.999e-01     0      0     3
+warp:Waveshape                8  9.672e-01     2      2     4
+
+TOTAL  410                 253      3   154

@@ -36,7 +36,8 @@ WASMSRC_C := $(PROJECT_ROOT)/header.c \
              $(PROJECT_ROOT)/../../../websim/dsp/waves-e.c \
              $(PROJECT_ROOT)/../../../websim/dsp/waves-f.c \
              $(PROJECT_ROOT)/../common/compress/miniz_tinfl.c
-WASMSRC_CXX := $(PROJECT_ROOT)/wasm.cc $(PROJECT_ROOT)/chain.cc
+WASMSRC_CXX := $(PROJECT_ROOT)/wasm.cc $(PROJECT_ROOT)/chain.cc \
+               $(PROJECT_ROOT)/wavimport.cc
 
 ##############################################################################
 # Include Paths
