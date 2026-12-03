@@ -1598,3 +1598,120 @@ early exit when the fit is already at the mechanism floor.
   CLI (recipe + metrics bit-identical; `source` is null as in the old wasm).
 - svelte-check 0 err / 3 pre-existing warn; wte-wire/mirror/3-way formally
   untouched (no wire, no renderer changes).
+
+## 18. Warp-scan base-row cache: stop re-rendering the frozen recipe (2026-12-04)
+
+### 18.1 What was slow and the fix
+
+After §17 the per-frame wall time is dominated by SEARCH STRUCTURE, not
+render cost. The single biggest structural waste was in `optimize_warp`
+(the warp SCREEN and REFINE passes): every grid point of a warp-parameter
+coordinate-ascent re-rendered the WHOLE recipe (up to 8 sources + their
+warp chains + up to 8 out warps, ~200 µs on a fat frame) although only ONE
+warp's params change between grid points.
+
+Fix (bit-identical by construction): precompute the frozen part ONCE per
+`optimize_warp` call and per grid point re-evaluate only the tested warp +
+the cheap pointwise tail. The tested warp is always the LAST of its chain
+(`add_warps` appends) and always enabled — both call sites verified.
+
+- **Out scan** — `base = render_pre_out(snapped_cfg, skip 1)` (already in
+  the code base, used by the additive LSQ): the exact pre-warp line of the
+  tested (last) out warp, unclipped, in final (mirror-reversed) order. Per
+  eval: `warp(t, base) + clip` (or the additive fast expression, §18.2).
+- **Per-source scan** — `source_rows(snapped_cfg, tested warp disabled)`:
+  each enabled source's final contribution row (shape → g/b → its full
+  frozen warp chain), in enabled-slot order — the exact rows `render` feeds
+  to `combine_sources` (per-(source, point) computation is pure, so the
+  source-major build yields the same f64 values as `render`'s point-major
+  loop). Per eval: the tested source's warp + `combine_sources` + invert +
+  the frozen out warps + clip + mirror — `render`'s tail verbatim.
+- The tested warp's params are snapped with `snap_warp_param` per eval —
+  exactly what `snapped()` does inside the old per-eval full render (the
+  probes use off-grid mid points; snapping is applied the same way).
+- `WTEFIT_WARPCACHE=0` disables the cache and restores the old full-render
+  evaluator (calibration / A-B; read once, no hot-path env allocs).
+
+New code: `mech.rs` `source_rows` / `src_eval` / `out_eval` +
+`frozen_out_add_parts`; `fit.rs` `Cwe` + the reworked `obj` closure (which
+must take `c: &RenderCfg` as a PARAM — a capture of `cfg` would clash with
+the scan closures' `&mut` borrow, E0502).
+
+### 18.2 The additive-fast-path trap (first version was SLOWER)
+
+First version routed every warp application in the cached tail through the
+generic `warp()`. On frame 04 (out stack: 4 additive + 4 Bitcrush) that
+meant the frozen additive warps re-computed their harmonic part per POINT:
+Ultra = 15 libm `sin`s × 256 points ≈ 350 µs/eval — 1.5–2× more expensive
+than the full fast-path render it replaced (clean T=1: 57.9 s cache-ON vs
+47.0 s cache-OFF — measured regression, bit-identical but slower).
+
+Fix: the cached evaluators must go through `render`'s own fast path:
+
+- frozen additive OUT warps in the per-source tail: `AddParts` buffers
+  filled ONCE per `optimize_warp` call by the SAME `fill_add_part`
+  (oi ascending, fresh pool — `render` fills out warps first too, so slot
+  assignment and every buffer value are bit-identical), applied per point
+  via the SAME `apply_add_part(w, adds[slot][i], o)` call;
+- an ADDITIVE tested warp in the out scan: the harmonic part is refilled
+  per eval with the scanned amplitudes (same `k`-outer/`i`-inner
+  accumulation) and applied with the exact `apply_add_part` expression —
+  the amplitudes are precisely what the scan varies, so the buffer must be
+  per-eval; the 15 `sin`s are what the cache exists to avoid;
+- `WTEFIT_ADDFAST=0` is honored: the cached path falls back to `warp()`
+  exactly as `render` does, so both calibration switches compose.
+
+Per-eval cost after the fix: ~1–2 µs (additive: block-FMA refill +
+`apply_add_part`; non-additive: one `warp()` + clip).
+
+### 18.3 Timings
+
+Spot frames, clean (no contention), T=1:
+- 04: 47.5 s (cache off) → 34.2 s (cache on) = ×1.39;
+- the warp stage itself (FitTiming `warps` bucket, 04): 9708 → 1399 ms =
+  ×6.9; the Design-C rival's polish (which runs `add_warps`) fell
+  5111 → 883 ms = ×5.8.
+- What the bucket split shows (04, T=1): the warp stage was only ~21% of
+  the frame — `rank` (26.4 s, the 30-type skeleton scan) and
+  `cosrival_skel` (14.3 s, the Design-C rival's greedy skeleton) are the
+  giants, and both are already type-parallel (§17), so they only shrink
+  with `WTEFIT_THREADS`, not with this cache.
+
+Full corpus (64 frames, same contention setup as the §17 baselines:
+T=1 → 8 fits in flight; T=4 → 2 fits × 4 threads), per-frame wall time
+(JSON `ms`, incl. ~100 ms process startup):
+
+| | median | mean | worst | corpus total |
+|---|---|---|---|---|
+| T=1, cache OFF (par_seq) | 79.9 s | 80.4 s | 136.9 s (22) | 85.8 min |
+| **T=1, cache ON (cw_seq)** | **44.2 s** | 45.6 s | 80.3 s (34) | 48.6 min |
+| T=4, cache OFF (par4) | 19.1 s | 19.4 s | 33.8 s (32) | 20.7 min |
+| **T=4, cache ON (cw_par4)** | **11.2 s** | 11.3 s | 19.3 s (32) | 12.1 min |
+
+**All 64 frames are faster in BOTH comparisons** (no regressions): T=1
+median ×1.81 (max ×2.34 frame 54, min ×1.31); T=4 median ×1.70 (max
+×2.34 frame 14, min ×1.21). Spot frames T=4: 00 (k=2, quiet): 6.1 →
+**4.0 s**; 07 (k=8, the pain): 30.5 → **16.6 s**; 04 (7-voice heavy):
+31.6 → **17.8 s**. mean rmsErr = 0.0780 in all four runs.
+
+Cumulative vs the pre-§17 in-browser wasm fitter: a heavy frame was
+≈3 min in the browser; it is now ≈17 s through the service (×~10).
+
+Follow-up lever measured but NOT taken: `rank` (26 s of a heavy T=1
+frame) re-renders each (type, h, φ) single-source row in EVERY skeleton
+slot although the row itself is slot-invariant (only the residual
+changes) — a cross-slot row cache or LUT-rotation φ scan could cut it
+~2×, at the cost of a new structural project with its own corpus gate
+(the φ16 calibration, §13/B2, makes any φ-grid change forbidden without
+a full corpus re-gate). Deferred.
+
+### 18.4 Gates
+
+- **corpus 64 bit-identity: cache OFF ≡ cache ON — T=1: 64/64
+  `par_seq` ≡ `cw_seq`; T=4: 64/64 `par4` ≡ `cw_par4`** (JSON minus
+  `ms`); mean rmsErr 0.0780 in all four runs.
+- Spot A/B (WTEFIT_WARPCACHE=0 vs =1, T=1): 00/04/07 bit-identical
+  (final code, incl. the fast-path fix).
+- cargo 17/17 (the `run_sync ≡ run` regression still green).
+- WTEFIT_ADDFAST=0 composes with the cache (both calibration switches
+  fall back to the generic `warp()` path, as `render` does).

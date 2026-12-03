@@ -746,8 +746,8 @@
 
 		<!-- Fit control: the NATIVE sidecar (wtefit-server, HTTP — see the
 		     <script module> block above) does the fit on the host CPU with
-		     a 4-thread pool; typical wall time ≈6–35 s (corpus 64:
-		     median 19 s, quiet frames ~6 s, 5-8-voice frames ~32 s).
+		     a 4-thread pool; typical wall time ≈4–20 s (corpus 64:
+		     median 11 s, quiet frames ~4 s, 5-8-voice frames ~18 s).
 		     Disabled until a .wav is
 		     loaded (fitBytes) or while a fit is in flight; the badge shows
 		     the elapsed seconds (100 ms interval). -->
@@ -757,7 +757,7 @@
 				class="btn btn-primary btn-xs"
 				disabled={!fitBytes || fitting}
 				onclick={() => void runFit()}
-				title="Fit the loaded .wav into a WaveConfig recipe (native Rust fitter over HTTP, ≈6–35 s — quiet frames ~6 s, 5-8-voice frames ~32 s; result is tab-local only)"
+				title="Fit the loaded .wav into a WaveConfig recipe (native Rust fitter over HTTP, ≈4–20 s — quiet frames ~4 s, 5-8-voice frames ~18 s; result is tab-local only)"
 			>
 				Fit
 			</button>

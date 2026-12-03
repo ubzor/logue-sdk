@@ -748,6 +748,196 @@ pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usiz
 }
 
 // ---------------------------------------------------------------------------
+// Cached warp-scan evaluators (optimize_warp, REPORT §18)
+// ---------------------------------------------------------------------------
+// A warp scan re-renders the WHOLE recipe (8 sources + all warps) at every
+// grid point although only ONE warp's params change. These three functions
+// precompute the frozen part once and re-evaluate only the tested warp +
+// the cheap pointwise tail per point — bit-identical to `render` of the cfg
+// with the tested warp at `p` (same per-point ops, same order; additive
+// warps go through the general `warp()`, the bit-exact reference of the
+// fast path). The tested warp is always the LAST of its chain (add_warps
+// appends).
+
+/// Per-source final contribution rows — each enabled source after its
+/// shape, g/b and full per-source warp chain, in enabled-slot order (the
+/// exact rows `render` feeds to `combine_sources`). Bit-identical to the
+/// per-source part of `render`: the per-(source, point) computation is pure
+/// in (source, i) — `t` depends only on `i` — so a source-major loop yields
+/// the same f64 values as `render`'s point-major loop.
+pub fn source_rows(cfg: &RenderCfg, points: usize, frame: u32, rows: &mut Vec<Vec<f64>>) -> usize {
+    let den = (points - 1).max(1) as f64;
+    rows.clear();
+    let mut nv = 0usize;
+    for s in 0..8 {
+        let src = &cfg.src[s];
+        if !src.enabled {
+            continue;
+        }
+        let mut row = vec![0.0f64; points];
+        for i in 0..points {
+            let t = i as f64 / den;
+            let mut v = shape(src.type_idx, t, src.h, src.p, frame);
+            v = v * src.g + src.b;
+            for wi in 0..src.nwarps as usize {
+                let w = &src.warps[wi];
+                if !w.enabled {
+                    continue;
+                }
+                v = warp(w.type_idx, &w.p, t, v);
+            }
+            row[i] = v;
+        }
+        rows.push(row);
+        nv += 1;
+    }
+    nv
+}
+
+/// Frozen additive OUT-warp parts — the `fill_add_part` buffers for the
+/// cfg's enabled additive out warps, filled in the SAME order as `render`
+/// (oi ascending, fresh pool — out warps fill first there too, so the slot
+/// assignment and every buffer value are bit-identical to `render`'s).
+/// `None` when the fast path is disabled (then `render` uses `warp()` for
+/// everything and so do the cached evaluators).
+#[derive(Clone)]
+pub struct AddParts {
+    pub adds: [[f64; EDITOR_POINTS]; ADD_FAST_CAP],
+    pub out_slot: [Option<usize>; 8],
+}
+
+/// Fill [`AddParts`] for `cfg`'s enabled additive out warps. Returns `None`
+/// when `render`'s fast path is off (`WTEFIT_ADDFAST=0` / points ≠ 256).
+pub fn frozen_out_add_parts(cfg: &RenderCfg) -> Option<AddParts> {
+    if !add_fast_enabled() {
+        return None;
+    }
+    let mut parts = AddParts {
+        adds: [[0.0; EDITOR_POINTS]; ADD_FAST_CAP],
+        out_slot: [None; 8],
+    };
+    let mut taken = [false; ADD_FAST_CAP];
+    for oi in 0..cfg.nout as usize {
+        let w = &cfg.out[oi];
+        if w.enabled && add_block(w.type_idx).is_some() {
+            parts.out_slot[oi] = fill_add_part(w, &mut parts.adds, &mut taken);
+        }
+    }
+    Some(parts)
+}
+
+/// Full-row reconstruction for a PER-SOURCE warp scan. `rows` = frozen
+/// per-source rows from [`source_rows`] computed with the tested warp
+/// DISABLED (so `rows[sl]` is source s's pre-warp line); the tested warp
+/// (the last of s's chain) is applied here per point, then combine +
+/// invert + the existing out warps + clip + mirror — `render`'s tail
+/// verbatim, including the additive fast path for the FROZEN out warps
+/// (`parts`, precomputed once — the tested source warp is never additive,
+/// the fitter's per-source candidates are Wavefold/Asym/Waveshape) — so
+/// the result is bit-identical to `render` of the cfg with the tested warp
+/// enabled at `p` (`cfg` carries the frozen combine / invert / mirror / out
+/// warps, already snapped).
+pub fn src_eval(
+    cfg: &RenderCfg,
+    rows: &[Vec<f64>],
+    sl: usize,
+    ty: u8,
+    p: &[f64; 16],
+    parts: Option<&AddParts>,
+    out: &mut [f64],
+) {
+    let points = out.len();
+    let den = (points - 1).max(1) as f64;
+    for i in 0..points {
+        let t = i as f64 / den;
+        let mut vals = [0.0f64; 8];
+        let mut nv = 0usize;
+        for (ri, r) in rows.iter().enumerate() {
+            vals[nv] = if ri == sl {
+                warp(ty, p, t, r[i])
+            } else {
+                r[i]
+            };
+            nv += 1;
+        }
+        let mut o = combine_sources(&vals, nv, cfg.combine);
+        if cfg.invert {
+            o = -o;
+        }
+        for oi in 0..cfg.nout as usize {
+            let w = &cfg.out[oi];
+            if !w.enabled {
+                continue;
+            }
+            if let Some(pp) = parts {
+                if let Some(slot) = pp.out_slot[oi] {
+                    o = apply_add_part(w, pp.adds[slot][i], o);
+                    continue;
+                }
+            }
+            o = warp(w.type_idx, &w.p, t, o);
+        }
+        out[i] = clampf(o, -1.0, 1.0);
+    }
+    if cfg.mirror {
+        out[..points].reverse();
+    }
+}
+
+/// Full-row reconstruction for an OUT warp scan. `base` =
+/// `render_pre_out(cfg, 1)` — the exact pre-warp line for the tested (last)
+/// out warp, unclipped, already in FINAL (mirror-reversed) order. The
+/// tested warp is applied per point with the corresponding natural point's
+/// `t`, then clipped — `render`'s tail for the last out warp — so the
+/// result is bit-identical to `render` of the cfg with the tested warp at
+/// `p`. An ADDITIVE tested warp goes through `render`'s own fast-path
+/// expression: the harmonic part is refilled per eval with the scanned
+/// amplitudes (same `fill_add_part` accumulation order) and applied via
+/// the exact `apply_add_part` form — 15 libm `sin`s per point is precisely
+/// what the cache exists to avoid.
+pub fn out_eval(base: &[f64], mirror: bool, ty: u8, p: &[f64; 16], out: &mut [f64]) {
+    let points = out.len();
+    let den = (points - 1).max(1) as f64;
+    let fast = add_fast_enabled() && points == EDITOR_POINTS;
+    let wtest = RWarp { type_idx: ty, enabled: true, p: *p };
+    let part = if fast {
+        match add_block(ty) {
+            Some((base_col, block, _)) => {
+                // Refill the harmonic part with the scanned amplitudes (only
+                // k<block enter the buffer — exactly `fill_add_part`).
+                let mut a = [0.0f64; EDITOR_POINTS];
+                for i in 0..EDITOR_POINTS {
+                    a[i] = 0.0;
+                }
+                let tab = add_sin();
+                for k in 0..block {
+                    let row = &tab[base_col + k];
+                    let amp = p[k];
+                    for i in 0..EDITOR_POINTS {
+                        a[i] += amp * row[i];
+                    }
+                }
+                Some(a)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    for j in 0..points {
+        let i = if mirror { points - 1 - j } else { j };
+        let o = match part {
+            Some(ref a) => apply_add_part(&wtest, a[i], base[j]),
+            None => {
+                let t = i as f64 / den;
+                warp(ty, p, t, base[j])
+            }
+        };
+        out[j] = clampf(o, -1.0, 1.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Metrics (computed in the NATURAL space of the source wav)
 // ---------------------------------------------------------------------------
 

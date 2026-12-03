@@ -2489,6 +2489,33 @@ fn default_params(ty: u8) -> [f64; 16] {
     p
 }
 
+/// Cached-warp-scan state (REPORT §18). Built ONCE per optimize_warp call;
+/// `None` when `WTEFIT_WARPCACHE=0` (the pre-§18 full-render path).
+enum Cwe {
+    /// Out-warp scan: `base` = `render_pre_out(snapped_cfg, skip 1)` — the
+    /// exact pre-warp line of the tested (last, enabled) out warp, unclipped,
+    /// in final (mirror-reversed) order.
+    Out { base: Vec<f64>, mirror: bool },
+    /// Per-source warp scan: `cfg` = snapped cfg with the tested (last of
+    /// s's chain, enabled) warp DISABLED; `rows` = the frozen per-source
+    /// contribution rows; `sl` = the tested source's row index; `parts` =
+    /// the frozen additive OUT warps' fast-path buffers (None when the
+    /// fast path is off).
+    Src {
+        cfg: RenderCfg,
+        rows: Vec<Vec<f64>>,
+        sl: usize,
+        parts: Option<AddParts>,
+    },
+}
+
+/// `WTEFIT_WARPCACHE=0` disables the cached warp-scan evaluators (calibration
+/// / bit-identity A-B against the pre-§18 full-render path). Read ONCE.
+fn warp_cache_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("WTEFIT_WARPCACHE").ok().as_deref() != Some("0"))
+}
+
 /// Coordinate-ascent optimize one warp (in place). Returns the final RMS.
 /// `ctx` used for the Additive Shape LSQ; `where` locates the warp.
 /// `refine=false` is the SCREEN pass (coarse grid, no refinement windows —
@@ -2505,9 +2532,60 @@ fn optimize_warp(
 ) -> f64 {
     let ty = where_.warp(cfg).type_idx;
     let mut row = vec![0.0f64; EDITOR_POINTS];
+
+    // Cached evaluator (REPORT §18): a warp scan re-renders the WHOLE recipe
+    // at every grid point although only the tested warp's params change —
+    // the dominant warp-screen cost. Everything frozen is precomputed ONCE
+    // (bit-identical to the old per-eval full render of the snapped cfg):
+    //   Out — base = render_pre_out(snapped, 1): the exact pre-warp line of
+    //         the tested (last) out warp; per eval: warp + clip only.
+    //   Source(s) — source_rows(snapped with the tested (last of s's chain)
+    //         warp disabled): the frozen per-source rows, rows[sl] = s's
+    //         pre-warp line; per eval: that warp + combine + tail only.
+    // Per eval the tested warp's params are snapped exactly like the full
+    // render's `snapped()` does (probes use off-grid mid points).
+    let cwe: Option<Cwe> = if warp_cache_enabled() {
+        Some(match where_ {
+            WarpPos::Out(_) => {
+                let sc = cfg.snapped();
+                let mut base = vec![0.0f64; EDITOR_POINTS];
+                render_pre_out(&sc, EDITOR_POINTS, 0, 1, &mut base);
+                Cwe::Out { base, mirror: cfg.mirror }
+            }
+            WarpPos::Source(s, _) => {
+                let mut sc = cfg.snapped();
+                where_.warp_mut(&mut sc).enabled = false;
+                let mut rows = Vec::new();
+                source_rows(&sc, EDITOR_POINTS, 0, &mut rows);
+                let sl = (0..s).filter(|&k| cfg.src[k].enabled).count();
+                let parts = frozen_out_add_parts(&sc);
+                Cwe::Src { cfg: sc, rows, sl, parts }
+            }
+        })
+    } else {
+        None
+    };
+    let meta0 = WARP_META[ty as usize];
+    // `c` is a PARAM, not a capture — the scan closures below hold `&mut *cfg`
+    // and obj() must not keep a long-lived borrow of it.
     let mut obj = |c: &RenderCfg| {
-        let cc = c.snapped();
-        render(&cc, EDITOR_POINTS, 0, &mut row);
+        let mut sp = where_.warp(c).p;
+        for k in 0..meta0.params.len() {
+            sp[k] = snap_warp_param(ty as usize, k, sp[k]);
+        }
+        match &cwe {
+            Some(Cwe::Out { base, mirror }) => out_eval(base, *mirror, ty, &sp, &mut row),
+            Some(Cwe::Src { cfg: sc, rows, sl, parts }) => {
+                src_eval(sc, rows, *sl, ty, &sp, parts.as_ref(), &mut row)
+            }
+            None => {
+                // WTEFIT_WARPCACHE=0 — the pre-§18 path: full render of the
+                // snapped cfg (snapped() quantizes the tested warp's params
+                // identically to the `sp` above).
+                let cc = c.snapped();
+                render(&cc, EDITOR_POINTS, 0, &mut row);
+            }
+        }
         rms_err(target, &row)
     };
 
