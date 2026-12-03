@@ -437,7 +437,7 @@ pub fn swap_diagnosis(
 
     let cphi = budget.coarse_phi();
     let mut rows: Vec<(usize, String, f64, f64, f64)> = Vec::new();
-    for s in 0..4usize {
+    for s in 0..8usize {
         if !cfg.src[s].enabled {
             continue;
         }
@@ -671,14 +671,18 @@ pub fn cos_rival_diagnosis(
 pub fn wave_config_from_render(cfg: &RenderCfg, name: &str) -> WaveConfig {
     // v3 wire invariant: emit the PACKED layout (enabled sources in slots
     // 0..k-1). prune_sources may leave a gap; `packed()` normalizes without
-    // changing the rendered frame.
+    // changing the rendered frame. Stage 2: the output is the VARIABLE
+    // length k (1..8) — only the enabled sources; the frontend's
+    // normalize/validator accepts both this and legacy 4-slot-with-disabled
+    // files (which it packs the same way).
     let cfg = cfg.packed();
+    let k = cfg.enabled_sources().len();
     let mut id = 0usize;
     let mut next_id = || {
         id += 1;
         format!("w{id}")
     };
-    let sources: Vec<SourceConfig> = (0..4)
+    let sources: Vec<SourceConfig> = (0..k)
         .map(|s| {
             let r = &cfg.src[s];
             SourceConfig {
@@ -691,7 +695,7 @@ pub fn wave_config_from_render(cfg: &RenderCfg, name: &str) -> WaveConfig {
             }
         })
         .collect();
-    let per_source: Vec<Vec<WarpItem>> = (0..4)
+    let per_source: Vec<Vec<WarpItem>> = (0..k)
         .map(|s| {
             let r = &cfg.src[s];
             (0..r.nwarps as usize)
@@ -980,7 +984,27 @@ fn fit_one(
         let rms_prev0 = rms_err(target, &[0.0f64; EDITOR_POINTS]);
         let mut rms_prev = rms_prev0;
 
-        for slot in 0..4 {
+        // Stage 2 (REPORT §16): the skeleton may grow to EIGHT voices.
+        // Voices 5..8 are worth their cost (wire bits + CMA dimension) only
+        // when the 4-voice skeleton still leaves a MEANINGFUL residual —
+        // a 5th voice improving a ≤0.03-residual frame by ≥1e-3 chases
+        // quantization/noise floor (the stage-0 minimal-voices principle).
+        // WTEFIT_MAX_VOICES (default 8; 4 = stage-1 behaviour),
+        // WTEFIT_SKELETON_GATE (default 0.03).
+        let max_voices = std::env::var("WTEFIT_MAX_VOICES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8usize)
+            .clamp(1, 8);
+        let skel_gate = std::env::var("WTEFIT_SKELETON_GATE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.03f64);
+        for slot in 0..max_voices {
+            // Voices 5..8: only enter while the residual is still meaningful.
+            if slot >= 4 && rms_prev <= skel_gate {
+                break;
+            }
             timing.begin();
             let mut render_prev = vec![0.0f64; EDITOR_POINTS];
             render(&cfg, EDITOR_POINTS, 0, &mut render_prev);
@@ -1350,7 +1374,7 @@ fn prune_sources(cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) -> (RenderCfg, 
         if cfg.src.iter().filter(|s| s.enabled).count() <= 1 {
             break;
         }
-        for s in 0..4usize {
+        for s in 0..8usize {
             if !cfg.src[s].enabled {
                 continue;
             }
@@ -1397,7 +1421,7 @@ fn prune_warps(cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) -> (RenderCfg, f6
             }
         }
         if !changed {
-            for s in 0..4usize {
+            for s in 0..8usize {
                 if !cfg.src[s].enabled || cfg.src[s].nwarps == 0 {
                     continue;
                 }
@@ -1451,7 +1475,12 @@ fn beam_skeletons(
     target: &[f64; EDITOR_POINTS],
 ) -> Vec<(f64, RenderCfg)> {
     let mut cfgs: Vec<RenderCfg> = vec![base.clone()];
-    for (slot, tops) in slot_tops.iter().enumerate() {
+    // Stage 2: with up to 8 slots the top-2 product would explode (2^8).
+    // The FIRST min(k,4) slots carry the structural weight (they were
+    // ranked against the largest residual), so only they get the top-2
+    // expansion (product ≤ 16); slots 5..8 keep their greedy top-1.
+    let beam_slots = slot_tops.len().min(4);
+    for (slot, tops) in slot_tops.iter().take(beam_slots).enumerate() {
         let n2 = tops.len().min(2);
         let mut next: Vec<RenderCfg> = Vec::with_capacity(cfgs.len() * n2);
         for c in &cfgs {
@@ -2465,7 +2494,7 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
     // Same two-pass scheme as the output loop (screen all, refine top-N).
     loop {
         let mut survivors: Vec<(RenderCfg, f64, WarpPos)> = Vec::new();
-        for s in 0..4 {
+        for s in 0..8 {
             if !cfg.src[s].enabled {
                 continue;
             }
@@ -2537,7 +2566,7 @@ impl VarSpace {
             lo.push(l);
             hi.push(h);
         };
-        for s in 0..4 {
+        for s in 0..8 {
             let r = &cfg.src[s];
             if !r.enabled {
                 continue;
@@ -2570,7 +2599,7 @@ impl VarSpace {
         for i in 0..cfg.nout as usize {
             warp_vars(cfg, 0, i, &mut vars, &mut lo, &mut hi);
         }
-        for s in 0..4 {
+        for s in 0..8 {
             for i in 0..cfg.src[s].nwarps as usize {
                 warp_vars(cfg, s + 1, i, &mut vars, &mut lo, &mut hi);
             }
@@ -2622,7 +2651,7 @@ fn norm_cfg(space: &VarSpace, c: &RenderCfg) -> Vec<f64> {
         v.push(clampf((x - lo) / (hi - lo), 0.0, 1.0));
         *i += 1;
     };
-    for s in 0..4 {
+    for s in 0..8 {
         let r = &c.src[s];
         if !r.enabled {
             continue;
@@ -2651,7 +2680,7 @@ fn norm_cfg(space: &VarSpace, c: &RenderCfg) -> Vec<f64> {
     for i in 0..c.nout as usize {
         warp_vals(&c.out[i]);
     }
-    for s in 0..4 {
+    for s in 0..8 {
         for i in 0..c.src[s].nwarps as usize {
             warp_vals(&c.src[s].warps[i]);
         }
@@ -2745,7 +2774,7 @@ fn cmaes_polish(
             c.out = cfg.out;
             c.nout = cfg.nout;
             c.combine = cfg.combine;
-            for s in 0..4 {
+            for s in 0..8 {
                 c.src[s].warps = cfg.src[s].warps;
                 c.src[s].nwarps = cfg.src[s].nwarps;
             }
@@ -2850,7 +2879,7 @@ mod tests {
         assert_eq!(u.len(), space.vars.len());
         assert!(u.iter().all(|x| (0.0..=1.0).contains(x)));
         let c2 = space.apply(&c, &u);
-        for s in 0..4 {
+        for s in 0..8 {
             assert_eq!(c2.src[s].enabled, c.src[s].enabled);
             assert_eq!(c2.src[s].type_idx, c.src[s].type_idx);
             assert_eq!(c2.src[s].nwarps, c.src[s].nwarps);
@@ -2869,7 +2898,7 @@ mod tests {
                 assert!((c2.out[i].p[k] - c.out[i].p[k]).abs() < 1e-12, "out[{i}].p[{k}]");
             }
         }
-        for s in 0..4 {
+        for s in 0..8 {
             for i in 0..8 {
                 for k in 0..9 {
                     assert!((c2.src[s].warps[i].p[k] - c.src[s].warps[i].p[k]).abs() < 1e-12, "s{s}w{i}.p[{k}]");

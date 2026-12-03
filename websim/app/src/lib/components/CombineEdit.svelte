@@ -1,5 +1,5 @@
-<!-- CombineEdit — settings for how the active wave's up-to-four sources are
-     merged into one signal. Rendered as the 5th column of the source row.
+<!-- CombineEdit — settings for how the active wave's 1..8 voices are
+     merged into one signal. Rendered as the last cell of the source grid.
      Contains:
        - a combine-type select (6 methods)
        - two boolean modifiers: Invert / Mirror

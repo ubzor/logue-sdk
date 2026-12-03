@@ -253,9 +253,10 @@ pub struct RSource {
 
 /// Render-ready configuration (mirror of the WTEWaveDoc C++ struct: same
 /// positional params, same stack caps — per-source 8 / output 8).
+/// Stage 2: EIGHT source slots (wire v3's packed count is 0..8).
 #[derive(Clone)]
 pub struct RenderCfg {
-    pub src: [RSource; 4],
+    pub src: [RSource; 8],
     pub combine: u8,
     pub invert: bool,
     pub mirror: bool,
@@ -278,7 +279,7 @@ impl RenderCfg {
             nwarps: 0,
         };
         RenderCfg {
-            src: [src; 4],
+            src: [src; 8],
             combine: 0,
             invert: false,
             mirror: false,
@@ -288,7 +289,7 @@ impl RenderCfg {
     }
 
     pub fn enabled_sources(&self) -> Vec<usize> {
-        (0..4).filter(|&s| self.src[s].enabled).collect()
+        (0..8).filter(|&s| self.src[s].enabled).collect()
     }
 
     /// v3 wire invariant: enabled sources occupy slots 0..k-1 (packed).
@@ -300,7 +301,7 @@ impl RenderCfg {
     pub fn packed(&self) -> RenderCfg {
         let mut out = RenderCfg::empty();
         let mut k = 0;
-        for s in 0..4 {
+        for s in 0..8 {
             if self.src[s].enabled {
                 out.src[k] = self.src[s];
                 k += 1;
@@ -315,11 +316,17 @@ impl RenderCfg {
     }
 
     /// Fill the source slots from a WaveConfig. Returns an error on unknown
-    /// type/enum names.
+    /// type/enum names. Stage 2: 1..=8 sources (the fitter's output is
+    /// packed; legacy 4-slot files with disabled tails are accepted — the
+    /// slots map positionally, and `packed()` normalizes the output).
     pub fn from_wave(w: &WaveConfig) -> Result<Self, String> {
         let mut cfg = RenderCfg::empty();
-        if w.sources.len() != SOURCES_PER_WAVE {
-            return Err(format!("expected {} sources, got {}", SOURCES_PER_WAVE, w.sources.len()));
+        if w.sources.len() < 1 || w.sources.len() > SOURCES_PER_WAVE {
+            return Err(format!(
+                "expected 1..{} sources, got {}",
+                SOURCES_PER_WAVE,
+                w.sources.len()
+            ));
         }
         for (s, sc) in w.sources.iter().enumerate() {
             let Some(t) = source_type_idx(&sc.type_name) else {
@@ -367,7 +374,7 @@ impl RenderCfg {
     /// Snap every parameter to the wire grids (the "quantized config").
     pub fn snapped(&self) -> RenderCfg {
         let mut c = self.clone();
-        for s in 0..4 {
+        for s in 0..8 {
             let r = &mut c.src[s];
             if !r.enabled {
                 continue;
@@ -386,7 +393,7 @@ impl RenderCfg {
         for w in &mut c.out[..c.nout as usize] {
             snap_warp(w);
         }
-        for s in 0..4 {
+        for s in 0..8 {
             for w in &mut c.src[s].warps[..c.src[s].nwarps as usize] {
                 snap_warp(w);
             }
@@ -595,7 +602,7 @@ pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
         [[0.0; EDITOR_POINTS]; ADD_FAST_CAP];
     let mut taken = [false; ADD_FAST_CAP];
     let mut out_slot: [Option<usize>; 8] = [None; 8];
-    let mut src_slot: [[Option<usize>; 8]; 4] = [[None; 8]; 4];
+    let mut src_slot: [[Option<usize>; 8]; 8] = [[None; 8]; 8];
     if fast {
         for oi in 0..cfg.nout as usize {
             let w = &cfg.out[oi];
@@ -603,7 +610,7 @@ pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
                 out_slot[oi] = fill_add_part(w, &mut adds, &mut taken);
             }
         }
-        for s in 0..4 {
+        for s in 0..8 {
             let src = &cfg.src[s];
             if !src.enabled {
                 continue;
@@ -618,9 +625,9 @@ pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
     }
     for i in 0..points {
         let t = i as f64 / den;
-        let mut vals = [0.0f64; 4];
+        let mut vals = [0.0f64; 8];
         let mut nv = 0usize;
-        for s in 0..4 {
+        for s in 0..8 {
             let src = &cfg.src[s];
             if !src.enabled {
                 continue;
@@ -674,7 +681,7 @@ pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usiz
         [[0.0; EDITOR_POINTS]; ADD_FAST_CAP];
     let mut taken = [false; ADD_FAST_CAP];
     let mut out_slot: [Option<usize>; 8] = [None; 8];
-    let mut src_slot: [[Option<usize>; 8]; 4] = [[None; 8]; 4];
+    let mut src_slot: [[Option<usize>; 8]; 8] = [[None; 8]; 8];
     if fast {
         for oi in 0..no {
             let w = &cfg.out[oi];
@@ -682,7 +689,7 @@ pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usiz
                 out_slot[oi] = fill_add_part(w, &mut adds, &mut taken);
             }
         }
-        for s in 0..4 {
+        for s in 0..8 {
             let src = &cfg.src[s];
             if !src.enabled {
                 continue;
@@ -697,9 +704,9 @@ pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usiz
     }
     for i in 0..points {
         let t = i as f64 / den;
-        let mut vals = [0.0f64; 4];
+        let mut vals = [0.0f64; 8];
         let mut nv = 0usize;
-        for s in 0..4 {
+        for s in 0..8 {
             let src = &cfg.src[s];
             if !src.enabled {
                 continue;

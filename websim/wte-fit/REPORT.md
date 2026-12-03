@@ -1291,3 +1291,144 @@ Wavetable tab + Import Wave local editor (add/remove on the existing
 SourceEdit rows). The cosine-comb frames (6042_07-class, 12-14 live
 cosines) are the main expected beneficiaries: 4 sources can carry only 4
 of them.
+
+## 16. Stage 2 — fitter k=1..8 + variable-voice UI (2026-12-03)
+
+Stage 1 widened the MECHANISM to 8 voices (wire v3, doc, renderers, fitter
+contract, UI-wireable). Stage 2 lets the FITTER use the new slots and the
+UI edit the variable count. User: «давай» (proceed, after the stage-1
+report).
+
+### 16.1 Fitter (Rust)
+
+- `RenderCfg.src: [RSource; 4] -> [RSource; 8]`; every consumer loop
+  (render, render_pre_out, snapped, packed, VarSpace, norm_cfg,
+  prune_sources/prune_warps, add_warps, the CMA restart warp-copies,
+  swap_diagnosis, the test assertions) is constant-driven on the new size.
+- Greedy skeleton: the loop runs 0..`WTEFIT_MAX_VOICES` (default **8**;
+  `4` = stage-1 behaviour). Voices 5..8 enter ONLY while the skeleton
+  residual is still meaningful (`> WTEFIT_SKELETON_GATE`, default
+  **0.03**) — a 5th voice that improves a ≤0.03-residual frame by ≥1e-3
+  is chasing the quantization/noise floor (the stage-0 minimal-voices
+  principle, extended to the new slots). The per-voice 1e-3 improvement
+  stop is unchanged, so on quiet frames the skeleton still stops at k≤4
+  and the fit is bit-identical to stage 1.
+- Beam: the top-2 expansion covers the FIRST min(k,4) slots only
+  (product ≤ 16, as before); slots 5..8 keep their greedy top-1 (their
+  candidates are ranked against an already-small residual — weak by
+  construction — and 2^8 would blow the restart pool for near-zero
+  diversity).
+- **Contract: `wave_config_from_render` emits the PACKED VARIABLE length
+  1..8** (only enabled sources, with their warp lists). `from_wave` (the
+  `--render` CLI) accepts 1..8; legacy 4-slot files (disabled tails) map
+  positionally and `packed()` normalizes them out. The frontend's
+  `packWave()` does the same for loaded .fit.json.
+- cos_rival (Design C) is the structural beneficiary: its skeleton is the
+  same greedy machinery run against the COSINE-PART target, so a
+  12-14-cosine frame (6042_07) can now carry up to 8 of them in source
+  slots (the additive stack keeps taking the sines, as before).
+- dft_rival/dft_rival_init were already generic over `k_sources`.
+
+### 16.2 Frontend (TS / Svelte)
+
+- **Model**: `SOURCES_PER_WAVE = 4` (fixed, disabled tails) becomes
+  `MAX_SOURCES_PER_WAVE = 8` with a VARIABLE 1..8 PACKED array —
+  `WaveConfig.sources` holds only LIVE voices. `packWave()` (types.ts)
+  normalizes legacy inputs (disabled entries stripped TOGETHER with their
+  warp lists — renderers/wire skip them, so bit-inert). The `enabled`
+  field stays in the type (always true in the model) for wire/serde
+  compatibility.
+- Stores: `setSourceEnabled(…, false)` now SPLICEs the voice out (the
+  packed model has no disabled slots); new `addSource()` appends (no-op
+  at 8, default Sine) — the same API on EditorStore and LocalRecipeStore,
+  so SourceEdit/CombineEdit/WarpStack needed no store-shape change.
+- SourceEdit: the per-card enable checkbox is GONE — the cards ARE the
+  voices. "−" removes (disabled at 1), "+ Add" appends (disabled at 8),
+  the header shows "N/8". Cards wrap in an auto-fit grid (the old fixed
+  4+1 row cannot hold 8+1).
+- GUL: createDefaultWave / gulWave no longer pad — each frame is its 3-4
+  real voices. **Wire bytes UNCHANGED** (v3 writes the count; the disabled
+  tails never carried bits) — the wte-wire GUL fixture stays 230 B,
+  verified.
+- The .fit.json validator accepts 1..8 sources; install packs.
+- wte_compress.ts needed no logic change (stage 1 made it generic over the
+  actual array); only the stale "model stays 4" comment was fixed.
+- **«пол» floor badge (ceiling.ts) — stage-2 capacity**: the additive warps
+  carry the SINE part of every k=1..31 and the DC, but the COSINE part at
+  k≤16 needs a source slot; only 8 fit, so the floor keeps the 8
+  largest-|A_k| cosines and drops the rest (orthogonal basis → dropping a
+  column = zeroing its coefficient, still an exact LSQ). The old 16-cosine
+  floor was UNREACHABLE with ≤8 slots — the badge was an underestimate of
+  the true linear ceiling. Note a fit may sit BELOW the floor: nonlinear
+  carriers (Cubed/Ring Sine/Wave Pkt/…) beat the linear span (07: fit
+  7.0% < floor 16.2% — the badge then reads "mechanism limit reached",
+  correctly). 07's dropped-8 cosines carry 2.11% of the target power
+  (rms 14.5%) → floor 7.2% → 16.2%; verified by hand DFT.
+- Fit-button time hint: ≈0.5–2 min → **≈1.5–6 min** (most frames now fit
+  with 5-8 voices; see 16.5).
+
+### 16.3 Quality (corpus fast 64 vs the stage-1 baseline `v3fast`)
+
+**56 improved / 8 same / 0 regressed** (tol max(1e-4, 5%·old));
+mean rmsErr **0.1018 → 0.0780 (−23.4%)**.
+
+k distribution: {1:1, 2:1, 3:5, 4:57} → {1:1, 2:1, 3:1, 4:3, 6:3, 7:13,
+8:42} — 58/64 frames now use 5..8 voices (the corpus' median fit residual
+is ~0.08 ≫ the 0.03 gate, so the new slots engage almost everywhere; the
+per-voice 1e-3 stop + stage-0's (rms, min-k) selection still keep quiet
+frames lean: 00 stays k=2 bit-identical, 20 stays k=1).
+
+Top improvements (absolute rms):
+
+| frame | stage 1 | stage 2 | k |
+|---|---|---|---|
+| 6042_22 | 0.1217 | 0.0487 (−60%) | 4→8 |
+| 6042_07 | 0.0721 | 0.0374 (−48%) | 4→8 |
+| 6042_14 | 0.0527 | 0.0284 (−46%) | 4→7 |
+| 6042_24 | 0.1481 | 0.0901 (−39%) | 4→8 |
+| 6042_40 | 0.1501 | 0.0928 (−38%) | 4→7 |
+| 6042_43 | 0.2010 | 0.1351 (−33%) | 4→8 |
+| 6042_52 | 0.1688 | 0.1126 (−33%) | 4→8 |
+| 6042_04 | 0.0533 | 0.0444 (−17%) | 4→7 |
+
+6042_07 (the Design-C case-study frame): fit rel 7.0% sits BELOW the
+stage-2 top-8 floor 16.2% — a fit below the linear floor is legal: the
+winner is the MAIN pipeline's 8-slot skeleton + CMA with mixed nonlinear
+carriers (Cubed / Ring Sine / Wave Pkt / Bit Crush / …), whose function
+space exceeds the linear span. cos_rival (the exact 8-voice cosine split)
+competed on true rms and lost; best-of wins, as designed since Design C.
+
+### 16.4 Gates
+
+| gate | result |
+|---|---|
+| cargo | 16/16 (test loops widened to 8) |
+| corpus fast 64 vs `v3fast` | **56 improved / 8 same / 0 regressed**, mean 0.1018 → 0.0780 |
+| mirror (rust↔js render) | 1.1e-14 PASS |
+| three-way selfcheck | PASS (rust↔js 8.6e-16; C++ 1.645e-4 — unchanged) |
+| wte-wire suite | **ALL PASS** — GUL fixture UNCHANGED at 230 B (no padding bits were ever written); B.10/B.10b k=8/5 unchanged |
+| sweep (3-way) | unchanged 425 = 418/7/0 (C++ + JS golden + make_packet all untouched by stage 2) |
+| svelte-check | 0 err / 3 pre-existing warn |
+| wtefit wasm | regenerated; Node↔native config bit-identical on 07 (k=8) and 00 (k=2) |
+| headless smoke | GUL boot (frame 0 = 3 voice cards); Wavetable "+ Add" 3→4 / "−" 4→3; k=2 fit.json → 2 cards; LEGACY 4-slot fit.json (2 enabled + 2 disabled tail) → 2 cards (packed); 8-voice 07 fit.json → 8 cards + «пол 16.2%» + «механизм ограничен: 67%»; local add/remove 2→3→2; **0 console errors** |
+
+### 16.5 Notes / traps
+
+- **Time cost**: median 84 s per frame native (was 22.7 s — the corpus'
+  median residual ~0.08 passes the 0.03 gate almost everywhere, so most
+  frames now pay for 4 extra skeleton rank/rescan passes, a higher-
+  dimension CMA, and up to 7 srcmin re-polishes). Browser ≈ ×2.2–2.5 →
+  the hint says ≈1.5–6 min. `WTEFIT_MAX_VOICES=4` restores stage-1 speed
+  (bit-identical fits) if that ever matters.
+- CMA dimension grows with the voice count (8 sources × 4 = 32 + warp
+  params): the same 12k-eval budget spreads thinner, which is why the
+  8-voice path is slower per eval AND runs more srcmin candidates. The
+  0.03 skeleton gate + the stage-0 (rms, min-k) selection (tol
+  max(1e-3, 0.25%·targetRms)) keep the lean recipe in when the extra
+  voices buy < 0.25% of the signal — no frame regressed.
+- No k=5 frames in the corpus: a 5th voice that passes the 1e-3 stop on
+  these targets is almost always followed by a 6th (the residual after 5
+  is still > 1e-3) — the skeleton jumps 4 → 6/7/8 in one go.
+- The stage-2 JSON contract is packed variable length; old .fit.json files
+  (4-slot, disabled tails) keep loading — the validator accepts 1..8 and
+  `packWave()` normalizes (verified by the smoke's legacy-00 case).

@@ -1,11 +1,11 @@
 // ============================================================================
 // Wave Table Editor — reactive store (Svelte 5 runes).
 //
-// A single EditorStore holds the whole document: 16 waves, each with up to four
-// sources, a combine mode, two boolean modifiers, a per-source warp stack and
-// an output warp stack. The store exposes the raw `waves` array (deeply
-// reactive via $state) plus a set of helper functions that mutate it in a
-// predictable, UI-friendly way.
+// A single EditorStore holds the whole document: 16 waves, each with 1..8
+// sources (packed, variable), a combine mode, two boolean modifiers, a
+// per-source warp stack and an output warp stack. The store exposes the raw
+// `waves` array (deeply reactive via $state) plus a set of helper functions
+// that mutate it in a predictable, UI-friendly way.
 //
 // This module is STRUCTURE ONLY — it does not render any wave. The future
 // renderer will read editor.waves and turn each WaveConfig into a polyline.
@@ -13,7 +13,7 @@
 
 import {
 	WAVE_COUNT,
-	SOURCES_PER_WAVE,
+	MAX_SOURCES_PER_WAVE,
 	newSource,
 	newWarp,
 	defaultWarpParams,
@@ -94,7 +94,9 @@ function defaultWaveNorm(index: number): number {
 	return n > 0 ? n : 1;
 }
 
-/** The default drone-gul wave at frame `index` (0..15). See the comment above. */
+/** The default drone-gul wave at frame `index` (0..15). See the comment above.
+ *  Stage 2: the GUL recipes are 3-4 voices and stay UNPADDED (the model is
+ *  packed variable 1..8 — no disabled tail slots). */
 export function createDefaultWave(index: number): WaveConfig {
 	const norm = defaultWaveNorm(index);
 	const srcs: SourceConfig[] = GUL_RECIPE[index].map(([type, harmonic, gain]) => ({
@@ -102,13 +104,12 @@ export function createDefaultWave(index: number): WaveConfig {
 		harmonic,
 		gain: gain / norm,
 	}));
-	while (srcs.length < SOURCES_PER_WAVE) srcs.push(newSource('Sine', false));
 	return {
 		name: `Wave ${index + 1}`,
 		sources: srcs,
 		combine: 'Sum',
 		modifiers: { invert: false, mirror: false },
-		perSourceWarp: Array.from({ length: SOURCES_PER_WAVE }, () => [] as WarpList),
+		perSourceWarp: srcs.map(() => [] as WarpList),
 		outputWarp: [] as WarpList,
 	};
 }
@@ -187,12 +188,36 @@ export class EditorStore {
 	}
 
 	// ---- source-level -------------------------------------------------------
+	// Stage 2: the model is PACKED variable 1..8 (no disabled slots).
+	// "Enable/disable" became append/splice: the cards ARE the voices.
 
+	/** Append a new voice (no-op at MAX_SOURCES_PER_WAVE). Returns the new index. */
+	addSource(waveIndex: number, type: SourceType = 'Sine'): number {
+		const w = this.waves[waveIndex];
+		if (!w || w.sources.length >= MAX_SOURCES_PER_WAVE) return -1;
+		w.sources.push(newSource(type, true));
+		w.perSourceWarp.push([] as WarpList);
+		this.bump();
+		return w.sources.length - 1;
+	}
+
+	/** Remove a voice (no-op for the last one — a wave needs ≥1 source). */
+	removeSource(waveIndex: number, srcIndex: number): void {
+		const w = this.waves[waveIndex];
+		if (!w || w.sources.length <= 1 || srcIndex < 0 || srcIndex >= w.sources.length) return;
+		w.sources.splice(srcIndex, 1);
+		w.perSourceWarp.splice(srcIndex, 1);
+		this.bump();
+	}
+
+	/**
+	 * Legacy toggle: unchecking a voice REMOVES it (packed model); checking
+	 * is a no-op (a removed card is gone — re-add via addSource). Kept so
+	 * older call sites keep working.
+	 */
 	setSourceEnabled(waveIndex: number, srcIndex: number, enabled: boolean): void {
-		const s = this.waves[waveIndex]?.sources[srcIndex];
-		if (s) {
-			s.enabled = enabled;
-			this.bump();
+		if (!enabled) {
+			this.removeSource(waveIndex, srcIndex);
 		}
 	}
 
@@ -411,17 +436,14 @@ function pick<T>(arr: readonly T[]): T {
 
 function createRandomWaves(): WaveConfig[] {
 	return Array.from({ length: WAVE_COUNT }, (_, i) => {
-		const nSrc = 1 + Math.floor(Math.random() * SOURCES_PER_WAVE); // 1..4
-		const sources = Array.from({ length: SOURCES_PER_WAVE }, (_, k) => {
-			if (k < nSrc) {
-				const s = newSource(
-					pick(['Sine', 'Saw', 'Triangle', 'Square', 'Sine²', 'Parabola']),
-					true
-				);
-				s.harmonic = 1 + Math.floor(Math.random() * 8);
-				return s;
-			}
-			return newSource('Sine', false);
+		const nSrc = 1 + Math.floor(Math.random() * MAX_SOURCES_PER_WAVE); // 1..8
+		const sources = Array.from({ length: nSrc }, () => {
+			const s = newSource(
+				pick(['Sine', 'Saw', 'Triangle', 'Square', 'Sine²', 'Parabola']),
+				true
+			);
+			s.harmonic = 1 + Math.floor(Math.random() * 8);
+			return s;
 		});
 		const outputWarp =
 			Math.random() < 0.7

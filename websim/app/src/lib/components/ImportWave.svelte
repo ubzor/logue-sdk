@@ -287,10 +287,11 @@
 		const c = obj.config;
 		if (!c || typeof c !== 'object') return { ok: false, error: '.fit.json: нет config' };
 		if (typeof c.name !== 'string') return { ok: false, error: '.fit.json: config.name не строка' };
-		if (!Array.isArray(c.sources) || c.sources.length !== 4) {
-			return { ok: false, error: '.fit.json: config.sources — массив из 4' };
+		if (!Array.isArray(c.sources) || c.sources.length < 1 || c.sources.length > 8) {
+			return { ok: false, error: '.fit.json: config.sources — массив из 1..8' };
 		}
-		for (let i = 0; i < 4; i++) {
+		const nSrc = c.sources.length;
+		for (let i = 0; i < nSrc; i++) {
 			const s = c.sources[i];
 			if (!s || typeof s !== 'object') return { ok: false, error: `.fit.json: sources[${i}] не объект` };
 			if (typeof s.enabled !== 'boolean') return { ok: false, error: `.fit.json: sources[${i}].enabled не boolean` };
@@ -310,10 +311,10 @@
 		if (!m || typeof m !== 'object' || typeof m.invert !== 'boolean' || typeof m.mirror !== 'boolean') {
 			return { ok: false, error: '.fit.json: config.modifiers{invert,mirror} отсутствует' };
 		}
-		if (!Array.isArray(c.perSourceWarp) || c.perSourceWarp.length !== 4) {
-			return { ok: false, error: '.fit.json: config.perSourceWarp — массив из 4' };
+		if (!Array.isArray(c.perSourceWarp) || c.perSourceWarp.length !== nSrc) {
+			return { ok: false, error: `.fit.json: config.perSourceWarp — массив из ${nSrc}` };
 		}
-		for (let i = 0; i < 4; i++) {
+		for (let i = 0; i < nSrc; i++) {
 			if (!Array.isArray(c.perSourceWarp[i]) || !c.perSourceWarp[i].every(isWarpItem)) {
 				return { ok: false, error: `.fit.json: perSourceWarp[${i}] содержит не-WarpItem` };
 			}
@@ -866,16 +867,18 @@
 		/>
 
 		<!-- Fit control: single budget (the old fast/precise select was
-		     removed — REPORT §12; ≈0.5–2 min in the browser). Disabled
-		     until a .wav is loaded (fitBytes) or while a fit is in flight;
-		     the badge shows the elapsed seconds (100 ms interval). -->
+		     removed — REPORT §12; ≈1.5–6 min in the browser — stage 2:
+		     most frames now fit with 5-8 voices, which takes longer).
+		     Disabled until a .wav is loaded (fitBytes) or while a fit is
+		     in flight; the badge shows the elapsed seconds (100 ms
+		     interval). -->
 		<div class="flex items-center gap-2 flex-wrap text-xs">
 			<button
 				type="button"
 				class="btn btn-primary btn-xs"
 				disabled={!fitBytes || fitting}
 				onclick={() => void runFit()}
-				title="Fit the loaded .wav into a WaveConfig recipe (Rust fitter in a Web Worker, ≈0.5–2 min — some frames take longer when the fitter also tries a cosine-skeleton structure; result is tab-local only)"
+				title="Fit the loaded .wav into a WaveConfig recipe (Rust fitter in a Web Worker, ≈1.5–6 min — most frames now use 5-8 voices; quiet frames are faster; result is tab-local only)"
 			>
 				Fit
 			</button>
@@ -950,7 +953,7 @@
 				{#if floor != null && fitResult.metrics.targetRms > 0}
 					<span
 						class="badge badge-soft badge-sm font-mono"
-						title="Пол механизма: лучший rms (в % от rms цели), который могла бы дать идеальная структура «4 источника + аддитивные синусы 1..31». Сравните с rel: если rel ≈ полу — упёрлись в механизм, дальше помогает только расширение каталога; если rel заметно выше пола — рецепт ещё можно найти (поиск не дошёл, не механизм)."
+						title="Пол механизма: лучший rms (в % от rms цели), который могла бы дать идеальная структура «8 источников (топ-8 косинусов k≤16 по мощности) + аддитивные синусы 1..31 + DC». Сравните с rel: если rel ≈ полу — упёрлись в механизм, дальше помогает только расширение каталога; если rel заметно выше пола — рецепт ещё можно найти (поиск не дошёл, не механизм)."
 					>
 						пол {floor.toFixed(1)}%
 					</span>

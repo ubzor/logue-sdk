@@ -4,7 +4,10 @@
 // sources can span, no matter how well the optimizer works:
 //   - sine   k = 1..31  (Additive Shape 1..8 + Additive Hi 9..16 +
 //                        Additive Ultra 17..31)
-//   - cosine k = 1..16  (sine sources at phase 0.25/0.75, harmonic ≤ 16)
+//   - cosine k = 1..16  (sine sources at phase 0.25/0.75, harmonic ≤ 16) —
+//                        AT MOST 8 of them at once (stage-2 slot capacity;
+//                        the «пол» floor badge models it as the top-8
+//                        largest-|A_k| cosines)
 //   - DC
 // Everything else — sine k ≥ 32 and cosine k ≥ 17 — cannot be produced (nor
 // cancelled) by the mechanism at all. So the share of the RESIDUAL
@@ -67,17 +70,19 @@ export function ceilingPct(target: ArrayLike<number>, fit: ArrayLike<number>): n
 }
 
 /**
- * The mechanism's FULL-SPAN floor: the best rms a "4 sources (cosine 1..16)
- * + additive 32-partial stack (sine 1..31) + DC" structure could reach for
- * this target, as a percent of the target's rms.
+ * The mechanism's FULL-SPAN floor (STAGE 2 capacity: EIGHT source slots):
+ * the best rms a "8 sources (cosine 1..16) + additive 32-partial stack
+ * (sine 1..31) + DC" structure could reach for this target, as a percent of
+ * the target's rms.
  *
  * The N−1 unique render-grid phases span exactly one period, so the basis
  * (DC + cos 1..16 + sin 1..31) is strictly orthogonal there — the LSQ
- * solution IS the DFT, and the floor is the rms of (target − projection)
- * over the same 256-point set rmsErr uses. It is an UPPER BOUND on how well
- * any recipe within the mechanism can do (the real fitter is additionally
- * limited to FOUR source slots for the cosine part — so the true practical
- * floor is at or above this number).
+ * solution IS the DFT. Stage-2 capacity: the additive warps carry the SINE
+ * part of every harmonic 1..31 (and the DC), but the COSINE part of a
+ * harmonic k≤16 is reachable only if one of the EIGHT source slots is
+ * assigned to it — so the practical floor keeps the 8 largest-|A_k| cosine
+ * harmonics and drops the rest (dropping a column of an orthogonal basis =
+ * zeroing its coefficient, still an exact LSQ).
  *
  * Reading the badge row: `rel` (rmsErr/targetRms) near this floor → the
  * mechanism is the limit; `rel` well above it → the optimizer hasn't found
@@ -106,6 +111,14 @@ export function spanFloorPct(target: ArrayLike<number>): number | null {
 		b[k] = B;
 		if (k <= 16) a[k] = (2 * ck) / N;
 	}
+	// Stage-2 slot capacity: only 8 cosines can be carried — keep the 8
+	// largest |A_k| (the fitter's best choice), drop the rest.
+	const keep = new Uint8Array(17); // cosine harmonics that survive
+	{
+		const order = Array.from({ length: 16 }, (_, i) => i + 1)
+			.sort((x, y) => Math.abs(a[y]) - Math.abs(a[x]));
+		for (let j = 0; j < 8; j++) keep[order[j]] = 1;
+	}
 	// floor over the FULL point set (the period endpoint re-uses phase 0 —
 	// every basis function is periodic in t with period 1)
 	let ss = 0;
@@ -113,7 +126,9 @@ export function spanFloorPct(target: ArrayLike<number>): number | null {
 	for (let i = 0; i < n; i++) {
 		const t = i % N;
 		let p = mean;
-		for (let k = 1; k <= 16; k++) p += a[k] * Math.cos((2 * Math.PI * k * t) / N);
+		for (let k = 1; k <= 16; k++) {
+			if (keep[k]) p += a[k] * Math.cos((2 * Math.PI * k * t) / N);
+		}
 		for (let k = 1; k <= 31; k++) p += b[k] * Math.sin((2 * Math.PI * k * t) / N);
 		const r = target[i] - p;
 		ss += r * r;

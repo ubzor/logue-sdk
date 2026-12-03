@@ -71,15 +71,14 @@ export function gulWave(index: number): WaveConfig {
 		gain: gain / norm,
 		bias: 0,
 	}));
-	while (srcs.length < 4) {
-		srcs.push({ enabled: false, type: 'Sine', harmonic: 1, phase: 0, gain: 1, bias: 0 });
-	}
+	// Stage 2: packed variable 1..8 — NO disabled tail (the wire carries the
+	// count, and the logical GUL is unchanged: 3-4 real voices per frame).
 	return {
 		name: `Wave ${index + 1}`,
 		sources: srcs,
 		combine: 'Sum' as CombineMode,
 		modifiers: { invert: false, mirror: false },
-		perSourceWarp: [[], [], [], []],
+		perSourceWarp: srcs.map(() => []),
 		outputWarp: [],
 	};
 }

@@ -16,8 +16,11 @@
 // ============================================================================
 
 import {
+	MAX_SOURCES_PER_WAVE,
+	newSource,
 	newWarp,
 	defaultWarpParams,
+	packWave,
 	type WaveConfig,
 	type SourceType,
 	type CombineMode,
@@ -72,9 +75,10 @@ export class LocalRecipeStore {
 
 	// ---- document -----------------------------------------------------------
 
-	/** Install ONE recipe as the whole document (replaces the waves array). */
+	/** Install ONE recipe as the whole document (replaces the waves array).
+	 *  Packed-normalized (legacy disabled tails stripped) before install. */
 	setWave(cfg: WaveConfig): void {
-		this.waves = [cfg];
+		this.waves = [packWave(cfg)];
 		this.revision += 1;
 	}
 
@@ -89,12 +93,32 @@ export class LocalRecipeStore {
 	}
 
 	// ---- source-level -------------------------------------------------------
+	// Stage 2: packed variable 1..8 (no disabled slots) — same API as
+	// EditorStore (append/splice; `enabled=false` = remove).
 
+	/** Append a new voice (no-op at MAX_SOURCES_PER_WAVE). Returns the new index. */
+	addSource(waveIndex: number, type: SourceType = 'Sine'): number {
+		const w = this.waves[waveIndex];
+		if (!w || w.sources.length >= MAX_SOURCES_PER_WAVE) return -1;
+		w.sources.push(newSource(type, true));
+		w.perSourceWarp.push([] as WarpList);
+		this.bump();
+		return w.sources.length - 1;
+	}
+
+	/** Remove a voice (no-op for the last one — a wave needs ≥1 source). */
+	removeSource(waveIndex: number, srcIndex: number): void {
+		const w = this.waves[waveIndex];
+		if (!w || w.sources.length <= 1 || srcIndex < 0 || srcIndex >= w.sources.length) return;
+		w.sources.splice(srcIndex, 1);
+		w.perSourceWarp.splice(srcIndex, 1);
+		this.bump();
+	}
+
+	/** Legacy toggle: unchecking REMOVES the voice (packed model). */
 	setSourceEnabled(waveIndex: number, srcIndex: number, enabled: boolean): void {
-		const s = this.waves[waveIndex]?.sources[srcIndex];
-		if (s) {
-			s.enabled = enabled;
-			this.bump();
+		if (!enabled) {
+			this.removeSource(waveIndex, srcIndex);
 		}
 	}
 

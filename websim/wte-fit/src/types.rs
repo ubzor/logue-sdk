@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 /// Number of waves (morph frames) in an editor document.
 pub const WAVE_COUNT: usize = 16;
 /// Number of source slots per wave (fixed).
-pub const SOURCES_PER_WAVE: usize = 4;
+pub const SOURCES_PER_WAVE: usize = 8;
 /// Points per frame (the wavetable resolution).
 pub const EDITOR_POINTS: usize = 256;
 
@@ -89,7 +89,9 @@ pub struct WarpItem {
 #[serde(rename_all = "camelCase")]
 pub struct WaveConfig {
     pub name: String,
-    /// Exactly SOURCES_PER_WAVE slots.
+    /// 1..=SOURCES_PER_WAVE sources (stage 2: the fitter's output is always
+    /// packed — enabled sources only, in slots 0..k-1; legacy 4-slot files
+    /// with disabled tails still deserialize).
     pub sources: Vec<SourceConfig>,
     /// One of COMBINE_MODES.
     pub combine: String,

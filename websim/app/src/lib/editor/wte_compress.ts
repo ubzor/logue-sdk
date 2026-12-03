@@ -29,9 +29,9 @@ import type { ParamSpec, WarpParams, WaveshapeMode, CzWindow, WarpType } from '.
 // ---- catalog constants (mirror types.ts / osc_wte_doc.h) -------------------
 const WAVE_COUNT = 16;
 // v3 (2026-12-03): the wire carries up to 8 packed source slots
-// (WTE_SOURCES_PER_WAVE in osc_wte_doc.h). The editor model (types.ts) is
-// still 4 slots until the stage-2 variable-voice UI — the encoder is generic
-// over the actual `sources` array, capped here.
+// (WTE_SOURCES_PER_WAVE in osc_wte_doc.h). Stage 2: the editor model is
+// variable 1..8 (packed, live voices only) — the encoder stays generic over
+// the actual `sources` array, capped here.
 const MAX_SOURCES_PER_WAVE = 8;
 const MAX_WARPS_PER_STACK = 8;
 const MAX_WARP_PARAMS = 16; // v2: was 9; Additive Ultra has 16 params

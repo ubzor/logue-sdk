@@ -26,8 +26,12 @@
 /** Number of waves (morph frames / polylines) in the editor document. */
 export const WAVE_COUNT = 16;
 
-/** Number of source slots per wave (up to four are usable; unused -> disabled). */
-export const SOURCES_PER_WAVE = 4;
+/**
+ * Maximum source slots per wave (wire v3 carries a 4-bit packed count, 0..8).
+ * Stage 2: the model is VARIABLE 1..8 — `WaveConfig.sources` holds only the
+ * (enabled) voices; there are no disabled tail slots anymore.
+ */
+export const MAX_SOURCES_PER_WAVE = 8;
 
 // ---------------------------------------------------------------------------
 // Sources
@@ -75,9 +79,11 @@ export const SOURCE_TYPES: readonly SourceType[] = [
 ] as const;
 
 /**
- * One source within a wave. Always present (4 slots per wave); `enabled=false`
- * means "this slot is empty" (the renderer skips it / treats it as zero).
- * Every source has the same four numeric settings.
+ * One source within a wave. Stage 2: the config holds only LIVE voices
+ * (packed 1..8, the renderer/wire treat the array length as the voice
+ * count); `enabled=false` remains in the type for legacy 4-slot files
+ * (the normalizer packs them out). Every source has the same four numeric
+ * settings.
  */
 export interface SourceConfig {
 	enabled: boolean;
@@ -96,7 +102,7 @@ export interface SourceConfig {
 // Combine
 // ---------------------------------------------------------------------------
 
-/** How the (up to) four source signals are merged into one. */
+/** How the 1..8 source signals are merged into one. */
 export type CombineMode = 'Sum' | 'Multiply' | 'Min' | 'Max' | 'AM' | 'Wrap';
 
 export const COMBINE_MODES: readonly CombineMode[] = [
@@ -358,7 +364,7 @@ export const SOURCE_PARAM_SPECS: ParamSpec[] = [
 export interface WaveConfig {
 	/** Display name of the wave (editable). */
 	name: string;
-	/** Up to four source slots (fixed length SOURCES_PER_WAVE). */
+	/** 1..MAX_SOURCES_PER_WAVE voices (packed: every entry is a live voice). */
 	sources: SourceConfig[];
 	/** How the sources are merged. */
 	combine: CombineMode;
@@ -368,6 +374,34 @@ export interface WaveConfig {
 	perSourceWarp: WarpList[];
 	/** Warp stack applied to the combined output (after combine + modifiers). */
 	outputWarp: WarpList;
+}
+
+/**
+ * Normalize a wave into the stage-2 packed model: strip disabled sources
+ * (with their warp lists — the render/wire skip them, so this is
+ * bit-inert), cap at MAX_SOURCES_PER_WAVE (drop the trailing overflow),
+ * and pad an empty/missing list to one default voice. Used for legacy
+ * 4-slot .fit.json files and anything else that may carry disabled tails.
+ * Returns the (possibly new) config — the input is not mutated.
+ */
+export function packWave(cfg: WaveConfig): WaveConfig {
+	const max = MAX_SOURCES_PER_WAVE;
+	const pairs = (cfg.sources ?? [])
+		.map((s, i) => [s, (cfg.perSourceWarp ?? [])[i] ?? []] as const)
+		.filter(([s]) => s?.enabled)
+		.slice(0, max);
+	if (!pairs.length) {
+		return {
+			...cfg,
+			sources: [newSource('Sine', true)],
+			perSourceWarp: [[]],
+		};
+	}
+	return {
+		...cfg,
+		sources: pairs.map(([s]) => s),
+		perSourceWarp: pairs.map(([, w]) => w),
+	};
 }
 
 export interface EditorDocument {
