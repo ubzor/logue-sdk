@@ -43,7 +43,11 @@ import {
 // explicit SUB-BASS source (h=0.25 = f/4 or h=0.5 = f/2) with a dominant gain,
 // plus one or two mid-low character sources (h<=1). The 16 frames are 16
 // DIFFERENT waveform recipes so a full Wave-LFO sweep morphs through distinct
-// low timbres instead of crossfading one shape. Only h = 0.25 / 0.5 / 1 / 2
+// low timbres instead of crossfading one shape.
+// BASS BOOST: the sub-bass (h=0.25/0.5) gains are boosted ~x1.5 vs the
+// character sources (h>=1, kept at base level), so the f/2 + f/4 pair carries
+// ~80-95% of each frame's normalized level — the default table reads clearly
+// bass-forward in both the 3D view and the audio. Only h = 0.25 / 0.5 / 1 / 2
 // are used: 0.25 and 0.5 quantize EXACTLY in the 8-bit wire format (step
 // 16/255), so they are bit-stable web-sim <-> wasm.
 // Gains are divided by a per-frame normalizer (sum of enabled gains) so every
@@ -51,37 +55,37 @@ import {
 type GulSrc = [SourceType, number, number]; // [shape, harmonic, pre-norm gain]
 const GUL_RECIPE: readonly GulSrc[][] = [
 	// 0: deep throb -- fat f/4 + f/2, quiet bell h2 sparkle
-	[['Sine', 0.25, 1.2], ['Triangle', 0.5, 0.7], ['Bell', 2, 0.15]],
+	[['Sine', 0.25, 1.8], ['Triangle', 0.5, 1.05], ['Bell', 2, 0.15]],
 	// 1: breathing bass -- fat f/4, FM wobble f/2, sine h3 shimmer
-	[['Sine', 0.25, 1.1], ['FM Sine', 0.5, 0.5], ['Sine', 3, 0.15]],
+	[['Sine', 0.25, 1.65], ['FM Sine', 0.5, 0.75], ['Sine', 3, 0.15]],
 	// 2: rounded moog-ish -- triangle f/2 + parabola h1, fat f/4, sine h2
-	[['Triangle', 0.5, 0.6], ['Parabola', 1, 0.4], ['Sine', 0.25, 0.9], ['Sine', 2, 0.15]],
+	[['Triangle', 0.5, 0.9], ['Parabola', 1, 0.4], ['Sine', 0.25, 1.35], ['Sine', 2, 0.15]],
 	// 3: asymmetric growl -- half-sine f/2, fat f/4, sine h2, sine h4 pinch
-	[['Half Sine', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 2, 0.2], ['Sine', 4, 0.1]],
+	[['Half Sine', 0.5, 0.85], ['Sine', 0.25, 1.35], ['Sine', 2, 0.2], ['Sine', 4, 0.1]],
 	// 4: square-ish drone -- pulse f/2, fat f/4, sine h3
-	[['Pulse', 0.5, 0.45], ['Sine', 0.25, 1.0], ['Sine', 3, 0.15]],
+	[['Pulse', 0.5, 0.65], ['Sine', 0.25, 1.5], ['Sine', 3, 0.15]],
 	// 5: organ drone -- fat f/4, organ h1 (built-in h2/h3), FM f/2
-	[['Sine', 0.25, 1.0], ['Organ', 1, 0.5], ['FM Sine', 0.5, 0.35]],
+	[['Sine', 0.25, 1.5], ['Organ', 1, 0.5], ['FM Sine', 0.5, 0.55]],
 	// 6: squared-sine mid-low -- sine^2 f/2, fat f/4, sine h2
-	[['Sine²', 0.5, 0.55], ['Sine', 0.25, 0.85], ['Sine', 2, 0.2]],
+	[['Sine²', 0.5, 0.85], ['Sine', 0.25, 1.3], ['Sine', 2, 0.2]],
 	// 7: ringing low -- triangle f/2, fat f/4, ring sine h2
-	[['Triangle', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Ring Sine', 2, 0.2]],
+	[['Triangle', 0.5, 0.85], ['Sine', 0.25, 1.35], ['Ring Sine', 2, 0.2]],
 	// 8: CLASSIC GUL (resting) -- fat f/4 + f/2 + fundamental + breathing h2
-	[['Sine', 0.25, 1.0], ['Sine', 0.5, 0.7], ['Sine', 1, 0.5], ['FM Sine', 2, 0.2]],
+	[['Sine', 0.25, 1.5], ['Sine', 0.5, 1.05], ['Sine', 1, 0.5], ['FM Sine', 2, 0.2]],
 	// 9: stepped drone -- stairs f/2, fat f/4, bell h2
-	[['Stairs', 0.5, 0.5], ['Sine', 0.25, 0.95], ['Bell', 2, 0.15]],
+	[['Stairs', 0.5, 0.75], ['Sine', 0.25, 1.4], ['Bell', 2, 0.15]],
 	// 10: trapezoid hum -- trap f/2, fat f/4, sine h3
-	[['Trapezoid', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 3, 0.15]],
+	[['Trapezoid', 0.5, 0.85], ['Sine', 0.25, 1.35], ['Sine', 3, 0.15]],
 	// 11: smooth S -- s-curve f/2, fat f/4, sine h2
-	[['S-Curve', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 2, 0.18]],
+	[['S-Curve', 0.5, 0.85], ['Sine', 0.25, 1.35], ['Sine', 2, 0.18]],
 	// 12: saw hint -- sync saw f/2 (buzz), fat f/4, sine h4
-	[['Sync Saw', 0.5, 0.35], ['Sine', 0.25, 1.0], ['Sine', 4, 0.12]],
+	[['Sync Saw', 0.5, 0.55], ['Sine', 0.25, 1.5], ['Sine', 4, 0.12]],
 	// 13: bumpy low -- two bumps f/2, fat f/4, bell h3
-	[['Two Bumps', 0.5, 0.5], ['Sine', 0.25, 0.95], ['Bell', 3, 0.15]],
+	[['Two Bumps', 0.5, 0.75], ['Sine', 0.25, 1.4], ['Bell', 3, 0.15]],
 	// 14: pinched -- pinch f/2, fat f/4, sine h2
-	[['Pinch', 0.5, 0.55], ['Sine', 0.25, 0.9], ['Sine', 2, 0.18]],
+	[['Pinch', 0.5, 0.85], ['Sine', 0.25, 1.35], ['Sine', 2, 0.18]],
 	// 15: asymmetric close (mirror of 3) -- triangle f/2, fat f/4, FM h3
-	[['Triangle', 0.5, 0.55], ['Sine', 0.25, 0.9], ['FM Sine', 3, 0.15]],
+	[['Triangle', 0.5, 0.85], ['Sine', 0.25, 1.35], ['FM Sine', 3, 0.15]],
 ];
 
 function defaultWaveNorm(index: number): number {
