@@ -65,3 +65,60 @@ export function ceilingPct(target: ArrayLike<number>, fit: ArrayLike<number>): n
 	if (total <= 1e-12) return null;
 	return Math.min(100, (100 * band) / total);
 }
+
+/**
+ * The mechanism's FULL-SPAN floor: the best rms a "4 sources (cosine 1..16)
+ * + additive 32-partial stack (sine 1..31) + DC" structure could reach for
+ * this target, as a percent of the target's rms.
+ *
+ * The N−1 unique render-grid phases span exactly one period, so the basis
+ * (DC + cos 1..16 + sin 1..31) is strictly orthogonal there — the LSQ
+ * solution IS the DFT, and the floor is the rms of (target − projection)
+ * over the same 256-point set rmsErr uses. It is an UPPER BOUND on how well
+ * any recipe within the mechanism can do (the real fitter is additionally
+ * limited to FOUR source slots for the cosine part — so the true practical
+ * floor is at or above this number).
+ *
+ * Reading the badge row: `rel` (rmsErr/targetRms) near this floor → the
+ * mechanism is the limit; `rel` well above it → the optimizer hasn't found
+ * the recipe yet (search gap, e.g. REPORT §13 on 6042_07).
+ */
+export function spanFloorPct(target: ArrayLike<number>): number | null {
+	const n = target.length;
+	if (!target || n < 8) return null;
+	const N = n - 1; // unique phases (the duplicated period endpoint)
+	// DFT coefficients of the unique-phase sequence (exact LSQ solution).
+	const a = new Float64Array(17); // cos k = 1..16
+	const b = new Float64Array(32); // sin k = 1..31
+	let mean = 0;
+	for (let i = 0; i < N; i++) mean += target[i];
+	mean /= N;
+	for (let k = 1; k <= 31; k++) {
+		const w = (2 * Math.PI * k) / N;
+		let ck = 0;
+		let sk = 0;
+		for (let i = 0; i < N; i++) {
+			const x = target[i] - mean;
+			ck += x * Math.cos(w * i);
+			sk += x * Math.sin(w * i);
+		}
+		const B = (2 * sk) / N;
+		b[k] = B;
+		if (k <= 16) a[k] = (2 * ck) / N;
+	}
+	// floor over the FULL point set (the period endpoint re-uses phase 0 —
+	// every basis function is periodic in t with period 1)
+	let ss = 0;
+	let tot = 0;
+	for (let i = 0; i < n; i++) {
+		const t = i % N;
+		let p = mean;
+		for (let k = 1; k <= 16; k++) p += a[k] * Math.cos((2 * Math.PI * k * t) / N);
+		for (let k = 1; k <= 31; k++) p += b[k] * Math.sin((2 * Math.PI * k * t) / N);
+		const r = target[i] - p;
+		ss += r * r;
+		tot += target[i] * target[i];
+	}
+	if (tot <= 1e-12) return null;
+	return (100 * Math.sqrt(ss / n)) / Math.sqrt(tot / n);
+}

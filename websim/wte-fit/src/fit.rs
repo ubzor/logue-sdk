@@ -95,39 +95,36 @@ impl FitTiming {
 // ---------------------------------------------------------------------------
 // Budgets
 // ---------------------------------------------------------------------------
+//
+// The SINGLE fit budget (2026-12-03: the old "precise" was REMOVED — see
+// REPORT §12: on the Roikat corpus precise beat fast on 2/10 frames by
+// ≤1% and was bit-identical on the rest — the plateau stop cuts both
+// budgets in the same basin and the DFT-rival/LSQ init already starts near
+// the wire-grid optimum, so the extra 80k evals just plateaued. One budget
+// now; it is still named "fast" in the contract (old .fit.json files with
+// "precise" keep loading — the field is display-only).
 
 #[derive(Clone, Copy, Debug)]
-pub enum Budget {
-    Fast,
-    Precise,
-}
+pub struct Budget;
 
 impl Budget {
-    /// "fast" | "precise" (anything else -> fast).
-    pub fn parse(s: &str) -> Budget {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "precise" => Budget::Precise,
-            _ => Budget::Fast,
-        }
+    /// Accepts any string (the old "precise" silently maps to the single
+    /// budget — the wasm contract still takes a budget string).
+    pub fn parse(_s: &str) -> Budget {
+        Budget
     }
     pub fn name(self) -> &'static str {
-        match self {
-            Budget::Fast => "fast",
-            Budget::Precise => "precise",
-        }
+        "fast"
     }
     /// Total CMA-ES eval budget per symmetry fit (objective = one quantized
-    /// render + RMS). fast doubled 6000→12000 when the warp/rank pre-stages
+    /// render + RMS). Doubled 6000→12000 when the warp/rank pre-stages
     /// became ~4x cheaper (stage 1): the saved wall-clock is redirected into
     /// polish.
     pub fn cmaes_evals(self) -> usize {
         std::env::var("WTEFIT_CMA_EVALS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(match self {
-                Budget::Fast => 12000,
-                Budget::Precise => 80000,
-            })
+            .unwrap_or(12000)
     }
     /// Fraction of the CMA-ES budget the MAIN run gets (the rest: restarts).
     pub fn cmaes_main_frac(self) -> f64 {
@@ -135,49 +132,36 @@ impl Budget {
     }
     /// Argument-LUT resolution per source type (phase search).
     pub fn lut_points(self) -> usize {
-        match self {
-            Budget::Fast => 8192,
-            Budget::Precise => 16384,
-        }
+        8192
     }
     /// (type, harmonic) pairs that get the exact 256-φ rescan per slot.
     pub fn top_pairs(self) -> usize {
-        match self {
-            Budget::Fast => 40,
-            Budget::Precise => 80,
-        }
+        40
     }
     pub fn nm_evals(self) -> usize {
-        match self {
-            Budget::Fast => 150,
-            Budget::Precise => 400,
-        }
+        150
     }
     /// Warp-param grid step count (per param, for the REFINED pass: top-N
     /// survivors get this grid + the local ±16/±3 windows). Stage-1 corpus
-    /// gate (64 frames): the coarser 128/256 lost up to 0.033 rms on some
-    /// frames (warp selection on the coarse screen) → back to the original
-    /// 256/512. The two-pass structure (coarse screen for all, refined grid
-    /// only for top-N) still keeps the warp stage ~2x faster than the old
-    /// all-refined 256/512. WTEFIT_GRID_STEPS overrides (calibration).
+    /// gate (64 frames): the coarser 128 lost up to 0.033 rms on some frames
+    /// (warp selection on the coarse screen) → 256 ships. The two-pass
+    /// structure (coarse screen for all, refined grid only for top-N) keeps
+    /// the warp stage ~2x faster than the old all-refined 256.
+    /// WTEFIT_GRID_STEPS overrides (calibration).
     pub fn grid_steps(self) -> usize {
         std::env::var("WTEFIT_GRID_STEPS")
-            .ok().and_then(|s| s.parse().ok())
-            .unwrap_or(match self {
-                Budget::Fast => 256,
-                Budget::Precise => 512,
-            })
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256)
     }
     /// Coarser grid for the candidate SCREEN pass (losing trials never see
-    /// the refined grid — 64/128 measured safe on the corpus gate; 32/16
-    /// lost ~11% rms on the calibration frame).
+    /// the refined grid — 64 measured safe on the corpus gate; 32 lost
+    /// ~11% rms on the calibration frame).
     pub fn grid_steps_screen(self) -> usize {
         std::env::var("WTEFIT_GRID_SCREEN")
-            .ok().and_then(|s| s.parse().ok())
-            .unwrap_or(match self {
-                Budget::Fast => 64,
-                Budget::Precise => 128,
-            })
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64)
     }
     /// Coarse phase candidates for the LUT rank scan. The 256-φ rescan
     /// recovers the phase OF A PAIR, but the coarse φ decides which (type,h)
@@ -186,17 +170,12 @@ impl Budget {
     /// WTEFIT_COARSE_PHI overrides (calibration).
     pub fn coarse_phi(self) -> usize {
         std::env::var("WTEFIT_COARSE_PHI")
-            .ok().and_then(|s| s.parse().ok())
-            .unwrap_or(match self {
-                Budget::Fast => 16,
-                Budget::Precise => 16,
-            })
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16)
     }
     pub fn additive_mix_steps(self) -> usize {
-        match self {
-            Budget::Fast => 16,
-            Budget::Precise => 32,
-        }
+        16
     }
 }
 
@@ -408,6 +387,267 @@ pub fn sym_diagnosis(
         out.push((invert, mirror, s_rms, f_rms));
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// --diag-swap (E1 probe, REPORT §13): how far is the nearest 1-swap recipe?
+// ---------------------------------------------------------------------------
+//
+// Runs the FULL fit, then against the FINAL residual re-ranks every enabled
+// source slot (the same φ16 coarse screen → 256-φ rescan of the top 10 as
+// the greedy stage), and CMA-polishes the top-2 swap candidates per slot
+// (WTEFIT_CMA_EVALS caps it; the restart list carries the swapped cfg itself,
+// so main 40% + restart 60% are two consecutive runs from the same base).
+// Each row: (slot, source type, harmonic, rms pre-polish, rms post-polish).
+// Diagnostic ONLY — never on the fit path, shipped behaviour untouched.
+pub fn swap_diagnosis(
+    bytes: &[u8],
+    budget: Budget,
+    seed: u64,
+) -> Result<(WaveConfig, Vec<(usize, String, f64, f64, f64)>), String> {
+    let out = fit_bytes_timed(bytes, None, budget, seed, &mut FitTiming::disabled())
+        .map_err(|e| format!("wav: {e:?}"))?;
+    let cfg = RenderCfg::from_wave(&out.config)?;
+    let target: [f64; EDITOR_POINTS] = {
+        let mut t = [0.0f64; EDITOR_POINTS];
+        t.copy_from_slice(&out.target);
+        t
+    };
+    let ctx = FitCtx::new(budget, seed);
+    let mut row = [0.0f64; EDITOR_POINTS];
+    render(&cfg, EDITOR_POINTS, 0, &mut row);
+    let mut residual = [0.0f64; EDITOR_POINTS];
+    for i in 0..EDITOR_POINTS {
+        residual[i] = target[i] - row[i];
+    }
+
+    let cphi = budget.coarse_phi();
+    let mut rows: Vec<(usize, String, f64, f64, f64)> = Vec::new();
+    for s in 0..4usize {
+        if !cfg.src[s].enabled {
+            continue;
+        }
+        // -- re-rank slot s against the FINAL residual ----------------------
+        let mut pairs: Vec<(f64, u8, u16, u16)> = Vec::with_capacity(30 * 255);
+        for ty in 0..30u8 {
+            let has_lut = ty != NOISE && ty != WAVE_PKT;
+            for q in 1..255u16 {
+                let h = dq8_harmonic(q as u8);
+                if ty == NOISE {
+                    ctx.shape_row(ty, h, 0.0, &mut row);
+                    let (_, _, sse) = lsq_gb(&residual, &row);
+                    pairs.push(((sse / EDITOR_POINTS as f64).sqrt(), ty, q, 0));
+                    continue;
+                }
+                let mut best_sse = f64::INFINITY;
+                let mut best_m = 0u16;
+                for ci in 0..cphi {
+                    let m = (ci * 256) / cphi;
+                    let phi = dq8_phase(m as u8);
+                    if has_lut {
+                        ctx.lut_row_fast(ty, h, phi, &mut row);
+                    } else {
+                        ctx.shape_row(ty, h, phi, &mut row);
+                    }
+                    let (_, _, sse) = lsq_gb(&residual, &row);
+                    if sse < best_sse {
+                        best_sse = sse;
+                        best_m = m as u16;
+                    }
+                }
+                pairs.push(((best_sse / EDITOR_POINTS as f64).sqrt(), ty, q, best_m));
+            }
+        }
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        pairs.truncate(10);
+        let mut cands: Vec<SlotCand> = Vec::new();
+        for &(_, ty, q, _) in &pairs {
+            let h = dq8_harmonic(q as u8);
+            let mut best_sse = f64::INFINITY;
+            let mut best_m = 0u16;
+            let mut best_g = 0.0;
+            let mut best_b = 0.0;
+            for m in 0..256u16 {
+                let phi = dq8_phase(m as u8);
+                ctx.shape_row(ty, h, phi, &mut row);
+                let (g, b, sse) = lsq_gb(&residual, &row);
+                if sse < best_sse {
+                    best_sse = sse;
+                    best_m = m;
+                    best_g = g;
+                    best_b = b;
+                }
+            }
+            cands.push(SlotCand {
+                type_idx: ty,
+                q,
+                m: best_m,
+                g: best_g,
+                b: best_b,
+                lsq_rms: (best_sse / EDITOR_POINTS as f64).sqrt(),
+                score: f64::INFINITY,
+            });
+        }
+        cands.sort_by(|a, b| a.lsq_rms.partial_cmp(&b.lsq_rms).unwrap());
+        for c in cands.iter().take(2) {
+            let mut swapped = cfg.clone();
+            swapped.src[s] = source_from_cand(c);
+            render(&swapped, EDITOR_POINTS, 0, &mut row);
+            let pre = rms_err(&target, &row);
+            let polished = cmaes_polish(
+                &ctx,
+                &swapped,
+                &swapped,
+                std::slice::from_ref(&swapped),
+                &target,
+                budget,
+                seed,
+                &mut FitTiming::disabled(),
+            );
+            render(&polished, EDITOR_POINTS, 0, &mut row);
+            let post = rms_err(&target, &row);
+            rows.push((
+                s,
+                SOURCE_TYPES[c.type_idx as usize].to_string(),
+                dq8_harmonic(c.q as u8),
+                pre,
+                post,
+            ));
+        }
+    }
+    Ok((out.config, rows))
+}
+
+// ---------------------------------------------------------------------------
+// --diag-cos (E2 probe, REPORT §13): a rival whose SKELETON is ranked against
+// the COSINE part of the target.
+// ---------------------------------------------------------------------------
+//
+// The main pipeline's greedy skeleton ranks single sources against the FULL
+// target, so the dominant sines win the slots and the cosine comb (k≤16 —
+// the ONLY place cosine content can come from in the mechanism) is left
+// uncarried (6042_07: the residual is exactly that comb, REPORT §13). This
+// probe inverts the split: the skeleton (the existing greedy machinery,
+// Phase::Skeleton) fits the DC + cos(1..16) DFT projection of the target,
+// and the sines 1..31 are then solved by a full 31-column LSQ (ideal,
+// unclipped — a lower bound on what a shipped rival could reach).
+// Returns (skeleton rms on the full target, ideal additive rms, CMA-polish
+// rms of the bare skeleton — WTEFIT_CMA_EVALS caps the polish).
+pub fn cos_rival_diagnosis(
+    bytes: &[u8],
+    budget: Budget,
+    seed: u64,
+) -> Result<(f64, f64, f64), String> {
+    let w = wav::parse(bytes).map_err(|e| format!("wav: {e:?}"))?;
+    let target = resample::to_256(&w.samples);
+    let N = EDITOR_POINTS - 1; // unique phases (strictly orthogonal grid)
+    let n = N as f64;
+    let mut mean = 0.0;
+    for i in 0..N {
+        mean += target[i];
+    }
+    mean /= n;
+    let mut cc = [0.0f64; 17]; // cos k = 1..16
+    for k in 1..=16usize {
+        let w = 2.0 * std::f64::consts::PI * k as f64 / n;
+        let mut c = 0.0;
+        for i in 0..N {
+            c += (target[i] - mean) * (w * i as f64).cos();
+        }
+        cc[k] = 2.0 * c / n;
+    }
+    // the cosine-part target (periodic in t: point N re-uses phase 0)
+    let mut tc = [0.0f64; EDITOR_POINTS];
+    for i in 0..EDITOR_POINTS {
+        let t = (i % N) as f64;
+        let mut v = mean;
+        for k in 1..=16usize {
+            v += cc[k] * (2.0 * std::f64::consts::PI * k as f64 * t / n).cos();
+        }
+        tc[i] = v;
+    }
+    // skeleton against the cosine part (existing greedy machinery)
+    let mut timing = FitTiming::disabled();
+    let skel = fit_one(&tc, budget, seed, &mut timing, Phase::Skeleton, None);
+    let ctx = FitCtx::new(budget, seed);
+    let mut row = [0.0f64; EDITOR_POINTS];
+    render(&skel.cfg, EDITOR_POINTS, 0, &mut row);
+    let skel_rms = rms_err(&target, &row);
+
+    // ideal additive: full 31-column sine LSQ of the residual (unclipped)
+    let mut r = [0.0f64; EDITOR_POINTS];
+    for i in 0..EDITOR_POINTS {
+        r[i] = target[i] - row[i];
+    }
+    let m = 31;
+    // normal equations: G = SᵀS (31×31), rhs = Sᵀr
+    let mut g = [[0.0f64; 31]; 31];
+    let mut rhs = [0.0f64; 31];
+    for a in 0..m {
+        let sa = &ctx.sine_basis[a * EDITOR_POINTS..(a + 1) * EDITOR_POINTS];
+        for b in a..m {
+            let sb = &ctx.sine_basis[b * EDITOR_POINTS..(b + 1) * EDITOR_POINTS];
+            let mut s = 0.0;
+            for i in 0..EDITOR_POINTS {
+                s += sa[i] * sb[i];
+            }
+            g[a][b] = s;
+            g[b][a] = s;
+        }
+        let mut s = 0.0;
+        for i in 0..EDITOR_POINTS {
+            s += sa[i] * r[i];
+        }
+        rhs[a] = s;
+    }
+    // Gauss-Jordan
+    let mut coef = rhs;
+    for p in 0..m {
+        let mut piv = p;
+        for q in (p + 1)..m {
+            if g[q][p].abs() > g[piv][p].abs() {
+                piv = q;
+            }
+        }
+        g.swap(p, piv);
+        coef.swap(p, piv);
+        let d = g[p][p];
+        if d.abs() < 1e-12 {
+            return Err(format!("singular Gram at col {p}"));
+        }
+        for j in 0..m {
+            g[p][j] /= d;
+        }
+        coef[p] /= d;
+        for q in 0..m {
+            if q == p {
+                continue;
+            }
+            let f = g[q][p];
+            if f == 0.0 {
+                continue;
+            }
+            for j in 0..m {
+                g[q][j] -= f * g[p][j];
+            }
+            coef[q] -= f * coef[p];
+        }
+    }
+    let mut ideal = [0.0f64; EDITOR_POINTS];
+    for i in 0..EDITOR_POINTS {
+        let mut v = 0.0;
+        for k in 0..m {
+            v += coef[k] * ctx.sine_basis[k * EDITOR_POINTS + i];
+        }
+        ideal[i] = r[i] - v;
+    }
+    let ideal_rms = rms_err(&[0.0f64; EDITOR_POINTS], &ideal);
+
+    // CMA polish of the bare skeleton (the "realistic" number)
+    let polished = cmaes_polish(&ctx, &skel.cfg, &skel.cfg, &[], &target, budget, seed, &mut timing);
+    render(&polished, EDITOR_POINTS, 0, &mut row);
+    let polish_rms = rms_err(&target, &row);
+    Ok((skel_rms, ideal_rms, polish_rms))
 }
 
 // ---------------------------------------------------------------------------
@@ -931,6 +1171,9 @@ fn fit_one(
     // ---- Step 5b: B1 DFT rival (spectral-comb frames) -------------------------
     cfg = dft_rival(&cfg, target, k_sources, budget, seed, timing);
 
+    // ---- Step 5c: C1 cosine-part rival (cosine-comb frames, REPORT §13) -------
+    cfg = cos_rival(&ctx, &cfg, target, budget, seed, timing);
+
     // ---- Step 6: prune degenerate warps --------------------------------------
     timing.begin();
     let (cfg, _rms) = prune_warps(&cfg, target);
@@ -1380,6 +1623,146 @@ fn dft_rival(
         best = (f, space.apply(&dsk, &u).snapped());
     }
     best.1
+}
+
+/// C1: the COSINE-PART rival (Design C — REPORT §13, 6042_07 case study).
+///
+/// The main pipeline ranks its skeleton against the FULL target, so the
+/// dominant sines occupy the four source slots and the COSINE comb (k ≤ 16
+/// — the only home cosine content has in the mechanism) is left in the
+/// residual, where the sine-only additive warps cannot touch it. E1
+/// (`--diag-swap`): the 1-swap neighbourhood of such a fit is a dead end
+/// (every re-rank lands on the same local-bump source; pre == post). E2
+/// (`--diag-cos`): a skeleton ranked against the target's DC + cos(1..16)
+/// projection, with the ideal sine stack on top, reaches 0.0738 on 07
+/// (main 0.1223, full-span floor 0.0384) — the gap is the skeleton's
+/// spectral assignment, and it is recoverable.
+///
+/// So: run the existing greedy skeleton (Phase::Skeleton) against the
+/// cosine-part target, then the STANDARD polish (add_warps + CMA-ES on the
+/// FULL target — the additive stack takes the sines there), and keep the
+/// best of {main, rival} on true rms. Same space caveat as dft_rival
+/// (rival computed in the combo's transformed space; selection is always
+/// on the natural rms — a transformed-space winner that doesn't hold in
+/// natural space simply loses).
+///
+/// Gate (the rival costs ~a full fit — the skeleton rank is the bulk):
+///   (a) the main is measurably far from the mechanism's FULL-SPAN floor
+///       (main_rms > 1.15 × floor; floor = the 48-term DC+cos1..16+sin1..31
+///       LSQ on the 255 unique grid phases, unclipped — a millisecond, and
+///       the same number the UI's «пол» badge shows), and
+///   (b) the cosine band is present (≥ 8% of the target power — otherwise
+///       the slots have nothing new to carry).
+/// WTEFIT_COSRIVAL: 0 off / 1 always / 2 (SHIP DEFAULT) gated.
+fn cos_rival(
+    ctx: &FitCtx,
+    main_cfg: &RenderCfg,
+    target: &[f64; EDITOR_POINTS],
+    budget: Budget,
+    seed: u64,
+    timing: &mut FitTiming,
+) -> RenderCfg {
+    let gate = std::env::var("WTEFIT_COSRIVAL")
+        .ok()
+        .as_deref()
+        .unwrap_or("2")
+        .to_string();
+    if gate == "0" {
+        return main_cfg.clone();
+    }
+
+    let n = EDITOR_POINTS - 1; // unique grid phases (strictly orthogonal)
+    let nf = n as f64;
+    let mut mean = 0.0;
+    for i in 0..n {
+        mean += target[i];
+    }
+    mean /= nf;
+    // DFT of the target: cos k=1..16 coefficients (+ the gate quantities:
+    // cosine-band point-sum power and the full-span floor).
+    let mut cc = [0.0f64; 17];
+    let mut cos_power = 0.0;
+    let mut floor_power = 0.0; // captured by DC + cos1..16 + sin1..31
+    for k in 1..=31usize {
+        let w = 2.0 * std::f64::consts::PI * k as f64 / nf;
+        let mut c = 0.0;
+        let mut s = 0.0;
+        for i in 0..n {
+            let x = target[i] - mean;
+            c += x * (w * i as f64).cos();
+            s += x * (w * i as f64).sin();
+        }
+        if k <= 16 {
+            cc[k] = 2.0 * c / nf;
+        }
+        // point-sum power of a harmonic part on the unique-phase grid:
+        // x_i = A·cos(k t_i) -> Σx² = A²·n/2 = 2c²/n
+        let pc = 2.0 * c * c / nf;
+        let ps = 2.0 * s * s / nf;
+        if k <= 16 {
+            cos_power += pc;
+            floor_power += pc + ps;
+        } else {
+            floor_power += ps; // k 17..31: only the sine part is in-span
+        }
+    }
+    floor_power += mean * mean * nf; // DC
+    let total_power = {
+        let mut t = 0.0;
+        for i in 0..EDITOR_POINTS {
+            t += target[i] * target[i];
+        }
+        t
+    };
+    let cos_share = cos_power / total_power.max(1e-30);
+    // floor = the RESIDUAL after the full-span projection (not the captured
+    // part — that is the target's in-span content, ~the target rms itself)
+    let floor_rms = ((total_power - floor_power).max(0.0) / EDITOR_POINTS as f64).sqrt();
+
+    if gate == "2" {
+        let mut mrow = vec![0.0f64; EDITOR_POINTS];
+        render(main_cfg, EDITOR_POINTS, 0, &mut mrow);
+        let main_rms = rms_err(target, &mrow);
+        if !(cos_share >= 0.08 && main_rms > 1.15 * floor_rms) {
+            return main_cfg.clone();
+        }
+    }
+
+    // Rival target: the DC + cos(1..16) part (periodic: point n re-uses
+    // phase 0). The skeleton works to carry the cosine comb; the additive
+    // stack (in the polish below, on the FULL target) takes the sines.
+    let mut tc = [0.0f64; EDITOR_POINTS];
+    for i in 0..EDITOR_POINTS {
+        let t = (i % n) as f64;
+        let mut v = mean;
+        for k in 1..=16usize {
+            v += cc[k] * (2.0 * std::f64::consts::PI * k as f64 * t / nf).cos();
+        }
+        tc[i] = v;
+    }
+
+    timing.begin();
+    let skel = fit_one(&tc, budget, seed, timing, Phase::Skeleton, None);
+    timing.end("cosrival_skel");
+    let mut cfg = skel.cfg;
+    timing.begin();
+    cfg = add_warps(ctx, &cfg, target, budget);
+    cfg = cmaes_polish(ctx, &cfg, &cfg, std::slice::from_ref(&cfg), target, budget, seed, timing);
+    let (cfg, _) = prune_warps(&cfg, target);
+    timing.end("cosrival_polish");
+
+    // Best of {main, rival} on TRUE rms.
+    let mut rrow = vec![0.0f64; EDITOR_POINTS];
+    render(&cfg, EDITOR_POINTS, 0, &mut rrow);
+    let rival_rms = rms_err(target, &rrow);
+    let mut mrow = vec![0.0f64; EDITOR_POINTS];
+    render(main_cfg, EDITOR_POINTS, 0, &mut mrow);
+    let main_rms = rms_err(target, &mrow);
+    if rival_rms < main_rms {
+        cfg
+    } else {
+        main_cfg.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------

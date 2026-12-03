@@ -2,7 +2,9 @@
  * Fit one .wav (a single waveform period) to a WaveConfig recipe.
  *
  * `bytes` — the full .wav file bytes.
- * `budget` — "fast" (default) or "precise".
+ * `budget` — accepted for compatibility; there is a single budget now
+ * (the old "precise" was removed — REPORT §12). The returned contract's
+ * `budget` field is always "fast".
  * Returns the JSON string of the fit result; `Err` on unparseable/unsupported
  * wav input.
  * @param {Uint8Array} bytes

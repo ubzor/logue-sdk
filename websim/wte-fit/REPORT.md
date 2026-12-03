@@ -957,3 +957,136 @@ of the file, the fit may legitimately fall short) and «clip фит N%»
 be pulled back). Both read the additive contract fields
 `targetClippedPct`/`fitClippedPct` (`#[serde(default)]` — old `.fit.json`
 files simply don't show them).
+
+## 12. Budget unification — "precise" removed (2026-12-03)
+
+After Ultra, the user asked the natural question: fast and precise came out
+**identical** on 6042_04 (and a couple of other frames), and "tiny"
+differences elsewhere — why does precise exist at all? The corpus data
+(10 frames run in BOTH budgets, same seed) answers it:
+
+| frame | fast | precise | Δ rms |
+|---|---|---|---|
+| 00, 08, 25, 32 | — | — | **bit-identical recipe** |
+| 02-class (04, 16, 21, 40) | — | — | ≤ 0.0006 (noise-scale, both directions) |
+| 24 | 0.1615 | 0.1533 | −0.0083 |
+| 52 | 0.1836 | 0.1734 | −0.0102 |
+| 60 | 0.2639 | 0.2591 | −0.0048 |
+
+Two of ten frames gain ≤1%; the rest are identical. The cause is
+structural, not accidental:
+
+1. **The plateau stop cuts both budgets in the same basin** (window 25 /
+   tol 1e-6 / floor 3e-5, §7.4): once the search converges, extra CMA evals
+   do nothing — 80k vs 12k evals both stop at the same local optimum.
+2. **The init got too good**: the DFT rival + per-block additive LSQ start
+   near the wire-grid optimum, so the main CMA basin is entered already
+   solved — there is no long-tail polish left for "precise" to buy.
+
+Decisions:
+
+- **One budget** (`Budget` is now a unit struct; the constants are the
+  former "fast" values). `wtefit-cli --precise` is gone (`--fast` stays as
+  an accepted no-op for old scripts); the wasm `fit_wav(bytes, budget)`
+  signature is kept (any string maps to the single budget — old callers
+  work); the contract's `budget` field is always `"fast"` now (old
+  `.fit.json` files with `"precise"` keep loading — the field is
+  display-only).
+- **UI**: the budget `<select>` is gone; the Fit button title carries the
+  time hint (≈0.5–1.5 min in the browser); the meaningless "fast" badge in
+  the metrics row is replaced by the new «пол» floor badge (§13.3).
+- The old precise numbers in §7–§11 stand as history; the precise corpus
+  baseline is no longer tracked.
+
+## 13. 6042_07 — the rounded corners, and the cosine-part rival (Design C)
+
+### 13.1 The case
+
+User report after Ultra: 07's corners are still rounded (04's came back,
+07's did not). 07 fast: rmsErr 0.1223, rel 22.9%, badge «механизм
+ограничен: 9%» — i.e. only 9% of the residual is structurally
+unreachable, 91% lives in harmonics the mechanism CAN produce. So the
+badge said "the mechanism is fine" while the fit looked visibly wrong.
+
+Spectrum decomposition (DFT on the 255 unique grid phases):
+
+| quantity | value |
+|---|---|
+| target power in the mechanism's full span (DC + cos 1..16 + sin 1..31) | **99.5%** |
+| full-span LSQ floor (the best any in-span structure can do) | **0.0384** |
+| DFT rival (Design B — top-4 cosines only, §9) | 0.1416 |
+| main pipeline (shipped B+ / Ultra) | **0.1223** |
+
+The target is a 32-partial sum almost exactly; the fitter is 3.2× above the
+floor. The recipe: FM Sine h=0.75 + Ring Sine h=1.07 + Cubed h=3.33 +
+Half Sine h=5.33 (Sum, mirror) — the greedy skeleton ranked single sources
+against the FULL target, so the dominant SINES (k=1: 0.539, k=3: 0.27,
+k=4: 0.233) won the four source slots, and the COSINE comb (k=2: 0.19,
+k=1: 0.155, k=4: 0.109, k=5: 0.083, k=14: 0.095, k=8..10: ~0.07, … — 12–14
+live cosines, 15.9% of the target power) was left in the residual. Additive
+warps are sine-only by design (§9), so nothing in the recipe could add it
+back.
+
+### 13.2 Two probes (`--diag-swap`, `--diag-cos`)
+
+**E1 — is the better recipe one discrete swap away?** `--diag-swap`
+re-ranks every slot against the FINAL residual (φ16 screen → 256-φ rescan
+of the top 10) and CMA-polishes the top-2 swaps. Result on 07: every slot's
+re-rank lands on the same "Wave Pkt h≈8" (a local bump — the residual's
+single best source match), the best swap PRE-polish is 0.133 (worse than
+the base 0.122), and pre == post after 6k CMA evals (clipped flat
+plateau). **The 1-swap neighbourhood is a dead end** — the fix requires a
+JOINT re-assignment of the slots.
+
+**E2 — what if the skeleton worked on the cosines?** `--diag-cos` runs the
+existing greedy skeleton (Phase::Skeleton) against the target's DC +
+cos(1..16) DFT projection, then measures the ideal sine stack on top:
+skeleton 0.481 (weak — the cosine comb is low-amplitude), ideal additive
+**0.0738**, CMA-polished skeleton 0.401. And the same ideal-additive
+measurement on the MAIN skeleton (via the JS mirror): **0.1210** — no
+gain. So the additive machinery is already doing everything it can for
+each skeleton; **the skeleton's spectral assignment is the bottleneck**,
+and a cosine-aware skeleton recovers most of the gap.
+
+### 13.3 The shipped fix — Design C rival
+
+`cos_rival` (step 5c of the pipeline, after the Design B rival):
+
+1. DFT of the target → cos 1..16 coefficients, the cosine-band power
+   share, and the FULL-SPAN floor (the residual after the 48-term
+   DC+cos1..16+sin1..31 projection — the same number the UI's «пол» badge
+   now shows; computed on the 255 unique phases, where the basis is
+   strictly orthogonal).
+2. **Gate** (the rival costs ~a full fit — its skeleton rank is the bulk):
+   run only when `cos_share ≥ 8%` **and** `main_rms > 1.15 × floor`.
+   04 (ratio 1.40, share 16.6%) → runs and wins; 21 (ratio 0.97) →
+   skipped; sine-dominant frames → skipped.
+3. Rival: greedy skeleton (existing machinery) on the cosine-part target,
+   then the STANDARD polish — `add_warps` + CMA-ES on the FULL target
+   (the additive stack takes the sines there) + `prune_warps`. Best of
+   {main, rival} on true rms — it can never regress the selection.
+   `WTEFIT_COSRIVAL`: 0 off / 1 always / 2 (ship default) gated.
+
+Result on 07: **0.1223 → 0.0721** (−41%), maxErr 0.320 → 0.252, in the
+shape of a 4-slot cosine skeleton (Cubed h=1.76, Ring Sine h=2.07/3.51,
+Wave Pkt h=10.67) + the additive 32-partial stack. 04 also improves
+(0.0564 → 0.0533 — its ratio is 1.40, the rival's cosine skeleton wins
+there too).
+
+The UI gains the floor badge («пол X%» = full-span floor as % of the
+target rms, `spanFloorPct` in `ceiling.ts` — a pure-JS 48-term DFT on
+`fitResult.target`, no contract change) so the two regimes are visible in
+one row: 04 → rel 10.4% vs пол 7.4% (at the floor — mechanism limit),
+07 → rel 22.9% vs пол 7.2% (far above — the optimizer/structure, now
+addressed by the rival).
+
+| gate | result |
+|---|---|
+| corpus fast 64 (vs the Ultra baseline) | **19 improved / 45 same / 0 regressed**; mean 0.1077 → **0.1017**; top: 07 −0.0502, 34 −0.0490, 31 −0.0415, 62 −0.0323, 32 −0.0278, 17 −0.0264, 29 −0.0206, 38 −0.0185, 53 −0.0174, 22 −0.0164, 33 −0.0152, 52 −0.0148 |
+| wall time | median 22.7 s (Ultra baseline 22.1 s); the rival runs on 22/64 frames (the gate fires on cosine-comb material); p90 48 s / max 58 s |
+| cargo test | 16/16 |
+| wte-wire round-trip | ALL PASS (unchanged — no wire changes) |
+| mirror (Rust↔JS) | 1.5e-14 (unchanged) |
+| three-way selfcheck | rust↔js 8.6e-16, C++ 1.645e-4 (unchanged) |
+| svelte-check | 0 err / 3 pre-existing warn |
+| wtefit wasm | regenerated; Node↔native: recipe bit-identical, metrics ≤6e-16 rel (platform libm) |

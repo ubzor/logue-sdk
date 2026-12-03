@@ -187,7 +187,7 @@
 	import { COMBINE_MODES, SOURCE_TYPES, WARP_TYPES } from '$lib/editor/types';
 	import { renderWave, EDITOR_POINTS } from '$lib/wavetable/render';
 	import { LISTEN, playSegment, renderFrame } from '$lib/importWave/listen';
-	import { ceilingPct } from '$lib/importWave/ceiling';
+	import { ceilingPct, spanFloorPct } from '$lib/importWave/ceiling';
 	import SourceEdit from '$lib/components/SourceEdit.svelte';
 
 	// Parser output cap (parseWavFrameImpl returns WAV_ERR_RANGE=-5 for files
@@ -221,7 +221,7 @@
 	let fitResult = $state(null); // parsed fit JSON: {version,source,points,config,metrics,budget,ms}
 	let localStore = $state(null); // LocalRecipeStore | null — SourceEdit binds to it
 	let fitting = $state(false);
-	let fitBudget = $state('fast'); // 'fast' | 'precise'
+
 	let fitElapsed = $state(0); // seconds (float), ticked by a 100 ms interval
 	let fitError = $state('');
 
@@ -356,20 +356,19 @@
 		fitError = '';
 	}
 
-	// runFit(budget) -> Promise resolving to the applied fit JSON (or null on
+	// runFit() -> Promise resolving to the applied fit JSON (or null on
 	// error — the message lands in fitError). Guards: no raw .wav bytes -> no
 	// fit; an in-flight fit -> the SAME promise (re-entrant calls are safe).
 	// Before sending, ensureFitWorker() (module scope) re-verifies the worker
 	// with a ping and rebuilds once if needed; a worker that can't be made
 	// live becomes a normal fitError, never a hang.
-	async function runFit(budget = 'fast') {
+	async function runFit() {
 		if (fitting && fitPromise) return fitPromise;
 		if (!fitBytes) {
 			fitError = 'нет загруженного .wav — для фита нужны сырые байты файла';
 			return null;
 		}
 		fitError = '';
-		fitBudget = budget;
 		fitting = true;
 		fitStart = Date.now();
 		fitElapsed = 0;
@@ -420,7 +419,7 @@
 		} else if (fitDone && fitWorker) {
 			// Live worker: send the fit. No transfer list — the ~1 KB byte
 			// copy is negligible.
-			fitWorker.postMessage({ bytes: fitBytes, budget });
+			fitWorker.postMessage({ bytes: fitBytes, budget: 'fast' });
 		}
 		return p;
 	}
@@ -619,6 +618,17 @@
 		return t && f && t.length === f.length ? ceilingPct(t, f) : null;
 	});
 
+	// «пол X%» — the mechanism's full-span floor (best rms any 32-partial
+	// additive structure could reach, as % of the target rms — see
+	// spanFloorPct). Compares against `rel`: rel ≈ floor → the mechanism is
+	// the limit; rel ≫ floor → the optimizer hasn't found the recipe yet.
+	// Depends only on fitResult.target — recomputed on fit apply, not on
+	// local-recipe edits.
+	const floor = $derived.by(() => {
+		const t = fitResult ? fitResult.target : null;
+		return t ? spanFloorPct(t) : null;
+	});
+
 	$effect(() => {
 		void samples;
 		void busy;
@@ -737,7 +747,7 @@
 	// Debug hook (like window.__wvt3d in WaveTableView3D): lets the console /
 	// Playwright feed a byte array straight into the import pipeline, kick
 	// the fitter, and drive the A/B listen. loadFile(file) -> Promise
-	// (resolves once the file is processed); fitNow(budget='fast') -> Promise
+	// (resolves once the file is processed); fitNow() -> Promise
 	// resolving to the applied fit JSON (null on error — see fitError / the
 	// ✕ badge in the DOM); listen('orig'|'fit'|'ab') -> Promise; renderFrame
 	// is the PURE listen renderer (headless tests compare it sample-for-
@@ -745,7 +755,7 @@
 	if (typeof window !== 'undefined') {
 		window.__importWave = {
 			loadFile,
-			fitNow: (budget = 'fast') => runFit(budget),
+			fitNow: () => runFit(),
 			listen: (kind = 'ab') => playListen(kind),
 			/** Current transport state — 'none' | 'orig' | 'fit' | 'ab' (smoke tests). */
 			playing: () => playing,
@@ -855,25 +865,17 @@
 			}}
 		/>
 
-		<!-- Fit controls: budget select + Fit button. Disabled until a .wav
-		     is loaded (fitBytes) or while a fit is in flight; the badge
-		     shows the elapsed seconds (100 ms interval). -->
+		<!-- Fit control: single budget (the old fast/precise select was
+		     removed — REPORT §12; ≈0.5–2 min in the browser). Disabled
+		     until a .wav is loaded (fitBytes) or while a fit is in flight;
+		     the badge shows the elapsed seconds (100 ms interval). -->
 		<div class="flex items-center gap-2 flex-wrap text-xs">
-			<select
-				class="select select-primary select-xs"
-				bind:value={fitBudget}
-				disabled={fitting}
-				title="Fit budget: fast (≈0.5–1.5 min in the browser) or precise (≈1.5–3 min, more CMA polish)"
-			>
-				<option value="fast">fast (≈0.5–1.5 min)</option>
-				<option value="precise">precise (≈1.5–3 min)</option>
-			</select>
 			<button
 				type="button"
 				class="btn btn-primary btn-xs"
 				disabled={!fitBytes || fitting}
-				onclick={() => void runFit(fitBudget)}
-				title="Fit the loaded .wav into a WaveConfig recipe (Rust fitter in a Web Worker; result is tab-local only)"
+				onclick={() => void runFit()}
+				title="Fit the loaded .wav into a WaveConfig recipe (Rust fitter in a Web Worker, ≈0.5–2 min — some frames take longer when the fitter also tries a cosine-skeleton structure; result is tab-local only)"
 			>
 				Fit
 			</button>
@@ -945,9 +947,14 @@
 						clip фит {fitResult.metrics.fitClippedPct.toFixed(1)}%
 					</span>
 				{/if}
-				<span class="badge badge-soft badge-sm font-mono" title="Fit budget">
-					{fitResult.budget}
-				</span>
+				{#if floor != null && fitResult.metrics.targetRms > 0}
+					<span
+						class="badge badge-soft badge-sm font-mono"
+						title="Пол механизма: лучший rms (в % от rms цели), который могла бы дать идеальная структура «4 источника + аддитивные синусы 1..31». Сравните с rel: если rel ≈ полу — упёрлись в механизм, дальше помогает только расширение каталога; если rel заметно выше пола — рецепт ещё можно найти (поиск не дошёл, не механизм)."
+					>
+						пол {floor.toFixed(1)}%
+					</span>
+				{/if}
 				<span class="badge badge-soft badge-sm font-mono" title="Fitter wall time">
 					{fmtMs(fitResult.ms)}
 				</span>

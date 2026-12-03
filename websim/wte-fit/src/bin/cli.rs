@@ -1,10 +1,13 @@
 //! wtefit-cli — native command-line front-end.
 //!
 //! Usage:
-//!   wtefit-cli <file.wav> [--fast | --precise] [--seed N] [--out FILE]
+//!   wtefit-cli <file.wav> [--fast] [--time] [--diag-sym] [--diag-swap]
+//!       [--seed N] [--out FILE]
 //!       Fit one wav to a WaveConfig recipe. The JSON result (the fixed
 //!       contract: version/source/points/config/metrics/budget/ms) goes to
 //!       stdout, or to FILE with --out. A one-line summary goes to stderr.
+//!       --diag-sym / --diag-swap print diagnostics to stderr and exit
+//!       (REPORT §13); --diag-swap's CMA polish is capped by WTEFIT_CMA_EVALS.
 //!
 //!   wtefit-cli --render <recipe.json> [--frame N]
 //!       Render a WaveConfig (the "config" object of a fit result — the bare
@@ -30,8 +33,9 @@ use wte_fit::types::WaveConfig;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: wtefit-cli <file.wav> [--fast | --precise] [--seed N] [--out FILE]\n\
-         \x20      wtefit-cli --render <recipe.json> [--frame N]\n\
+        "usage: wtefit-cli <file.wav> [--fast] [--time] [--diag-sym] [--diag-swap]\n\
+         \x20                             [--seed N] [--out FILE]\n\
+         \x20      wtefit-cli --render <recipe.json> [--frame N] [--bench N]\n\
          \x20      wtefit-cli --version"
     );
     std::process::exit(1);
@@ -140,18 +144,21 @@ fn main() {
 
     // ---- fit mode ------------------------------------------------------------
     let mut wav_path: Option<String> = None;
-    let mut budget = Budget::Fast;
+    let budget = Budget; // single budget ("precise" removed — REPORT §12)
     let mut seed: u64 = 12345;
     let mut out_path: Option<String> = None;
     let mut do_time = false;
     let mut diag_sym = false;
+    let mut diag_swap = false;
+    let mut diag_cos = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--fast" => budget = Budget::Fast,
-            "--precise" => budget = Budget::Precise,
+            "--fast" => {} // accepted no-op (single budget; old scripts)
             "--time" => do_time = true,
             "--diag-sym" => diag_sym = true,
+            "--diag-swap" => diag_swap = true,
+            "--diag-cos" => diag_cos = true,
             "--seed" => {
                 i += 1;
                 seed = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(seed);
@@ -200,6 +207,57 @@ fn main() {
             line.push_str(&format!("  i={inv} m={mir}: skel={s:.5} full={f:.5}   "));
         }
         eprintln!("{line}");
+        return;
+    }
+
+    // ---- --diag-swap: nearest 1-swap skeleton recipes (E1 probe) ----------
+    if diag_swap {
+        let (cfg, rows) = match wte_fit::fit::swap_diagnosis(&bytes, budget, seed) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        };
+        // base rms (the target is re-resampled here — the diag returns the
+        // config + rows only)
+        let w = wte_fit::wav::parse(&bytes).unwrap();
+        let target = wte_fit::resample::to_256(&w.samples);
+        let rcfg = wte_fit::mech::RenderCfg::from_wave(&cfg).unwrap();
+        let mut base = vec![0.0f64; wte_fit::types::EDITOR_POINTS];
+        wte_fit::mech::render(&rcfg, wte_fit::types::EDITOR_POINTS, 0, &mut base);
+        eprintln!(
+            "[wtefit:diag-swap] {} ({}): base rms={:.5}",
+            source_name,
+            budget.name(),
+            wte_fit::mech::rms_err(&target, &base)
+        );
+        for (s, ty, h, pre, post) in &rows {
+            eprintln!(
+                "  slot {s} <- {ty} h={h:.3}: pre={pre:.5} post={post:.5}"
+            );
+        }
+        return;
+    }
+
+    // ---- --diag-cos: cosine-part skeleton rival (E2 probe) ----------------
+    if diag_cos {
+        let (skel_rms, ideal_rms, polish_rms) =
+            match wte_fit::fit::cos_rival_diagnosis(&bytes, budget, seed) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            };
+        eprintln!(
+            "[wtefit:diag-cos] {} ({}): skeleton-on-cos-part rms={:.5} | ideal additive (unclipped lower bound)={:.5} | CMA-polished skeleton={:.5}",
+            source_name,
+            budget.name(),
+            skel_rms,
+            ideal_rms,
+            polish_rms
+        );
         return;
     }
 

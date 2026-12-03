@@ -19,7 +19,7 @@
 //
 // Protocol (documented for ImportWave.svelte + headless smoke tests):
 //   IN  (main -> worker): postMessage({ ping: true })                      // ready handshake
-//                          postMessage({ bytes: Uint8Array, budget: 'fast' | 'precise' })
+//                          postMessage({ bytes: Uint8Array, budget: 'fast' })
 //   OUT (worker -> main): postMessage({ ok: true,  ping: true, ms: 0 })    // ready ack
 //                          postMessage({ ok: true,  json: string, ms: number })
 //                          postMessage({ ok: false, error: string, ms: number })
