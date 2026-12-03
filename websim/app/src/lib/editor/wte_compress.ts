@@ -22,7 +22,8 @@
 // decodes the compact stream.
 
 import { deflate } from 'pako';
-import { WARP_META } from './types';
+import { WARP_META, WAVESHAPE_MODES, CZ_WINDOWS, SOURCE_TYPES } from './types';
+import type { ParamSpec, WarpParams, WaveshapeMode, CzWindow, WarpType } from './types';
 
 // ---- catalog constants (mirror types.ts / osc_wte_doc.h) -------------------
 const WAVE_COUNT = 16;
@@ -41,6 +42,16 @@ const WARP_TYPE_ORDER = [
 ];
 function warpTypeIdx(name: string): number {
   const i = WARP_TYPE_ORDER.indexOf(name);
+  return i >= 0 ? i : 0;
+}
+
+// SOURCE-catalog order (index == the 5-bit wire source type, in the SAME
+// order the C++ decoder expects — see SOURCE_TYPES in types.ts and the
+// type switch in osc_wte_render.h). Distinct from warpTypeIdx: the source
+// and warp catalogs only coincide by accident for the first few names, so
+// reusing warpTypeIdx() here scrambled every non-matching source type.
+function sourceTypeIdx(name: string): number {
+  const i = (SOURCE_TYPES as readonly string[]).indexOf(name);
   return i >= 0 ? i : 0;
 }
 
@@ -135,21 +146,36 @@ function crc32(data: Uint8Array): number {
 }
 
 // ---- param helpers ----------------------------------------------------------
-// Normalize a WarpItem's {key: value} params into a fixed p0..p8 array in
-// catalog order (mirrors serializeWarp in serialize.ts). Missing keys take the
-// catalog default. `typeIdx` selects the warp; `params` is the record.
-function warpParamsArray(typeIdx: number, params: Record<string, number>): number[] {
-  const name = WARP_TYPE_ORDER[typeIdx];
-  const meta = WARP_META[name];
-  const out = new Array(MAX_WARP_PARAMS).fill(0);
-  if (meta && params) {
-    for (let p = 0; p < meta.params.length && p < MAX_WARP_PARAMS; p++) {
-      const key = meta.params[p].key;
-      const v = params[key];
-      out[p] = typeof v === 'number' ? v : meta.params[p].def;
-    }
+// Map ONE WarpItem param slot to the FLOAT the wire carries. Params are
+// walked in catalog order (WARP_META[type].params — the same key order the
+// C++ catalog wte_warp_meta uses, so p[0], p[1], ... line up 1:1):
+//   'number' -> the number itself (missing/unknown -> catalog def);
+//   'mode'   -> index in WAVESHAPE_MODES (0..3), carried in [0,4); the C++
+//               renderer recovers the enum with mode = (uint8_t)(p + 0.5f);
+//   'window' -> index in CZ_WINDOWS (0..2), carried in [0,2) (the C++
+//               renderer keeps the float; the CZ Reso approximation does not
+//               use the window, but the slot is serialized for parity);
+//   'math'   -> null: the C++ catalog has 0 params for Math (the F expression
+//               is dropped in the C++ port), so nothing is serialized and the
+//               mask stays 0.
+function wireParamValue(
+  type: string,
+  spec: ParamSpec,
+  params: WarpParams,
+): number | null {
+  if (spec.kind === 'math') return null;
+  const v = params ? params[spec.key] : undefined;
+  if (spec.kind === 'mode') {
+    const s = (typeof v === 'string' ? v : spec.def) as WaveshapeMode;
+    const i = WAVESHAPE_MODES.indexOf(s);
+    return i >= 0 ? i : 0;
   }
-  return out;
+  if (spec.kind === 'window') {
+    const s = (typeof v === 'string' ? v : spec.def) as CzWindow;
+    const i = CZ_WINDOWS.indexOf(s);
+    return i >= 0 ? i : 0;
+  }
+  return typeof v === 'number' ? v : (spec.def as number);
 }
 
 // A warp param is at default when its quantized value equals the catalog
@@ -168,12 +194,22 @@ function writeWarp(w: BitWriter, warp: any) {
   w.put(typeIdx, 4);
   w.put(enabled ? 1 : 0, 1);
   const name = WARP_TYPE_ORDER[typeIdx];
-  const meta = WARP_META[name];
-  const paramCount = meta ? meta.params.length : 0;
-  const p = warpParamsArray(typeIdx, warp?.params || {});
+  const meta = WARP_META[name as WarpType];
+  // The C++ catalog (wte_warp_meta) has 0 params for Math — the TS-only 'F'
+  // expression is dropped in the C++ port, so the mask is 0 and no q12 bits
+  // follow (writing them would desync the decoder's bit stream).
+  const paramCount = name === 'Math' ? 0 : (meta ? meta.params.length : 0);
+  const p = new Array<number>(paramCount).fill(0);
+  const def = new Array<number>(paramCount).fill(0);
+  for (let i = 0; i < paramCount; i++) {
+    const val = wireParamValue(name, meta.params[i], warp?.params || {});
+    const d = wireParamValue(name, meta.params[i], {});
+    p[i] = val == null ? d! : val;
+    def[i] = d == null ? 0 : d;
+  }
   let mask = 0;
   for (let i = 0; i < paramCount && i < MAX_WARP_PARAMS; i++) {
-    if (!paramIsDefault(typeIdx, i, p[i], meta.params[i].def)) mask |= (1 << i);
+    if (!paramIsDefault(typeIdx, i, p[i], def[i])) mask |= (1 << i);
   }
   w.put(mask, 9);
   for (let i = 0; i < paramCount && i < MAX_WARP_PARAMS; i++) {
@@ -196,27 +232,39 @@ export function compressWteDoc(waves: any[]): Uint8Array {
   for (let f = 0; f < WAVE_COUNT; f++) {
     const wave = waves[f] || null;
     w.put(combineIdx(wave ? wave.combine : 'Sum'), 3);
-    w.put(wave && wave.invert ? 1 : 0, 1);
-    w.put(wave && wave.mirror ? 1 : 0, 1);
+    w.put(wave && wave.modifiers?.invert ? 1 : 0, 1);
+    w.put(wave && wave.modifiers?.mirror ? 1 : 0, 1);
 
     for (let s = 0; s < SOURCES_PER_WAVE; s++) {
       const src = wave ? (wave.sources?.[s] || null) : null;
       const enabled = !!(src && src.enabled);
       w.put(enabled ? 1 : 0, 1);
       if (enabled) {
-        w.put(warpTypeIdx(src.type), 5);
+        w.put(sourceTypeIdx(src.type), 5); // 5-bit SOURCE type (NOT warpTypeIdx)
         w.put(q8HarmonicQuant(src.harmonic), 8);
         w.put(q8PhaseQuant(src.phase), 8);
         w.put(q8GainQuant(src.gain), 8);
         w.put(q8BiasQuant(src.bias), 8);
       }
-      const psr = (src && src.psr) || [];
-      const pc = Math.min(psr.length, MAX_WARPS_PER_STACK);
+      // Per-source warp stack for slot s (WaveConfig.perSourceWarp[s]). The
+      // 3-bit psr_count field cannot carry 8 — 8 would be written as 000b and
+      // DECODE as zero warps (a format bug; the format is intentionally left
+      // untouched) — so clamp to 7 and warn instead of emitting a silent 0.
+      const psr = (wave && wave.perSourceWarp?.[s]) || [];
+      if (psr.length > 7) {
+        console.warn(
+          `wte_compress: wave ${f} source ${s}: perSourceWarp has ${psr.length} ` +
+          `warps; only the first 7 fit the 3-bit psr_count field (8 encodes as ` +
+          `0) — truncating`,
+        );
+      }
+      const pc = Math.min(psr.length, 7);
       w.put(pc, 3);
       for (let k = 0; k < pc; k++) writeWarp(w, psr[k]);
     }
 
-    const out = (wave && wave.out) || [];
+    // Output warp stack (WaveConfig.outputWarp; 4-bit count, up to 8 is legal).
+    const out = (wave && wave.outputWarp) || [];
     const oc = Math.min(out.length, MAX_WARPS_PER_STACK);
     w.put(oc, 4);
     for (let k = 0; k < oc; k++) writeWarp(w, out[k]);
