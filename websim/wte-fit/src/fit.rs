@@ -288,7 +288,11 @@ pub fn fit_bytes_timed(
     let abs = std::env::var("WTEFIT_SYM_ABS").ok().and_then(|s| s.parse().ok()).unwrap_or(2e-2);
     let cutoff = k * skel[0].2 + abs;
 
-    let mut best: Option<(RenderCfg, Metrics)> = None;
+    // Stage-0 minimal-voices tie-break (REPORT §14): a candidate within the
+    // source-prune tolerance (max(1e-3, 0.25%·targetRms)) of the current best
+    // wins ONLY if it uses fewer voices. Equal voice count → strict rms.
+    let voice_count = |c: &RenderCfg| c.src.iter().filter(|s| s.enabled).count();
+    let mut best: Option<(RenderCfg, Metrics, usize)> = None;
     for (i, e) in skel.iter().enumerate() {
         let (invert, mirror, s, p) = (e.0, e.1, e.2, &e.3);
         // The best skeleton always gets the full pipeline; the rest only if
@@ -314,11 +318,21 @@ pub fn fit_bytes_timed(
         let mut row = vec![0.0f64; EDITOR_POINTS];
         render(&cfg, EDITOR_POINTS, 0, &mut row);
         let m = compute_metrics(&target, &row); // NATURAL space (original wav)
-        if best.as_ref().map_or(true, |(_, bm)| m.rms_err < bm.rms_err) {
-            best = Some((cfg, m));
+        let k = voice_count(&cfg);
+        let wins = best.as_ref().map_or(true, |(_, bm, bm_k)| {
+            if m.rms_err < bm.rms_err {
+                true
+            } else if m.rms_err <= bm.rms_err + 1e-3_f64.max(0.0025 * bm.target_rms) && k < *bm_k {
+                true
+            } else {
+                false
+            }
+        });
+        if wins {
+            best = Some((cfg, m, k));
         }
     }
-    let (cfg, m) = best.unwrap();
+    let (cfg, m, _k) = best.unwrap();
 
     let name = source_name
         .map(|s| {
@@ -540,10 +554,10 @@ pub fn cos_rival_diagnosis(
 ) -> Result<(f64, f64, f64), String> {
     let w = wav::parse(bytes).map_err(|e| format!("wav: {e:?}"))?;
     let target = resample::to_256(&w.samples);
-    let N = EDITOR_POINTS - 1; // unique phases (strictly orthogonal grid)
-    let n = N as f64;
+    let npts = EDITOR_POINTS - 1; // unique phases (strictly orthogonal grid)
+    let n = npts as f64;
     let mut mean = 0.0;
-    for i in 0..N {
+    for i in 0..npts {
         mean += target[i];
     }
     mean /= n;
@@ -551,15 +565,15 @@ pub fn cos_rival_diagnosis(
     for k in 1..=16usize {
         let w = 2.0 * std::f64::consts::PI * k as f64 / n;
         let mut c = 0.0;
-        for i in 0..N {
+        for i in 0..npts {
             c += (target[i] - mean) * (w * i as f64).cos();
         }
         cc[k] = 2.0 * c / n;
     }
-    // the cosine-part target (periodic in t: point N re-uses phase 0)
+    // the cosine-part target (periodic in t: point npts re-uses phase 0)
     let mut tc = [0.0f64; EDITOR_POINTS];
     for i in 0..EDITOR_POINTS {
-        let t = (i % N) as f64;
+        let t = (i % npts) as f64;
         let mut v = mean;
         for k in 1..=16usize {
             v += cc[k] * (2.0 * std::f64::consts::PI * k as f64 * t / n).cos();
@@ -927,6 +941,9 @@ enum Phase {
 struct FitParts {
     cfg: RenderCfg,
     slot_tops: Vec<Vec<SlotCand>>,
+    // Stage-0: the greedy cfg + skeleton rms after each committed slot
+    // (k = 1..k_max) — the minimal-voices pass re-polishes the smaller ones.
+    snapshots: Vec<(RenderCfg, f64)>,
 }
 
 /// One full fit for a (transformed) target, modifier-free. The symmetry flags
@@ -949,10 +966,12 @@ fn fit_one(
     // ---- Step 2: greedy skeleton (Sum) -------------------------------------
     // (or the pre-pass skeleton passed in `cached` — the loop is skipped)
     let mut slot_tops: Vec<Vec<SlotCand>> = Vec::new();
+    let mut snapshots: Vec<(RenderCfg, f64)> = Vec::new();
     if cached.is_some() {
         let c = cached.unwrap();
         cfg = c.cfg.clone();
         slot_tops = c.slot_tops.clone();
+        snapshots = c.snapshots.clone();
     } else {
         let rms_prev0 = rms_err(target, &[0.0f64; EDITOR_POINTS]);
         let mut rms_prev = rms_prev0;
@@ -1071,23 +1090,36 @@ fn fit_one(
             cands.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap());
             timing.end("score");
             let best_cand = &cands[0];
-            if rms_prev - best_cand.score < 1e-4 {
+            // Stage-0 (REPORT §14): the old 1e-4 floor meant the skeleton
+            // committed a slot for ANY measurable improvement, so every corpus
+            // frame ended at k=4 — three of the four voices on a near-pure
+            // target. 1e-3 (10×) is the shipped stop; calibrate via
+            // WTEFIT_SKEL_STOP if the corpus gate disagrees.
+            let stop = std::env::var("WTEFIT_SKEL_STOP")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1e-3);
+            if rms_prev - best_cand.score < stop {
                 break; // no meaningful improvement
             }
             cfg.src[slot] = source_from_cand(best_cand);
             rms_prev = best_cand.score;
             slot_tops.push(cands);
+            // Stage-0: snapshot this k — the minimal-voices pass (step 7)
+            // re-polishes the smaller-k snapshots so a structurally leaner
+            // recipe can win the (rms, min-k) selection.
+            snapshots.push((cfg.clone(), rms_prev));
     }
     }
     let k_sources = slot_tops.len();
     if k_sources == 0 {
         // nothing to fit — modifiers + empty recipe
-        return FitParts { cfg, slot_tops };
+        return FitParts { cfg, slot_tops, snapshots };
     }
     if phase != Phase::Full {
         // Skeleton-only pass (symmetry pre-rank): stop before combine/warps/
         // CMA-ES — ~70% of a full fit's wall-clock.
-        return FitParts { cfg, slot_tops };
+        return FitParts { cfg, slot_tops, snapshots };
     }
 
     // Beam skeletons: the greedy commits slots one at a time (each choice
@@ -1174,12 +1206,72 @@ fn fit_one(
     // ---- Step 5c: C1 cosine-part rival (cosine-comb frames, REPORT §13) -------
     cfg = cos_rival(&ctx, &cfg, target, budget, seed, timing);
 
-    // ---- Step 6: prune degenerate warps --------------------------------------
+    // ---- Step 6: prune redundant sources, then degenerate warps --------------
+    // Sources first (their per-source stacks die with them), warps second,
+    // then one more source sweep (warp removals can orphan a source).
     timing.begin();
+    let (cfg, _rms) = prune_sources(&cfg, target);
     let (cfg, _rms) = prune_warps(&cfg, target);
+    let (mut cfg, _rms) = prune_sources(&cfg, target);
     timing.end("prune");
 
-    FitParts { cfg: cfg.snapped(), slot_tops }
+    // ---- Step 7: minimal-voices candidates (stage 0, REPORT §14) --------------
+    // The polish pipeline above keeps every source that buys ANY rms, so the
+    // result uses k_max voices even when a structurally leaner recipe sits
+    // inside the perceptual budget (6042_00: Sine + a 7%-amplitude 3rd
+    // harmonic was carried by THREE tiny sources). Re-polish the greedy
+    // skeleton snapshots at each smaller k and keep the best of
+    // {full pipeline, snapshots} under the (rms, min-k) rule: a smaller-k
+    // candidate wins when strictly better OR within max(1e-3, 0.25%·targetRms)
+    // of the current best. Cutoff (each polish costs a CMA budget): a
+    // snapshot is worth polishing while its SKELETON rms ≤
+    // skel(k_max) + max(0.015, 0.5·skel(k_max)) — 6042_00's k=2 snapshot
+    // (0.0193 vs k_max 0.0083) passes, and the additive polish then recovers
+    // the 3rd harmonic exactly; on 6042_07 all smaller snapshots fail the
+    // cutoff and the pass is free.
+    if snapshots.len() >= 2 {
+        let target_rms = {
+            let mut ss = 0.0;
+            for &x in target.iter() {
+                ss += x * x;
+            }
+            (ss / EDITOR_POINTS as f64).sqrt()
+        };
+        let tol = 1e-3_f64.max(0.0025 * target_rms);
+        let skel_max = snapshots.last().unwrap().1;
+        let cutoff = skel_max + 0.015_f64.max(0.5 * skel_max);
+        let mut cands: Vec<(f64, usize, RenderCfg)> = vec![(
+            rms_of(&cfg, target),
+            cfg.src.iter().filter(|s| s.enabled).count(),
+            cfg.clone(),
+        )];
+        timing.begin();
+        for (k, (snap, skel_rms)) in snapshots.iter().enumerate() {
+            if *skel_rms > cutoff || k + 1 >= k_sources {
+                continue; // too far / the k_max snapshot IS `cfg`
+            }
+            let mut c = snap.clone();
+            c = add_warps(&ctx, &c, target, budget);
+            c = cmaes_polish(&ctx, &c, &c, std::slice::from_ref(&c), target, budget, seed, timing);
+            let (c, _) = prune_warps(&c, target);
+            let (c, r) = prune_sources(&c, target);
+            cands.push((r, c.src.iter().filter(|s| s.enabled).count(), c));
+        }
+        timing.end("srcmin");
+        // (rms, min-k) selection: best rms, then the fewest voices among the
+        // candidates within `tol` of it.
+        let r_star = cands.iter().map(|(r, _, _)| *r).fold(f64::INFINITY, f64::min);
+        cfg = cands
+            .iter()
+            .filter(|(r, _, _)| *r <= r_star + tol)
+            .min_by(|a, b| {
+                a.1.cmp(&b.1).then_with(|| a.0.partial_cmp(&b.0).unwrap())
+            })
+            .map(|(_, _, c)| c.clone())
+            .unwrap();
+    }
+
+    FitParts { cfg: cfg.snapped(), slot_tops, snapshots }
 }
 
 /// rms of a (modifier-bearing) config against the target — one render.
@@ -1218,6 +1310,61 @@ fn remove_src(cfg: &mut RenderCfg, s: usize, pos: usize) {
 /// any removal the stack shifted, so the sweep restarts. Terminates: each
 /// removal strictly lowers the warp count (≤ 40 total).
 /// WTEFIT_PRUNE=0 disables; WTEFIT_PRUNE_REL overrides the relative tol.
+/// Minimal-voices principle (stage 0, REPORT §14): the polish stages (greedy
+/// skeleton + CMA-ES) keep every source alive if it buys ANY sliver of rms —
+/// on near-pure targets the extra voices just fit noise (6042_00: a Sine + a
+/// ~7%-amplitude real 3rd harmonic was "explained" by THREE tiny sources
+/// instead of one). Fixpoint: disable one source (with its per-source warp
+/// stack) at a time; keep the disable while the rms stays within
+/// `max(1e-3, WTEFIT_SRCPRUNE_REL · targetRms)` — an ABSOLUTE imperceptible
+/// budget (0.25% of the signal by default), not a fraction of the (tiny)
+/// current error. The final combo selection additionally tie-breaks
+/// equal-quality candidates on voice count (smallest k wins). WTEFIT_SRCPRUNE
+/// = 0 off.
+fn prune_sources(cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) -> (RenderCfg, f64) {
+    if std::env::var("WTEFIT_SRCPRUNE").ok().as_deref() == Some("0") {
+        return (cfg.clone(), rms_of(cfg, target));
+    }
+    let rel = std::env::var("WTEFIT_SRCPRUNE_REL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0025);
+    let target_rms = {
+        let mut ss = 0.0;
+        for &x in target.iter() {
+            ss += x * x;
+        }
+        (ss / EDITOR_POINTS as f64).sqrt()
+    };
+    let tol = 1e-3_f64.max(rel * target_rms);
+    let mut cfg = cfg.clone();
+    let mut cur = rms_of(&cfg, target);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        // Never prune the last voice.
+        if cfg.src.iter().filter(|s| s.enabled).count() <= 1 {
+            break;
+        }
+        for s in 0..4usize {
+            if !cfg.src[s].enabled {
+                continue;
+            }
+            let mut t = cfg.clone();
+            t.src[s].enabled = false;
+            t.src[s].nwarps = 0; // the renderer skips the whole source
+            let r = rms_of(&t, target);
+            if r <= cur + tol {
+                cfg = t;
+                cur = r;
+                changed = true;
+                break;
+            }
+        }
+    }
+    (cfg, cur)
+}
+
 fn prune_warps(cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) -> (RenderCfg, f64) {
     if std::env::var("WTEFIT_PRUNE").ok().as_deref() == Some("0") {
         return (cfg.clone(), rms_of(cfg, target));

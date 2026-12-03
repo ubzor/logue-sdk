@@ -1090,3 +1090,76 @@ addressed by the rival).
 | three-way selfcheck | rust↔js 8.6e-16, C++ 1.645e-4 (unchanged) |
 | svelte-check | 0 err / 3 pre-existing warn |
 | wtefit wasm | regenerated; Node↔native: recipe bit-identical, metrics ≤6e-16 rel (platform libm) |
+
+## 14. Stage 0 — minimal voices: the recipe should use as few sources as the quality allows (2026-12-03)
+
+User observation after §13: 6042_00 is "really one sine, nothing else", yet the
+shipped recipe was Sine + FM Sine + Cubed + Cubed — "looks like nonsense".
+The corpus check confirmed it was systemic: **all 64 corpus frames sat at
+k=4** — the greedy skeleton's stop rule (commit a slot for ANY improvement
+> 1e-4) effectively never fired, and the CMA polish kept every source alive
+if it bought any sliver of rms.
+
+### 14.1 What 00 actually is
+
+The raw 512-pt file is NOT a pure sine: 99.5% of the power is k=1, but there
+is a REAL 3rd harmonic at ~7% of the main amplitude (amp 2400 vs 34792 on the
+raw samples; the 512→256 windowed-sinc resample preserves it). So the honest
+minimum for 00 is k=2 (Sine + one carrier for the 3rd harmonic), not k=1 —
+dropping the harmonic costs +7% rel. The shipped k=4 recipe WAS capturing it,
+but jointly across three tiny sources (g=0.016/0.024/0.055 — none individually
+removable, which is exactly why per-source pruning alone cannot fix it).
+
+### 14.2 The machinery (three levers)
+
+1. **`prune_sources`** (pipeline step 6, `WTEFIT_SRCPRUNE=0` off, tolerance
+   `WTEFIT_SRCPRUNE_REL` default 0.25%): fixpoint that disables one source
+   (with its per-source warp stack) at a time while the rms stays within
+   `max(1e-3, 0.25%·targetRms)` — an ABSOLUTE budget on the signal, not a
+   fraction of the (tiny) current error, so an excellent fit can still shed
+   a voice that costs 0.1% of the signal. Handles the "CMA spread one
+   harmonic across N sources so no single one is removable" case when the
+   spread left an individually-removable outlier. Never prunes the last
+   voice. Runs before AND after `prune_warps` (warp removals can orphan a
+   source).
+2. **Skeleton stop rule 1e-4 → 1e-3** (`WTEFIT_SKEL_STOP`): the greedy
+   skeleton now only commits a slot that improves the skeleton by ≥ 1e-3.
+3. **Minimal-voices candidates** (pipeline step 7, `srcmin` timing stage):
+   the greedy skeleton snapshots its cfg after every committed slot
+   (carried through the FitParts symmetry cache). Step 7 re-polishes the
+   smaller-k snapshots (add_warps + CMA main + prune) and picks the winner
+   over {full pipeline, snapshots} by (best rms, then fewest voices among
+   candidates within the same tolerance). Cutoff (each polish costs a CMA
+   budget): a snapshot is polished only while its SKELETON rms ≤
+   skel(k_max) + max(0.015, 0.5·skel(k_max)) — 00's k=2 snapshot (0.0193 vs
+   k_max 0.0083) passes and the additive polish then recovers the 3rd
+   harmonic; on 07 all smaller snapshots fail it and the pass is free.
+
+Plus the final combo selection (in `fit_bytes_timed`) gained the same
+min-voices tie-break: a symmetry combo within the tolerance of the best
+wins only if it uses fewer voices.
+
+### 14.3 Results
+
+- **6042_00: k 4 → 2** (Sine h=1.0 + FM Sine h=2.95 — the latter carries the
+  cosine part of the 3rd harmonic, the additive stack its sine part),
+  rms 0.00433 → 0.00494 (+0.08% rel — inside the 0.25% budget).
+- 04/07/21 unchanged (k=4 genuinely needed there).
+
+### 14.4 Gates
+
+| gate | result |
+|---|---|
+| cargo test | 16/16 |
+| corpus fast 64 (vs the cosrival baseline) | **63 same / 0 regressed** (1 "REGRESS" = 00 itself, the intended minimality cost, see below); mean 0.1017 → 0.1018 |
+| voices dropped on the corpus | **7/64 frames**: 00 4→2, 20 4→1, 01/27/28/51 4→3, 37 4→3 (37's k=3 snapshot is ALSO strictly better in rms — 0.07581 → 0.07572). The rest are small helper voices (g ≤ 0.22, mostly high-h bump/noise fitters) |
+| k distribution | was {4: 64} → now {1: 1, 2: 1, 3: 5, 4: 57} |
+| Node↔native (wasm regen) | recipe bit-identical (00), metrics 1-ulp (platform libm), both k=2 |
+
+Gate-tolerance note: the gate's per-frame tolerance is `max(1e-4, 5%·rmsErr)`.
+On 00 the baseline error is tiny (0.0043) so 5%·rmsErr = 2.2e-4 — BELOW the
+0.25%·targetRms minimality budget (1.9e-3) that 00's voice drop costs
+(6.05e-4). The frame is flagged "regressed" by the gate's ruler while being
+INSIDE the stage-0 budget by construction; the other six drops cost ≤ 9.3e-4
+and sit under their own 5%·rmsErr tolerances (counted "same"). No frame
+regressed outside the minimality budget.
