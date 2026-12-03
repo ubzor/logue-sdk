@@ -204,11 +204,7 @@
 
 	let fileInput;
 	let canvas;
-	let fitCanvas;
-	let diffCanvas;
 	let canvasCtx = null;
-	let fitCanvasCtx = null;
-	let diffCanvasCtx = null;
 
 	let dragging = $state(false);
 	let busy = $state(false);
@@ -515,15 +511,19 @@
 		}
 	}
 
-	// Draw one waveform row (bg + center zero line + trace) on a ctx. Shared
-	// by both canvases; colors come from the --iw-bg/--iw-fg CSS vars on the
-	// canvas element (theme-aware, mirrors the scope pattern in core.ts).
-	// With an empty `rowSamples` an `emptyLabel` (if given) is drawn centered.
-	function drawRow(el, ctx, rowSamples, w, h, emptyLabel) {
+	// The ONE canvas (it doubles as the drop zone): background + center zero
+	// line + up to two overlaid traces — the ORIGINAL uploaded frame in
+	// --iw-fg (theme-aware, the color it always had) and the FIT (local
+	// recipe, 256-pt renderWave) in --iw-fit (white). Colors come from the
+	// CSS vars on the canvas element, read at draw time (theme-aware,
+	// mirrors the scope pattern in core.ts). `text`/`text2` draw centered
+	// placeholder lines instead of traces (empty / busy states).
+	function drawMerged(el, ctx, orig, fit, w, h, text, text2) {
 		if (!ctx || !el) return;
 		const s = getComputedStyle(el);
 		const bg = s.getPropertyValue('--iw-bg').trim() || '#fff';
 		const fg = s.getPropertyValue('--iw-fg').trim() || '#000';
+		const fitc = s.getPropertyValue('--iw-fit').trim() || '#fff';
 		ctx.fillStyle = bg;
 		ctx.fillRect(0, 0, w, h);
 		// Center (zero) line.
@@ -535,48 +535,70 @@
 		ctx.lineTo(w, h / 2 + 0.5);
 		ctx.stroke();
 		ctx.globalAlpha = 1;
-		if (rowSamples && rowSamples.length > 1) {
-			const n = rowSamples.length;
+		if (text) {
+			ctx.fillStyle = fg;
+			ctx.textAlign = 'center';
+			ctx.textBaseline = 'middle';
+			ctx.globalAlpha = 0.5;
+			ctx.font = '12px sans-serif';
+			ctx.fillText(text, w / 2, h / 2 - (text2 ? 8 : 0));
+			if (text2) {
+				ctx.globalAlpha = 0.35;
+				ctx.font = '10px sans-serif';
+				ctx.fillText(text2, w / 2, h / 2 + 10);
+			}
+			ctx.globalAlpha = 1;
+			ctx.textAlign = 'start';
+			ctx.textBaseline = 'alphabetic';
+			return;
+		}
+		const trace = (row, color) => {
+			const n = row.length;
 			const pad = 4;
 			const amp = h / 2 - pad;
 			const dx = w / (n - 1);
 			ctx.lineWidth = 1.5;
+			ctx.strokeStyle = color;
 			ctx.beginPath();
 			for (let i = 0; i < n; i++) {
 				const x = i * dx;
-				let y = h / 2 - rowSamples[i] * amp;
+				let y = h / 2 - row[i] * amp;
 				if (y < 0) y = 0;
 				if (y > h) y = h;
 				if (i === 0) ctx.moveTo(x, y);
 				else ctx.lineTo(x, y);
 			}
 			ctx.stroke();
-		} else if (emptyLabel) {
-			ctx.globalAlpha = 0.5;
-			ctx.fillStyle = fg;
-			ctx.font = '12px sans-serif';
-			ctx.textAlign = 'center';
-			ctx.textBaseline = 'middle';
-			ctx.fillText(emptyLabel, w / 2, h / 2);
-			ctx.globalAlpha = 1;
-			ctx.textAlign = 'start';
-			ctx.textBaseline = 'alphabetic';
-		}
+		};
+		if (orig && orig.length > 1) trace(orig, fg); // original (below)
+		if (fit && fit.length > 1) trace(fit, fitc); // fit (on top, white)
 	}
 
-	// Left canvas: the uploaded frame (or an empty grid).
+	// The single merged canvas. Empty -> hint text (the canvas IS the drop
+	// zone), busy -> «Анализ файла…», else the original trace and, when a
+	// fit exists, the white fit trace over it.
 	function draw() {
-		drawRow(canvas, canvasCtx, samples, canvas?.width ?? 640, canvas?.height ?? 160);
+		const el = canvas;
+		const w = el?.width ?? 640;
+		const h = el?.height ?? 160;
+		let text = null;
+		let text2 = null;
+		if (busy) {
+			text = 'Анализ файла…';
+		} else if (!samples) {
+			text = 'Перетащите .wav сюда или нажмите для выбора';
+			text2 = '.wav (один период волны) или .fit.json (рецепт фиттера)';
+		}
+		drawMerged(canvas, canvasCtx, samples, fitRow, w, h, text, text2);
 	}
 
-	// Right canvas: the LOCAL fitted recipe, rendered live. Edits in
-	// SourceEdit mutate localStore.waves in place and bump localStore.revision
-	// (every store method ends with a bump), so the $derived below re-runs and
-	// the canvas repaints — the same pattern as wteTable in +page.svelte.
-	// The wave is read FROM the store on every run (never from a separately
-	// captured reference — see applyFit: $state deep-copies, so a second
-	// reference would be a stale divergent copy). The global editor is never
-	// touched.
+	// The fitted recipe rendered live (256 pt). Edits in SourceEdit mutate
+	// localStore.waves in place and bump localStore.revision (every store
+	// method ends with a bump), so this $derived re-runs and the canvas
+	// repaints — the same pattern as wteTable in +page.svelte. The wave is
+	// read FROM the store on every run (never from a separately captured
+	// reference — see applyFit: $state deep-copies, so a second reference
+	// would be a stale divergent copy). The global editor is never touched.
 	const fitRow = $derived.by(() => {
 		const r = localStore ? localStore.revision : -1;
 		void r;
@@ -584,29 +606,17 @@
 		return w ? renderWave(w, EDITOR_POINTS, 0) : null;
 	});
 
-	function drawFit() {
-		drawRow(fitCanvas, fitCanvasCtx, fitRow, fitCanvas?.width ?? 640, fitCanvas?.height ?? 160, 'нет фита');
-	}
-
 	$effect(() => {
 		void samples;
-		draw();
-	});
-
-	$effect(() => {
+		void busy;
 		void fitRow;
-		drawFit();
-	});
-
-	$effect(() => {
-		void diffRow;
-		drawDiff();
+		draw();
 	});
 
 	// ---- A/B listen frames + transport -------------------------------------
 	// ORIGINAL side: prefer the 256-pt target the fitter actually approximated
 	// (FitOutput.target, natural space); fall back to the raw uploaded frame
-	// (what the left canvas shows) when no fit with a target is present.
+	// (what the canvas shows) when no fit with a target is present.
 	// FIT side: the live local recipe, 256 pts — the same frame that would be
 	// stored in the engine wavetable. Both are read fresh on every run
 	// (fitRow/fitResult are the single owners — see applyFit's deep-copy note).
@@ -619,109 +629,6 @@
 		const row = fitRow;
 		return row ? Float32Array.from(row) : null;
 	});
-
-	// DIFF row: target − fit, pointwise (natural space — the same space the
-	// fitter's rmsErr/maxErr are computed in). Present only when both sides
-	// are 256-pt (a fit exists; origFrame falls back to the raw upload when
-	// the fit JSON predates the `target` field — the raw upload is 512 pt or
-	// any even count, so the length check below rejects the fallback and the
-	// diff stays hidden until a modern fit is present).
-	const diffRow = $derived.by(() => {
-		const t = fitResult?.target;
-		const fit = fitRow;
-		const arr = Array.isArray(t) ? t : null;
-		if (!arr || arr.length !== EDITOR_POINTS || !fit || fit.length !== EDITOR_POINTS) {
-			return null;
-		}
-		const d = new Float32Array(EDITOR_POINTS);
-		let max = 0;
-		for (let i = 0; i < EDITOR_POINTS; i++) {
-			const e = arr[i] - fit[i];
-			d[i] = e;
-			const a = Math.abs(e);
-			if (a > max) max = a;
-		}
-		return { d, max };
-	});
-
-	function drawDiff() {
-		const el = diffCanvas;
-		const ctx = diffCanvasCtx;
-		if (!el || !ctx) return;
-		const w = el.width;
-		const h = el.height;
-		const s = getComputedStyle(el);
-		const bg = s.getPropertyValue('--iw-bg').trim() || '#fff';
-		const fg = s.getPropertyValue('--iw-fg').trim() || '#000';
-		ctx.fillStyle = bg;
-		ctx.fillRect(0, 0, w, h);
-		// Zero line.
-		ctx.globalAlpha = 0.25;
-		ctx.strokeStyle = fg;
-		ctx.lineWidth = 1;
-		ctx.beginPath();
-		ctx.moveTo(0, h / 2 + 0.5);
-		ctx.lineTo(w, h / 2 + 0.5);
-		ctx.stroke();
-		ctx.globalAlpha = 1;
-		const row = diffRow;
-		if (!row) {
-			ctx.globalAlpha = 0.5;
-			ctx.fillStyle = fg;
-			ctx.font = '12px sans-serif';
-			ctx.textAlign = 'center';
-			ctx.textBaseline = 'middle';
-			ctx.fillText('нет данных (нужен fit с 256-pt target)', w / 2, h / 2);
-			ctx.globalAlpha = 1;
-			ctx.textAlign = 'start';
-			ctx.textBaseline = 'alphabetic';
-			return;
-		}
-		const n = row.d.length;
-		const pad = 4;
-		const amp = h / 2 - pad;
-		const dx = w / (n - 1);
-		// Fixed [-1,1] scale (honest magnitude, comparable across frames).
-		ctx.lineWidth = 1.5;
-		ctx.strokeStyle = fg;
-		ctx.beginPath();
-		for (let i = 0; i < n; i++) {
-			const x = i * dx;
-			let y = h / 2 - row.d[i] * amp;
-			if (y < 0) y = 0;
-			if (y > h) y = h;
-			if (i === 0) ctx.moveTo(x, y);
-			else ctx.lineTo(x, y);
-		}
-		ctx.stroke();
-		// maxErr marker (skip when the error is negligible — pure render noise).
-		if (row.max > 1e-3) {
-			let idx = 0;
-			for (let i = 0; i < n; i++) {
-				if (Math.abs(row.d[i]) > Math.abs(row.d[idx])) idx = i;
-			}
-			const x = idx * dx;
-			ctx.globalAlpha = 0.9;
-			ctx.strokeStyle = fg;
-			ctx.setLineDash([3, 3]);
-			ctx.lineWidth = 1;
-			ctx.beginPath();
-			ctx.moveTo(x + 0.5, 0);
-			ctx.lineTo(x + 0.5, h);
-			ctx.stroke();
-			ctx.setLineDash([]);
-			ctx.fillStyle = fg;
-			ctx.font = '10px sans-serif';
-			ctx.textBaseline = 'top';
-			const label = `max ${row.max.toFixed(3)}`;
-			const tw = ctx.measureText(label).width;
-			ctx.textAlign = x + tw + 8 > w ? 'right' : 'left';
-			ctx.fillText(label, ctx.textAlign === 'right' ? x - 4 : x + 4, 2);
-			ctx.globalAlpha = 1;
-			ctx.textAlign = 'start';
-			ctx.textBaseline = 'alphabetic';
-		}
-	}
 
 	/** Stop everything that is scheduled to play and reset the transport. */
 	function stopListen() {
@@ -795,17 +702,11 @@
 
 	onMount(() => {
 		canvasCtx = canvas?.getContext('2d') ?? null;
-		fitCanvasCtx = fitCanvas?.getContext('2d') ?? null;
-		diffCanvasCtx = diffCanvas?.getContext('2d') ?? null;
 		draw();
-		drawFit();
-		drawDiff();
 		// Re-paint on theme switch (same MutationObserver pattern as the
 		// scope canvases in core.ts).
 		const observer = new MutationObserver(() => {
 			draw();
-			drawFit();
-			drawDiff();
 		});
 		observer.observe(document.documentElement, {
 			attributes: true,
@@ -893,9 +794,15 @@
 	</div>
 
 	<div class="card p-3 flex flex-col gap-3 w-fit">
-		<!-- Drop zone: click opens the file dialog, drag-n-drop works too.
-		     Accepts .wav (parse + keep bytes for fitting) and .fit.json
-		     (validated fitter output, installed as the local recipe). -->
+		<!-- The canvas IS the drop zone: click opens the file dialog,
+		     drag-n-drop works straight onto the graph (highlight via
+		     .iw-drop--drag). Accepts .wav (parse + keep bytes for
+		     fitting) and .fit.json (validated fitter output, installed as
+		     the local recipe). One canvas, two overlaid traces: the
+		     ORIGINAL upload in --iw-fg (theme-aware, its old color) and
+		     the FIT (live local recipe, redrawn on every localStore
+		     revision) in --iw-fit (white, on top). The empty/busy hint
+		     is drawn onto the canvas itself. -->
 		<div
 			class="iw-drop"
 			class:iw-drop--drag={dragging}
@@ -914,18 +821,14 @@
 			ondragleave={onDragLeave}
 			ondrop={onDrop}
 		>
-			{#if busy}
-				<span class="text-xs opacity-60">Анализ файла…</span>
-			{:else}
-				<div class="flex flex-col items-center gap-1">
-					<span class="text-xs font-medium">
-						Перетащите .wav сюда <span class="opacity-60">или нажмите для выбора</span>
-					</span>
-					<span class="text-[10px] opacity-50">
-						один период волны · PCM 8/16-bit или float 32-bit · ≤ 16384 семпла · или .fit.json (рецепт фиттера)
-					</span>
-				</div>
-			{/if}
+			<span class="iw-canvas-lbl">
+				Waveform (original <span style="color: var(--iw-fg); font-weight: 700;">—</span> / fit
+				<span style="color: var(--iw-fit, #fff); font-weight: 700;">—</span>)
+			</span>
+			<canvas bind:this={canvas} class="iw-canvas" width="640" height="160"></canvas>
+			<span class="iw-canvas-sub">
+				один период волны · PCM 8/16-bit или float 32-bit · ≤ 16384 семпла · или .fit.json (рецепт фиттера)
+			</span>
 		</div>
 		<input
 			bind:this={fileInput}
@@ -938,33 +841,6 @@
 				e.target.value = ''; // allow re-selecting the same file
 			}}
 		/>
-
-		<!-- Two canvases side by side (wrap on narrow): LEFT = the uploaded
-		     waveform, RIGHT = the fitted local recipe (renderWave preview,
-		     redrawn on every localStore revision). Both theme-aware. -->
-		<div class="flex flex-row gap-3 flex-wrap">
-			<div class="flex flex-col gap-1">
-				<span class="iw-canvas-lbl">Waveform (uploaded)</span>
-				<canvas bind:this={canvas} class="iw-canvas" width="640" height="160"></canvas>
-			</div>
-			<div class="flex flex-col gap-1">
-				<span class="iw-canvas-lbl">Fit (local recipe)</span>
-				<canvas bind:this={fitCanvas} class="iw-canvas" width="640" height="160"></canvas>
-			</div>
-		</div>
-
-		<!-- DIFF: target − fit, pointwise (natural space, the same space the
-		     fitter's rmsErr/maxErr live in). Fixed [-1,1] scale so the band
-		     width is honest magnitude. A dashed vertical line marks the
-		     maxErr column (drawn only when the error is more than render
-		     noise). Always mounted (like the other two canvases); shows a
-		     placeholder until a modern fit (with a 256-pt target) exists. -->
-		<div class="flex flex-col gap-1">
-			<span class="iw-canvas-lbl">
-				Diff (target − fit){diffRow ? ` · max ${fmtMetric(diffRow.max)}` : ''}
-			</span>
-			<canvas bind:this={diffCanvas} class="iw-canvas" width="640" height="160"></canvas>
-		</div>
 
 		<!-- Fit controls: budget select + Fit button. Disabled until a .wav
 		     is loaded (fitBytes) or while a fit is in flight; the badge
@@ -1121,9 +997,11 @@
 <style>
 	.iw-canvas {
 		/* Theme-aware drawing colors (mirrors .scope-canvas in app.css): the
-		 * JS reads these vars at draw time and repaints on data-theme change. */
+		 * JS reads these vars at draw time and repaints on data-theme change.
+		 * --iw-fit: the FIT trace color (white on the original). */
 		--iw-bg: var(--color-base-100);
 		--iw-fg: var(--color-primary);
+		--iw-fit: #fff;
 		width: 640px;
 		height: 160px;
 		display: block;
@@ -1137,6 +1015,11 @@
 		opacity: 0.6;
 	}
 
+	.iw-canvas-sub {
+		font-size: 10px;
+		opacity: 0.5;
+	}
+
 	/* The SourceEdit panel wants a row of 5 columns — keep it usable even
 	   when the canvases above have wrapped on a narrow viewport. */
 	.iw-editor {
@@ -1144,13 +1027,16 @@
 	}
 
 	.iw-drop {
+		/* The canvas wrapper IS the drop zone: the dashed border hugs the
+		   graph (label + canvas + subcaption), hover/drag highlight it. */
 		border: 1px dashed color-mix(in srgb, var(--color-neutral) 55%, transparent);
 		border-radius: var(--radius-field, 0.5rem);
-		min-height: 88px;
-		display: grid;
-		place-items: center;
+		padding: 6px 8px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		align-items: flex-start;
 		cursor: pointer;
-		text-align: center;
 		transition:
 			border-color 0.15s ease,
 			background-color 0.15s ease;
