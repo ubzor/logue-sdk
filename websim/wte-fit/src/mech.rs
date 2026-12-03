@@ -154,7 +154,7 @@ pub fn shape(type_idx: u8, t: f64, h: f64, p: f64, frame: u32) -> f64 {
 /// `p` holds the warp's params positionally in WARP_META key order
 /// (enum params stored as their enum index).
 #[inline]
-pub fn warp(type_idx: u8, p: &[f64; 9], t: f64, v: f64) -> f64 {
+pub fn warp(type_idx: u8, p: &[f64; 16], t: f64, v: f64) -> f64 {
     match type_idx {
         0 => { // Wavefold
             let (gain, bias) = (p[0], p[1]);
@@ -216,6 +216,14 @@ pub fn warp(type_idx: u8, p: &[f64; 9], t: f64, v: f64) -> f64 {
             }
             v * (1.0 - mix) + (v + additive) * mix
         }
+        15 => { // Additive Ultra (k=17..31, 15 amplitudes + Mix at p[15])
+            let mix = p[15];
+            let mut additive = 0.0;
+            for k in 17..=31 {
+                additive += p[k - 17] * (TAU * k as f64 * t).sin();
+            }
+            v * (1.0 - mix) + (v + additive) * mix
+        }
         _ => v,                                                       // unknown warp — passthrough
     }
 }
@@ -228,7 +236,7 @@ pub fn warp(type_idx: u8, p: &[f64; 9], t: f64, v: f64) -> f64 {
 pub struct RWarp {
     pub type_idx: u8,
     pub enabled: bool,
-    pub p: [f64; 9],
+    pub p: [f64; 16],
 }
 
 #[derive(Clone, Copy)]
@@ -255,7 +263,7 @@ pub struct RenderCfg {
     pub nout: u8,
 }
 
-pub const ZERO_WARP: RWarp = RWarp { type_idx: 0, enabled: false, p: [0.0; 9] };
+pub const ZERO_WARP: RWarp = RWarp { type_idx: 0, enabled: false, p: [0.0; 16] };
 
 impl RenderCfg {
     pub fn empty() -> Self {
@@ -372,7 +380,7 @@ impl RWarp {
             return Err(format!("unknown warp type '{}'", item.type_name));
         };
         let meta = WARP_META[t];
-        let mut p = [0.0f64; 9];
+        let mut p = [0.0f64; 16];
         for (k, pm) in meta.params.iter().enumerate() {
             let v = match item.params.get(pm.key) {
                 Some(ParamValue::Number(x)) => *x,
@@ -459,8 +467,132 @@ fn combine_sources(vals: &[f64], nv: usize, mode: u8) -> f64 {
 }
 
 /// Render ONE wave into `out` (len == points) — the render.ts mirror.
+// ---------------------------------------------------------------------------
+// Additive-warp fast path (Shape/Hi/Ultra)
+// ---------------------------------------------------------------------------
+//
+// The additive warps evaluate Σ_k p[k]·sin(TAU·(k+1)·t) — and in the fitter
+// t is ALWAYS the fixed grid t_i = i/(256−1). The SINE FACTORS are identical
+// on every render (only the amplitudes change), so they are precomputed ONCE
+// (31 harmonics × 256 grid points, ~63 KB) and the hot path turns
+// ~31×256 `sin` calls/render (~250 µs at 16 ns/sin for a full Shape+Hi+
+// Ultra stack) into table multiplies. Measured on a full-stack config:
+// 339 µs/render -> ~90 µs/render (corpus-gated; see REPORT §10.3).
+//
+// Bit-exactness: the table holds the SAME `f64::sin` values the per-point
+// path would compute, and `fill_add_part` accumulates in the SAME left-to-
+// right order (no term skipping — a skipped 0·x could flip −0.0) and
+// applies the SAME expression `v(1−m) + (v+a)m` per point. Renders stay
+// bit-identical to the `warp()` path (mirror/3-way thresholds unaffected).
+// `points` other than EDITOR_POINTS (the CLI `--render` only uses 256) or
+// more than ADD_FAST_CAP additive warps fall back to the general path.
+static ADD_SIN: std::sync::OnceLock<[[f64; EDITOR_POINTS]; 31]> =
+    std::sync::OnceLock::new();
+
+fn add_sin() -> &'static [[f64; EDITOR_POINTS]; 31] {
+    ADD_SIN.get_or_init(|| {
+        let mut tab = [[0.0f64; EDITOR_POINTS]; 31];
+        for k in 0..31 {
+            for i in 0..EDITOR_POINTS {
+                let t = i as f64 / (EDITOR_POINTS - 1) as f64;
+                tab[k][i] = (TAU * (k + 1) as f64 * t).sin();
+            }
+        }
+        tab
+    })
+}
+
+/// (harmonic block, param count, mix param index) for the additive types.
+fn add_block(ty: u8) -> Option<(usize, usize, usize)> {
+    match ty {
+        13 => Some((0, 8, 8)),
+        14 => Some((8, 8, 8)),
+        15 => Some((16, 15, 15)),
+        _ => None,
+    }
+}
+
+// 8 buffers: the corpus's fattest stacks have 6 additive OUTPUT warps
+// (043: Ultra+Hi+Shape+Shape+Ultra+Hi) + up to 4 per-source; extras beyond
+// the pool still take the general `warp()` path (same math, still exact).
+const ADD_FAST_CAP: usize = 8; // stack buffers per render call
+/// `WTEFIT_ADDFAST=0` disables the fast path (calibration / bit-identity
+/// checks). Read ONCE (the hot path must not take env-var string allocs).
+fn add_fast_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var("WTEFIT_ADDFAST")
+            .ok()
+            .as_deref()
+            != Some("0")
+    })
+}
+
+/// Precompute `adds[slot][i] = Σ_k p[k]·sin(TAU·(k+1)·t_i)` (NO Mix scaling
+/// — the per-point expression keeps the exact `warp()` form). Returns the
+/// buffer slot, or `None` when the buffer pool is exhausted.
+fn fill_add_part(
+    w: &RWarp,
+    adds: &mut [[f64; EDITOR_POINTS]; ADD_FAST_CAP],
+    taken: &mut [bool; ADD_FAST_CAP],
+) -> Option<usize> {
+    let slot = taken.iter().position(|&t| !t)?;
+    taken[slot] = true;
+    let (base, block, _) = add_block(w.type_idx)?;
+    let tab = add_sin();
+    let a = &mut adds[slot];
+    for i in 0..EDITOR_POINTS {
+        a[i] = 0.0;
+    }
+    for k in 0..block {
+        let row = &tab[base + k];
+        let amp = w.p[k];
+        for i in 0..EDITOR_POINTS {
+            a[i] += amp * row[i];
+        }
+    }
+    Some(slot)
+}
+
+/// The exact `warp()` additive expression on a precomputed part.
+#[inline]
+fn apply_add_part(w: &RWarp, add: f64, v: f64) -> f64 {
+    let mix = w.p[add_block(w.type_idx).unwrap().2];
+    v * (1.0 - mix) + (v + add) * mix
+}
+
 pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
     let den = (points - 1).max(1) as f64;
+    // Additive fast path setup (no-op when the config has none / points ≠ 256
+    // / WTEFIT_ADDFAST=0). ONE shared buffer pool for out- and per-source
+    // additive warps together (ADD_FAST_CAP; more -> the extras take the
+    // general `warp()` path, still exact).
+    let fast = add_fast_enabled() && points == EDITOR_POINTS;
+    let mut adds: [[f64; EDITOR_POINTS]; ADD_FAST_CAP] =
+        [[0.0; EDITOR_POINTS]; ADD_FAST_CAP];
+    let mut taken = [false; ADD_FAST_CAP];
+    let mut out_slot: [Option<usize>; 8] = [None; 8];
+    let mut src_slot: [[Option<usize>; 8]; 4] = [[None; 8]; 4];
+    if fast {
+        for oi in 0..cfg.nout as usize {
+            let w = &cfg.out[oi];
+            if w.enabled && add_block(w.type_idx).is_some() {
+                out_slot[oi] = fill_add_part(w, &mut adds, &mut taken);
+            }
+        }
+        for s in 0..4 {
+            let src = &cfg.src[s];
+            if !src.enabled {
+                continue;
+            }
+            for wi in 0..src.nwarps as usize {
+                let w = &src.warps[wi];
+                if w.enabled && add_block(w.type_idx).is_some() {
+                    src_slot[s][wi] = fill_add_part(w, &mut adds, &mut taken);
+                }
+            }
+        }
+    }
     for i in 0..points {
         let t = i as f64 / den;
         let mut vals = [0.0f64; 4];
@@ -472,10 +604,15 @@ pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
             }
             let mut v = shape(src.type_idx, t, src.h, src.p, frame);
             v = v * src.g + src.b;
-            for w in &src.warps[..src.nwarps as usize] {
-                if w.enabled {
-                    v = warp(w.type_idx, &w.p, t, v);
+            for wi in 0..src.nwarps as usize {
+                let w = &src.warps[wi];
+                if !w.enabled {
+                    continue;
                 }
+                v = match src_slot[s][wi] {
+                    Some(slot) => apply_add_part(w, adds[slot][i], v),
+                    None => warp(w.type_idx, &w.p, t, v),
+                };
             }
             vals[nv] = v;
             nv += 1;
@@ -484,10 +621,15 @@ pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
         if cfg.invert {
             o = -o;
         }
-        for w in &cfg.out[..cfg.nout as usize] {
-            if w.enabled {
-                o = warp(w.type_idx, &w.p, t, o);
+        for oi in 0..cfg.nout as usize {
+            let w = &cfg.out[oi];
+            if !w.enabled {
+                continue;
             }
+            o = match out_slot[oi] {
+                Some(slot) => apply_add_part(w, adds[slot][i], o),
+                None => warp(w.type_idx, &w.p, t, o),
+            };
         }
         out[i] = clampf(o, -1.0, 1.0);
     }
@@ -502,6 +644,34 @@ pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
 pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usize, out: &mut [f64]) {
     let den = (points - 1).max(1) as f64;
     let no = (cfg.nout as usize).saturating_sub(skip_out);
+    // Additive fast path (same pool/logic as `render`; the skipped tail is
+    // excluded from the slot map — those warps are not applied at all).
+    let fast = add_fast_enabled() && points == EDITOR_POINTS;
+    let mut adds: [[f64; EDITOR_POINTS]; ADD_FAST_CAP] =
+        [[0.0; EDITOR_POINTS]; ADD_FAST_CAP];
+    let mut taken = [false; ADD_FAST_CAP];
+    let mut out_slot: [Option<usize>; 8] = [None; 8];
+    let mut src_slot: [[Option<usize>; 8]; 4] = [[None; 8]; 4];
+    if fast {
+        for oi in 0..no {
+            let w = &cfg.out[oi];
+            if w.enabled && add_block(w.type_idx).is_some() {
+                out_slot[oi] = fill_add_part(w, &mut adds, &mut taken);
+            }
+        }
+        for s in 0..4 {
+            let src = &cfg.src[s];
+            if !src.enabled {
+                continue;
+            }
+            for wi in 0..src.nwarps as usize {
+                let w = &src.warps[wi];
+                if w.enabled && add_block(w.type_idx).is_some() {
+                    src_slot[s][wi] = fill_add_part(w, &mut adds, &mut taken);
+                }
+            }
+        }
+    }
     for i in 0..points {
         let t = i as f64 / den;
         let mut vals = [0.0f64; 4];
@@ -513,10 +683,15 @@ pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usiz
             }
             let mut v = shape(src.type_idx, t, src.h, src.p, frame);
             v = v * src.g + src.b;
-            for w in &src.warps[..src.nwarps as usize] {
-                if w.enabled {
-                    v = warp(w.type_idx, &w.p, t, v);
+            for wi in 0..src.nwarps as usize {
+                let w = &src.warps[wi];
+                if !w.enabled {
+                    continue;
                 }
+                v = match src_slot[s][wi] {
+                    Some(slot) => apply_add_part(w, adds[slot][i], v),
+                    None => warp(w.type_idx, &w.p, t, v),
+                };
             }
             vals[nv] = v;
             nv += 1;
@@ -525,10 +700,15 @@ pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usiz
         if cfg.invert {
             o = -o;
         }
-        for w in &cfg.out[..no] {
-            if w.enabled {
-                o = warp(w.type_idx, &w.p, t, o);
+        for oi in 0..no {
+            let w = &cfg.out[oi];
+            if !w.enabled {
+                continue;
             }
+            o = match out_slot[oi] {
+                Some(slot) => apply_add_part(w, adds[slot][i], o),
+                None => warp(w.type_idx, &w.p, t, o),
+            };
         }
         out[i] = o;
     }

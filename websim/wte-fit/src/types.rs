@@ -137,10 +137,10 @@ pub const SOURCE_TYPES: [&str; 30] = [
 ];
 
 /// The 15 warp types (index == type id).
-pub const WARP_TYPES: [&str; 15] = [
+pub const WARP_TYPES: [&str; 16] = [
     "Wavefold", "Hard Sync", "FM", "Waveshape", "Bitcrush", "Exponent", "CZ Reso",
     "Bend", "PWM", "Asym", "Formant", "Spectral Tilt", "Ring Mod", "Additive Shape",
-    "Additive Hi",
+    "Additive Hi", "Additive Ultra",
 ];
 
 /// Waveshape `Mode` enum (index == stored value).
@@ -258,9 +258,27 @@ const P_ADDITIVE_HI: [WarpParamMeta; 9] = [
     WarpParamMeta { key: "16", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
     WarpParamMeta { key: "Mix", is_enum: false, lo: 0.0, hi: 1.0, def: 0.5 },
 ];
+const P_ADDITIVE_ULTRA: [WarpParamMeta; 16] = [
+    WarpParamMeta { key: "17", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "18", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "19", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "20", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "21", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "22", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "23", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "24", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "25", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "26", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "27", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "28", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "29", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "30", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "31", is_enum: false, lo: -1.0, hi: 1.0, def: NUM },
+    WarpParamMeta { key: "Mix", is_enum: false, lo: 0.0, hi: 1.0, def: 0.5 },
+];
 
-/// Full catalog of the 15 warps (mirror of WARP_META in types.ts).
-pub static WARP_META: [WarpTypeMeta; 15] = [
+/// Full catalog of the 16 warps (mirror of WARP_META in types.ts).
+pub static WARP_META: [WarpTypeMeta; 16] = [
     WarpTypeMeta { name: "Wavefold", params: &P_WAVEFOLD },
     WarpTypeMeta { name: "Hard Sync", params: &P_HARD_SYNC },
     WarpTypeMeta { name: "FM", params: &P_FM },
@@ -276,6 +294,7 @@ pub static WARP_META: [WarpTypeMeta; 15] = [
     WarpTypeMeta { name: "Ring Mod", params: &P_RING_MOD },
     WarpTypeMeta { name: "Additive Shape", params: &P_ADDITIVE_SHAPE },
     WarpTypeMeta { name: "Additive Hi", params: &P_ADDITIVE_HI },
+    WarpTypeMeta { name: "Additive Ultra", params: &P_ADDITIVE_ULTRA },
 ];
 
 /// [lo, hi) for one warp param (mirror of `wteParamRange` in wte_compress.ts

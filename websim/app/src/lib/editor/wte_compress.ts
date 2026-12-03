@@ -9,14 +9,14 @@
 // Layout (MSB-first bit packing, mirrors osc_wte_wire.h):
 //   per wave (16): combine(3) | invert(1) | mirror(1)
 //     per source slot (4): enabled(1); if enabled: type(5)|harmonic(8)|phase(8)|gain(8)|bias(8)
-//       psr_count(3); per warp: type(4)|enabled(1)|mask(9) + q12 values for set bits
-//     out_count(4); per warp: type(4)|enabled(1)|mask(9) + q12 values
+//       psr_count(3); per warp: type(4)|enabled(1)|mask(16, v2) + q12 values for set bits
+//     out_count(4); per warp: type(4)|enabled(1)|mask(16, v2) + q12 values
 //
 // Quant (mirrors osc_wte_wire.h): harmonic 8b 0..16, phase 8b 0..1, gain 8b
 // 0..2, bias 8b -1..1, warp params 12b in per-param [lo,hi) (wteParamRange). A
 // warp param == its catalog default (post-quant) is omitted (mask bit 0).
 //
-// Packet header (11 B): magic 3B (0x57 0x54 0x01) | version 1B | flags 1B
+// Packet header (11 B): magic 3B (0x57 0x54 0x02) | version 1B | flags 1B
 // (bit0=deflate) | crc32 4B LE (over compact) | raw_len 2B LE (compact len).
 // The device inflates the body with no-alloc miniz tinfl, verifies the CRC, and
 // decodes the compact stream.
@@ -29,8 +29,9 @@ import type { ParamSpec, WarpParams, WaveshapeMode, CzWindow, WarpType } from '.
 const WAVE_COUNT = 16;
 const SOURCES_PER_WAVE = 4;
 const MAX_WARPS_PER_STACK = 8;
-const MAX_WARP_PARAMS = 9;
-const WTE_WIRE_VERSION = 1;
+const MAX_WARP_PARAMS = 16; // v2: was 9; Additive Ultra has 16 params
+// v2 (2026-12-03): warp param mask widened 9 -> 16 bits (see WTE_WIRE_VERSION).
+const WTE_WIRE_VERSION = 2; // must match WTE_WIRE_VERSION in osc_wte_wire.h
 const WTE_WIRE_FLAG_DEFLATE = 0x01;
 
 // Catalog order (index == C++ type id). Mirror of WARP_TYPE_ORDER in
@@ -38,7 +39,7 @@ const WTE_WIRE_FLAG_DEFLATE = 0x01;
 const WARP_TYPE_ORDER = [
   'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
   'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-  'Additive Shape', 'Additive Hi',
+  'Additive Shape', 'Additive Hi', 'Additive Ultra',
 ];
 function warpTypeIdx(name: string): number {
   const i = WARP_TYPE_ORDER.indexOf(name);
@@ -106,6 +107,7 @@ function wteParamRange(typeIdx: number, key: number): [number, number] {
     case 'Ring Mod':     return key === 0 ? [0, 8] : [0, 1];
     case 'Additive Shape': return key < 8 ? [-1, 1] : [0, 1];
     case 'Additive Hi':    return key < 8 ? [-1, 1] : [0, 1];
+    case 'Additive Ultra': return key < 15 ? [-1, 1] : [0, 1];
     default:             return [0, 1];
   }
 }
@@ -182,7 +184,7 @@ function paramIsDefault(typeIdx: number, key: number, v: number, metaParamDef: n
 }
 
 // Serialize one warp (WarpItem) into the bit stream: type(4) | enabled(1) |
-// param_mask(9) | q12 values for non-default params. Mirrors the warp write in
+// param_mask(16, v2) | q12 values for non-default params. Mirrors the warp write in
 // wte_wire_encode. `warp` is a WarpItem ({type, enabled, params}).
 function writeWarp(w: BitWriter, warp: any) {
   const typeIdx = warpTypeIdx(warp?.type);
@@ -204,7 +206,7 @@ function writeWarp(w: BitWriter, warp: any) {
   for (let i = 0; i < paramCount && i < MAX_WARP_PARAMS; i++) {
     if (!paramIsDefault(typeIdx, i, p[i], def[i])) mask |= (1 << i);
   }
-  w.put(mask, 9);
+  w.put(mask, 16); // v2: 16-bit non-default mask
   for (let i = 0; i < paramCount && i < MAX_WARP_PARAMS; i++) {
     if (mask & (1 << i)) {
       const [lo, hi] = wteParamRange(typeIdx, i);

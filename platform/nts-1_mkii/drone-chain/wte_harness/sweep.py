@@ -121,6 +121,11 @@ def make_recipes():
             {'Mix': 0.8, '9': 0.5, '11': -0.25, '13': 0.125},
             {'Mix': 0.5, '10': 0.75, '12': -0.5, '14': 0.25},
         ],
+        'Additive Ultra': [
+            {'Mix': 0.5},
+            {'Mix': 0.8, '17': 0.5, '19': -0.25, '21': 0.125},
+            {'Mix': 0.5, '18': 0.75, '20': -0.5, '22': 0.25},
+        ],
     }
     for wtype in WARP_TYPE_ORDER:
         for i, params in enumerate(SETS[wtype]):
@@ -207,6 +212,19 @@ def make_recipes():
          wave([src('Saw', 1.0, 0.25)], 'Sum',
               out=[warp('Additive Hi',
                         {'Mix': 0.7, '9': 0.4, '13': -0.3, '16': 0.2})])),
+        # Shape + Hi + Ultra chained = the full 32-harmonic stack (v2)
+        ("c4_additive32_chained", "complex",
+         wave([src('Sine', 1.0, 0.0)], 'Sum',
+              out=[warp('Additive Shape',
+                        {'Mix': 1, '1': 0.5, '2': -0.3, '3': 0.2, '4': -0.1}),
+                   warp('Additive Hi',
+                        {'Mix': 1, '9': 0.3, '10': -0.2, '11': 0.15, '12': -0.1}),
+                   warp('Additive Ultra',
+                        {'Mix': 1, '17': 0.25, '19': -0.15, '23': 0.1, '31': -0.05})])),
+        # All-defaults Ultra = exact identity (v2 default-omission path)
+        ("c4_additive_ultra_defaults", "complex",
+         wave([src('Sine', 1.0, 0.0)], 'Sum',
+              out=[warp('Additive Ultra', {'Mix': 0.5})])),
     ]
     return R
 
@@ -268,9 +286,20 @@ def recipe_caps(dq_wave):
 # ---------------------------------------------------------------------------
 
 def ensure_bundle():
-    if os.path.exists(BUNDLE):
+    # Rebuild if the bundle is missing OR STALE: the entry OR any TS source
+    # it transitively imports (render.ts, types.ts — the golden semantics)
+    # is newer. The entry's mtime alone is a trap: editing render.ts does not
+    # touch the entry, and a stale bundle silently renders the OLD golden.
+    deps = [
+        os.path.join(HERE, "sweep_js_entry.ts"),
+        os.path.join(APP, "src/lib/wavetable/render.ts"),
+        os.path.join(APP, "src/lib/editor/types.ts"),
+    ]
+    if os.path.exists(BUNDLE) and all(
+        os.path.exists(d) and os.path.getmtime(d) <= os.path.getmtime(BUNDLE)
+        for d in deps):
         return
-    entry = os.path.join(HERE, "sweep_js_entry.ts")
+    entry = deps[0]
     subprocess.run(
         [os.path.join(APP, "node_modules", ".bin", "esbuild"),
          entry, "--bundle", "--platform=node", "--format=esm",

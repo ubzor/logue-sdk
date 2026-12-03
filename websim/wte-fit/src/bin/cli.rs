@@ -47,6 +47,7 @@ fn main() {
     // ---- --render mode ------------------------------------------------------
     if let Some(pos) = args.iter().position(|a| a == "--render") {
         let mut frame: u32 = 0;
+        let mut bench: Option<u64> = None;
         let mut recipe: Option<String> = None;
         let mut i = pos + 1;
         while i < args.len() {
@@ -54,6 +55,12 @@ fn main() {
                 "--frame" => {
                     i += 1;
                     frame = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                "--bench" => {
+                    // Render `iters` times (snapped cfg — the fitter's obj()
+                    // cost) and print ns/render; calibrates render hot paths.
+                    i += 1;
+                    bench = args.get(i).and_then(|s| s.parse().ok());
                 }
                 s if s.starts_with('-') => {
                     eprintln!("unknown flag in --render mode: {s}");
@@ -96,6 +103,21 @@ fn main() {
         let mut unq = vec![0.0f64; points];
         let quantized_cfg = rcfg.snapped();
         let mut q = vec![0.0f64; points];
+        if let Some(iters) = bench {
+            // warm-up (table inits, branch predictor) then the timed loop
+            for _ in 0..200 {
+                mech::render(&quantized_cfg, points, frame, &mut q);
+            }
+            let t0 = std::time::Instant::now();
+            let mut acc = 0.0f64;
+            for _ in 0..iters {
+                mech::render(&quantized_cfg, points, frame, &mut q);
+                acc += q[0];
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+            eprintln!("[bench] {iters} renders of the snapped cfg: {ns:.0} ns/render (acc {acc})");
+            return;
+        }
         mech::render(&rcfg, points, frame, &mut unq);
         mech::render(&quantized_cfg, points, frame, &mut q);
         #[derive(serde::Serialize)]

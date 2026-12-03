@@ -570,6 +570,15 @@ namespace wte
             additive += p[k] * osc_sinf((float)(k + 9) * t);
           return v * (1.f - p[8]) + (v + additive) * p[8];
         }
+      case WTE_WARP_ADDITIVE_ULTRA:
+        {
+          // 15 harmonics k=17..31 (args positive — raw osc_sinf in cycles,
+          // mirror of the JS golden `Math.sin(TAU * k * t)`).
+          float additive = 0.f;
+          for (uint8_t k = 0; k < 15; k++)
+            additive += p[k] * osc_sinf((float)(k + 17) * t);
+          return v * (1.f - p[15]) + (v + additive) * p[15];
+        }
       default:
         return v;
     }

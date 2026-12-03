@@ -38,13 +38,13 @@ Two modes:
      (render.ts makeWavetable) in sweep.py.
 
 Packet layout (osc_wte_wire.h):
-    [ magic 3 B 0x57 0x54 0x01 ][ version 1 B = 1 ][ flags 1 B bit0=deflate ]
+    [ magic 3 B 0x57 0x54 0x02 ][ version 1 B = 2 ][ flags 1 B bit0=deflate ]
     [ crc32 4 B LE of the COMPACT stream ][ raw_len 2 B LE ] [ raw-deflate(compact) ]
 
 Compact bitstream (MSB-first): per wave x16:
     combine 3 b, invert 1 b, mirror 1 b;
     per source x4: enabled 1 b, if enabled: type 5 b, q8 harmonic/phase/gain/bias;
-                   psr_cnt 3 b (+ per-warp: type 4, enabled 1, mask 9, 12 b/param);
+                   psr_cnt 3 b (+ per-warp: type 4, enabled 1, mask 16 (v2), 12 b/param);
     out_cnt 4 b (+ same warp encoding).
 
 Quantization (must mirror osc_wte_wire.h / wte_compress.ts):
@@ -84,7 +84,7 @@ SOURCE_TYPES = [
 WARP_TYPE_ORDER = [
     'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
     'CZ Reso', 'Bend', 'PWM', 'Asym', 'Formant', 'Spectral Tilt', 'Ring Mod',
-    'Additive Shape', 'Additive Hi',
+    'Additive Shape', 'Additive Hi', 'Additive Ultra',
 ]
 
 COMBINE_ORDER = ['Sum', 'Multiply', 'Min', 'Max', 'AM', 'Wrap']
@@ -111,6 +111,8 @@ WARP_PARAMS = {
     'Additive Shape': [(str(k), 'num', 0.0) for k in range(1, 9)]
                       + [('Mix', 'num', 0.5)],
     'Additive Hi':    [(str(k), 'num', 0.0) for k in range(9, 17)]
+                      + [('Mix', 'num', 0.5)],
+    'Additive Ultra': [(str(k), 'num', 0.0) for k in range(17, 32)]
                       + [('Mix', 'num', 0.5)],
 }
 
@@ -210,6 +212,8 @@ def wte_param_range(wtype: str, key: int):
         return (-1.0, 1.0) if key < 8 else (0.0, 1.0)
     if wtype == 'Additive Hi':
         return (-1.0, 1.0) if key < 8 else (0.0, 1.0)
+    if wtype == 'Additive Ultra':
+        return (-1.0, 1.0) if key < 15 else (0.0, 1.0)
     return (0.0, 1.0)
 
 
@@ -271,12 +275,12 @@ def write_warp(w: BitWriter, warp: dict):
         vals.append(wire_param_value(WARP_TYPE_ORDER[type_idx], spec, params))
         defs.append(wire_param_value(WARP_TYPE_ORDER[type_idx], spec, {}))
     mask = 0
-    for i in range(min(param_count, 9)):
+    for i in range(min(param_count, 16)):
         lo, hi = wte_param_range(WARP_TYPE_ORDER[type_idx], i)
         if q12_param(vals[i], lo, hi) != q12_param(defs[i], lo, hi):
             mask |= (1 << i)
-    w.put(mask, 9)
-    for i in range(min(param_count, 9)):
+    w.put(mask, 16)  # v2: 16-bit non-default mask
+    for i in range(min(param_count, 16)):
         if mask & (1 << i):
             lo, hi = wte_param_range(WARP_TYPE_ORDER[type_idx], i)
             w.put(q12_param(vals[i], lo, hi), 12)
@@ -459,7 +463,7 @@ def make_packet_from_recipe(recipe: dict):
         level=6, method=zlib.DEFLATED, wbits=-15  # raw deflate, like pako
     )
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x01, 1, 1])
+    hdr = bytes([0x57, 0x54, 0x02, 2, 1])
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp, compact, dq
 
@@ -497,7 +501,7 @@ def make_packet():
         level=6, method=zlib.DEFLATED, wbits=-15  # raw deflate, like pako
     )
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x01, 1, 1])
+    hdr = bytes([0x57, 0x54, 0x02, 2, 1])
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp, compact
 

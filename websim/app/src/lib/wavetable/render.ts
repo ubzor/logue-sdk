@@ -171,6 +171,15 @@ const WARP_FNS: Record<string, WarpFn> = {
 		}
 		return v * (1 - mix) + (v + additive) * mix;
 	},
+	'Additive Ultra': (t, v, item) => {
+		const mix = (item.params['Mix'] as number) ?? 0.5;
+		let additive = 0;
+		for (let k = 17; k <= 31; k++) {
+			const a = (item.params[String(k)] as number) ?? 0;
+			additive += a * Math.sin(TAU * k * t);
+		}
+		return v * (1 - mix) + (v + additive) * mix;
+	},
 };
 
 function combineSources(values: number[], mode: CombineMode): number {

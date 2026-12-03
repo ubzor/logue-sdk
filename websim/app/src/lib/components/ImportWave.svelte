@@ -187,6 +187,7 @@
 	import { COMBINE_MODES, SOURCE_TYPES, WARP_TYPES } from '$lib/editor/types';
 	import { renderWave, EDITOR_POINTS } from '$lib/wavetable/render';
 	import { LISTEN, playSegment, renderFrame } from '$lib/importWave/listen';
+	import { ceilingPct } from '$lib/importWave/ceiling';
 	import SourceEdit from '$lib/components/SourceEdit.svelte';
 
 	// Parser output cap (parseWavFrameImpl returns WAV_ERR_RANGE=-5 for files
@@ -606,6 +607,18 @@
 		return w ? renderWave(w, EDITOR_POINTS, 0) : null;
 	});
 
+	// «Механизм ограничен: N%» — the share of the residual (target − fit)
+	// power in harmonics the WTE mechanism cannot produce at all (sine k≥32,
+	// cosine k≥17 — see $lib/importWave/ceiling.ts). A HIGH value means the
+	// remaining error is structurally unremovable (the optimizer did its
+	// job; the mechanism's harmonic reach is the limit). Shown only once a
+	// fit exists AND the live local recipe is rendered (fitRow).
+	const ceiling = $derived.by(() => {
+		const t = fitResult ? fitResult.target : null;
+		const f = fitRow;
+		return t && f && t.length === f.length ? ceilingPct(t, f) : null;
+	});
+
 	$effect(() => {
 		void samples;
 		void busy;
@@ -850,10 +863,10 @@
 				class="select select-primary select-xs"
 				bind:value={fitBudget}
 				disabled={fitting}
-				title="Fit budget: fast (≈0.5–2 min in the browser) or precise (≈2–3 min, more CMA polish)"
+				title="Fit budget: fast (≈0.5–1.5 min in the browser) or precise (≈1.5–3 min, more CMA polish)"
 			>
-				<option value="fast">fast (≈0.5–2 min)</option>
-				<option value="precise">precise (≈2–3 min)</option>
+				<option value="fast">fast (≈0.5–1.5 min)</option>
+				<option value="precise">precise (≈1.5–3 min)</option>
 			</select>
 			<button
 				type="button"
@@ -908,6 +921,30 @@
 				<span class="badge badge-soft badge-sm font-mono" title="Correlation">
 					corr {fitResult.metrics.corr.toFixed(4)}
 				</span>
+				{#if ceiling != null && ceiling >= 5}
+					<span
+						class="badge badge-soft badge-warning badge-sm font-mono"
+						title="Доля мощности остатка (target − fit) в гармониках, которые механизм WTE не воспроизводит в принципе (sin k≥32 + cos k≥17): эта часть ошибки не уйдёт даже при идеальной оптимизации — дальше помогает только расширение каталога (больше гармоник/форм)."
+					>
+						механизм ограничен: {ceiling.toFixed(0)}%
+					</span>
+				{/if}
+				{#if (fitResult.metrics.targetClippedPct ?? 0) > 0}
+					<span
+						class="badge badge-soft badge-sm font-mono"
+						title="Доля сэмплов ЦЕЛИ на/за порогом клипа (|x| ≥ 0.999): клипнутая цель не совпадает с фитом точно, это ограничение самого файла."
+					>
+						clip цель {fitResult.metrics.targetClippedPct.toFixed(1)}%
+					</span>
+				{/if}
+				{#if (fitResult.metrics.fitClippedPct ?? 0) > 0}
+					<span
+						class="badge badge-soft badge-warning badge-sm font-mono"
+						title="Доля сэмплов ФИТА на/за порогом клипа (|x| ≥ 0.999): рецепт упирается в выходной клип — громкость/драйв можно сжать."
+					>
+						clip фит {fitResult.metrics.fitClippedPct.toFixed(1)}%
+					</span>
+				{/if}
 				<span class="badge badge-soft badge-sm font-mono" title="Fit budget">
 					{fitResult.budget}
 				</span>

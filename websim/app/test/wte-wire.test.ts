@@ -133,8 +133,14 @@ const FLOAT_TOL = 5e-4; // f32 + sine-LUT (~7.5e-5) + fast-math (~1e-4)
 //   after  (sourceTypeIdx encoder):   57540101015e1600e01e015dccb14e02411485e1ff5e...
 // (first 48 hex chars of each; full old constant was 296 hex chars = 148
 // bytes, new is 428 hex chars = 214 bytes).
+//
+// RE-CAPTURED again for wire v2 (Additive Ultra, 2026-12-03): only the two
+// header version bytes moved (magic 0x57 0x54 0x01 0x01 -> 0x57 0x54 0x02
+// 0x02) — the GUL doc has NO warps, so the 9->16-bit param-mask widening and
+// the WTE_MAX_WARP_PARAMS 9->16 change leave the compact stream (and the
+// deflate body + crc) byte-identical: still 214 bytes.
 const GUL_FIXTURE_HEX =
-	'57540101015e1600e01e015dccb14e02411485e1ff5ec6645822192b3a326e3481' +
+	'57540202015e1600e01e015dccb14e02411485e1ff5ec6645822192b3a326e3481' +
 	'68b185cd7613424d4d41a18db1b0204261a86ea87c0c2a63c9231078014b0b1fc' +
 	'0c28730ec1a4868bffce738acb9d660fa2525dc81c3b2a96e4c9f448c21b84bce' +
 	'0a7d407a42945fcce8c2b5e7c682926fbc4757cec31a8949aeb02023d23d17204' +
@@ -190,6 +196,7 @@ function wteParamRange(type: string, key: number): [number, number] {
 		case 'Ring Mod':      return key === 0 ? [0, 8] : [0, 1];
 		case 'Additive Shape':return key < 8 ? [-1, 1] : [0, 1];
 		case 'Additive Hi':   return key < 8 ? [-1, 1] : [0, 1];
+		case 'Additive Ultra':return key < 15 ? [-1, 1] : [0, 1];
 		default:              return [0, 1];
 	}
 }
@@ -460,6 +467,49 @@ function makeAdditiveHiDefaultConfig(): WaveConfig {
 		perSourceWarp: [[], [], [], []],
 		outputWarp: [
 			{ id: 'd1', type: 'Additive Hi', enabled: true, params: {} },
+		],
+	};
+}
+
+// B.9 — Additive Ultra (k=17..31) round-trip: the full 32-harmonic chain
+// (Additive Shape + Additive Hi + Additive Ultra as the three output warps)
+// with non-default amplitudes + Mix — exercises the 16-param warp, the v2
+// 16-bit param mask and the type-15 decode path.
+function makeAdditiveUltraConfig(): WaveConfig {
+	return {
+		name: 'addultra',
+		sources: [
+			{ enabled: true, type: 'Sine', harmonic: 1, phase: 0, gain: 1, bias: 0 },
+		],
+		combine: 'Sum',
+		modifiers: { invert: false, mirror: false },
+		perSourceWarp: [[], [], [], []],
+		outputWarp: [
+			{ id: 'u1', type: 'Additive Shape', enabled: true, params: {
+				Mix: 1, '1': 0.5, '2': -0.3, '3': 0.2, '4': -0.1 } },
+			{ id: 'u2', type: 'Additive Hi', enabled: true, params: {
+				Mix: 1, '9': 0.3, '10': -0.2, '11': 0.15, '12': -0.1 } },
+			{ id: 'u3', type: 'Additive Ultra', enabled: true, params: {
+				Mix: 0.75, '17': 0.4, '19': -0.25, '21': 0.15, '23': -0.1,
+				'25': 0.05, '27': -0.05, '29': 0.02, '31': -0.02 } },
+		],
+	};
+}
+
+// B.9b — Additive Ultra at all defaults: every param's q12 equals the
+// catalog default's q12, so the encoder must omit ALL 16 (mask = 0) and the
+// C++ decoder must reconstruct the exact defaults (render = identity warp).
+function makeAdditiveUltraDefaultConfig(): WaveConfig {
+	return {
+		name: 'addultra_def',
+		sources: [
+			{ enabled: true, type: 'Sine', harmonic: 1, phase: 0, gain: 1, bias: 0 },
+		],
+		combine: 'Sum',
+		modifiers: { invert: false, mirror: false },
+		perSourceWarp: [[], [], [], []],
+		outputWarp: [
+			{ id: 'ud1', type: 'Additive Ultra', enabled: true, params: {} },
 		],
 	};
 }
@@ -737,6 +787,17 @@ function main(): number {
 	report(rtHiDef.pass && bareDelta <= FLOAT_TOL,
 		'B.8b Additive Hi all-defaults (9-bit mask = 0 — omission + exact-default decode; render == bare Sine)',
 		`max|Δ| = ${rtHiDef.delta.toExponential(3)}; vs bare Sine = ${bareDelta.toExponential(3)}${rtHiDef.extra}`);
+
+	// ---- B.9 Additive Ultra round-trip (32-harmonic stack, v2 wire) ---------
+	const rtUl = runRT('b9_addultra', makeAdditiveUltraConfig());
+	report(rtUl.pass, 'B.9 Additive Ultra (chained Shape+Hi+Ultra — 32 harmonics, 16-bit mask, non-default amps + Mix)',
+		`max|Δ| = ${rtUl.delta.toExponential(3)} (tol ${FLOAT_TOL})${rtUl.extra}`);
+	const rtUlDef = runRT('b9b_addultra_def', makeAdditiveUltraDefaultConfig());
+	const bareUl: WaveConfig = { ...makeAdditiveUltraDefaultConfig(), outputWarp: [] };
+	const bareUlDelta = maxDelta(rtUlDef.cpp, renderWave(dequantWave(bareUl), POINTS, 0));
+	report(rtUlDef.pass && bareUlDelta <= FLOAT_TOL,
+		'B.9b Additive Ultra all-defaults (16-bit mask = 0 — omission + exact-default decode; render == bare Sine)',
+		`max|Δ| = ${rtUlDef.delta.toExponential(3)}; vs bare Sine = ${bareUlDelta.toExponential(3)}${rtUlDef.extra}`);
 
 	// ---- C++ renderer diagnostics (informational — evidence for the report) --
 	const wf = wavefoldDiag();

@@ -16,7 +16,7 @@
  *  so this format captures that sparsity with three layers:
  *    1. QUANTIZATION   — every float becomes 8/12-bit in a field-specific range.
  *    2. DEFAULT-OMISSION — a warp param == catalog default is not transmitted
- *                          (only a 9-bit "non-default" mask is).
+ *                          (only a 16-bit "non-default" mask is; v2).
  *    3. ENABLED-OMISSION — a disabled source/warp sends only its enable bit.
  *  The compact byte stream is then raw-deflate'd (miniz tinfl) ~10:1. End to
  *  end a typical doc (16 waves, 1 sine, 0 warps) is ~80–150 compressed bytes;
@@ -24,8 +24,9 @@
  *
  *  PACKET LAYOUT
  *      [ magic 3 B ][ version 1 B ][ flags 1 B ][ crc32 4 B LE ][ raw_len 2 B LE ][ deflate(compact) N B ]
- *    magic   = 0x57 0x54 0x01 ('W','T',WTE_WIRE_VERSION)
- *    version = WTE_WIRE_VERSION (decoder rejects anything else)
+ *    magic   = 0x57 0x54 0x02 ('W','T',WTE_WIRE_VERSION)
+ *    version = WTE_WIRE_VERSION (decoder rejects anything else; v2 = 16-bit
+ *              warp param mask + WTE_MAX_WARP_PARAMS 16, see the version note)
  *    flags   = bit0: payload is raw-deflate (1). Reserved for a future
  *              "catalog of N docs" bit.
  *    crc32   = CRC-32 (IEEE) of the compact (post-inflate) stream. Checked
@@ -61,7 +62,10 @@ namespace wte_wire
 // ---- Constants ---------------------------------------------------------------
 
 // Packet format version (also in the 3-byte magic). Bump on layout change.
-inline constexpr uint8_t WTE_WIRE_VERSION = 1U;
+// v2 (2026-12-03): warp param mask widened 9 -> 16 bits and
+// WTE_MAX_WARP_PARAMS 9 -> 16 (Additive Ultra, 16 params). v1 packets are
+// REJECTED by the decoder (the version byte is checked twice).
+inline constexpr uint8_t WTE_WIRE_VERSION = 2U;
 
 // flags byte: bit0 = payload is raw-deflate.
 inline constexpr uint8_t WTE_WIRE_FLAG_DEFLATE = 0x01U;
@@ -71,11 +75,12 @@ inline constexpr uint32_t WTE_WIRE_HDR_LEN = 11U;
 
 // Max size of the compact (uncompressed) stream. Realistic docs are ~1–3 KB;
 // this is the safety ceiling for the fixed decode buffer. The absolute
-// theoretical worst (16 waves, each 4 sources + 16 warps, all 9 params
-// non-default) is ~11 KB and would overflow this — but the editor UI cannot
-// produce that (per-source stack cap is 8, and no user fills all 16 waves to
-// capacity). If it ever must, raise this (it only sizes a decode buffer).
-inline constexpr uint32_t WTE_WIRE_COMPACT_MAX = 8192U;
+// theoretical worst (16 waves, each 4 sources + 16 warps, all 16 params
+// non-default) is ~18 KB and would overflow a smaller buffer — but the
+// editor UI cannot produce that (per-source stack cap is 8, and no user
+// fills all 16 waves to capacity). Sized for the v2 16-bit mask. If it ever
+// must grow, raise this (it only sizes a decode buffer).
+inline constexpr uint32_t WTE_WIRE_COMPACT_MAX = 20480U;
 
 // Max compressed payload accepted. A valid compressed doc is always smaller
 // than its compact form for our data; cap the input to the compact max so a
@@ -249,6 +254,10 @@ inline void wte_param_range(uint8_t type, uint8_t key, float *lo, float *hi)
     case WTE_WARP_ADDITIVE_HI:
       if (key < 8) { *lo = -1.0f; *hi = 1.0f; } else { *lo = 0.0f; *hi = 1.0f; }
       break;
+    case WTE_WARP_ADDITIVE_ULTRA:
+      // 15 amplitudes (17..31) [-1,1], then Mix [0,1].
+      if (key < 15) { *lo = -1.0f; *hi = 1.0f; } else { *lo = 0.0f; *hi = 1.0f; }
+      break;
     default: *lo = 0.0f; *hi = 1.0f; break;
   }
 }
@@ -336,7 +345,7 @@ inline bool wte_wire_decode(const uint8_t *payload, size_t payload_len, WTEDoc *
         WTEWarpDoc *wr = &w->psr[s][k];
         wr->type = (uint8_t)r.get(4);
         wr->enabled = (uint8_t)r.get(1);
-        uint32_t mask = r.get(9);
+        uint32_t mask = r.get(16); // v2: 16-bit non-default mask
         wr->param_count = WTE_MAX_WARP_PARAMS;
         const WteWarpMeta &m = wte_warp_meta(wr->type);
         for (uint32_t p = 0; p < WTE_MAX_WARP_PARAMS; p++)
@@ -362,7 +371,7 @@ inline bool wte_wire_decode(const uint8_t *payload, size_t payload_len, WTEDoc *
       WTEWarpDoc *wr = &w->out[k];
       wr->type = (uint8_t)r.get(4);
       wr->enabled = (uint8_t)r.get(1);
-      uint32_t mask = r.get(9);
+      uint32_t mask = r.get(16); // v2: 16-bit non-default mask
       wr->param_count = WTE_MAX_WARP_PARAMS;
       const WteWarpMeta &m = wte_warp_meta(wr->type);
       for (uint32_t p = 0; p < WTE_MAX_WARP_PARAMS; p++)
@@ -424,7 +433,7 @@ inline uint32_t wte_wire_encode(const WTEDoc *doc, uint8_t *compact, uint32_t co
         for (uint32_t p = 0; p < m.param_count && p < WTE_MAX_WARP_PARAMS; p++)
           if (!wte_param_is_default(wr.type, (uint8_t)p, wr.params[p]))
             mask |= (1u << p);
-        w.put(mask, 9);
+        w.put(mask, 16); // v2: 16-bit non-default mask
         for (uint32_t p = 0; p < m.param_count && p < WTE_MAX_WARP_PARAMS; p++)
           if (mask & (1u << p))
           {
@@ -447,7 +456,7 @@ inline uint32_t wte_wire_encode(const WTEDoc *doc, uint8_t *compact, uint32_t co
       for (uint32_t p = 0; p < m.param_count && p < WTE_MAX_WARP_PARAMS; p++)
         if (!wte_param_is_default(wr.type, (uint8_t)p, wr.params[p]))
           mask |= (1u << p);
-      w.put(mask, 9);
+      w.put(mask, 16); // v2: 16-bit non-default mask
       for (uint32_t p = 0; p < m.param_count && p < WTE_MAX_WARP_PARAMS; p++)
         if (mask & (1u << p))
         {

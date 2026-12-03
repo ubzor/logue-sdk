@@ -57,7 +57,7 @@ SOURCE_TYPES = [
 WARP_TYPES = [
     "Wavefold", "Hard Sync", "FM", "Waveshape", "Bitcrush", "Exponent",
     "CZ Reso", "Bend", "PWM", "Asym", "Formant", "Spectral Tilt", "Ring Mod",
-    "Additive Shape", "Additive Hi",
+    "Additive Shape", "Additive Hi", "Additive Ultra",
 ]
 COMBINE_MODES = ["Sum", "Multiply", "Min", "Max", "AM", "Wrap"]
 WAVESHAPE_MODES = ["Tahn", "Atan", "Cubic", "Sin"]
@@ -82,6 +82,8 @@ WARP_META = {
                       + [("Mix", "n", 0, 1, 0.5)],
     "Additive Hi": [(f"{k}", "n", -1, 1, 0) for k in range(9, 17)]
                     + [("Mix", "n", 0, 1, 0.5)],
+    "Additive Ultra": [(f"{k}", "n", -1, 1, 0) for k in range(17, 32)]
+                       + [("Mix", "n", 0, 1, 0.5)],
 }
 
 # ---------------------------------------------------------------------------
@@ -163,9 +165,10 @@ def encode_warp(warp, w):
     w.put(idx, 4)
     w.put(1 if warp.get("enabled", True) else 0, 1)
     specs = WARP_META[wtype]
-    # mask: transmit EVERY catalog param (decoder never uses raw defaults)
+    # mask: transmit EVERY catalog param (decoder never uses raw defaults).
+    # v2: 16-bit mask (Additive Ultra has 16 params — the ceiling).
     mask = (1 << len(specs)) - 1
-    w.put(mask, 9)
+    w.put(mask, 16)
     params = warp.get("params", {})
     for i, (key, kind, lo, hi, _def) in enumerate(specs):
         if not (mask & (1 << i)):
@@ -215,7 +218,7 @@ def build_packet(config):
     crc = zlib.crc32(compact) & 0xFFFFFFFF
     body = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x01, 1, 1])
+    hdr = bytes([0x57, 0x54, 0x02, 2, 1])  # v2 magic + version
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp
 
@@ -329,6 +332,26 @@ def selfcheck_recipes():
                                          "Additive Hi", str(k))
                               for k in range(9, 17)},
                            Mix=wq(3072, "Additive Hi", "Mix"))]))
+    # 5b. + Additive Ultra = the full 32-harmonic chain (v2: 16-param warp,
+    #     16-bit mask, type index 15)
+    d.append(cfg("add32",
+                 [src("Sine", 1.0, 0.0, 0.4, 0.0)],
+                 mirror=True,
+                 out=[warp("Additive Shape",
+                           **{str(k): wq([0, 1024, 2048, 3072][k % 4],
+                                         "Additive Shape", str(k))
+                              for k in range(1, 9)},
+                           Mix=1.0),
+                      warp("Additive Hi",
+                           **{str(k): wq([1536, 0, 2048, 3072][k % 4],
+                                         "Additive Hi", str(k))
+                              for k in range(9, 17)},
+                           Mix=1.0),
+                      warp("Additive Ultra",
+                           **{str(k): wq([1280, 0, 2560, 3840][k % 4],
+                                         "Additive Ultra", str(k))
+                              for k in range(17, 32)},
+                           Mix=wq(3072, "Additive Ultra", "Mix"))]))
     # 6. CZ Reso (enum Window=Tri) + Spectral Tilt + Ring Mod
     d.append(cfg("cz",
                  [src("Organ", 1.0, 0.0, 0.8, 0.0)],

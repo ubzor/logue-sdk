@@ -33,7 +33,7 @@ static constexpr uint8_t WTE_SOURCES_PER_WAVE = 4U;
 // The 30 usable source shapes (index == type id, order matches types.ts).
 static constexpr uint8_t WTE_SOURCE_COUNT = 30U;
 // The 15 warp types (index == type id, order matches types.ts).
-static constexpr uint8_t WTE_WARP_COUNT = 15U;
+static constexpr uint8_t WTE_WARP_COUNT = 16U;
 // The 6 combine methods.
 static constexpr uint8_t WTE_COMBINE_COUNT = 6U;
 // Maximum warps stored per stack. The TS model has no hard cap, but the C++
@@ -41,8 +41,10 @@ static constexpr uint8_t WTE_COMBINE_COUNT = 6U;
 // stacks longer than this are truncated on import (the editor UI in practice
 // never builds more than a handful).
 static constexpr uint8_t WTE_MAX_WARPS_PER_STACK = 8U;
-// Maximum parameters per warp (Additive Shape has 9: '1'..'8' + 'Mix').
-static constexpr uint8_t WTE_MAX_WARP_PARAMS = 9U;
+// Maximum parameters per warp (Additive Ultra has 16: '17'..'31' + 'Mix').
+// NOTE: the wire param mask width follows this constant (see
+// osc_wte_wire.h) — raising it is a WIRE FORMAT CHANGE (version bump).
+static constexpr uint8_t WTE_MAX_WARP_PARAMS = 16U;
 
 // Combine methods (0..5).
 enum : uint8_t
@@ -55,7 +57,9 @@ enum : uint8_t
   WTE_COMBINE_WRAP,
 };
 
-// Warp types (0..13), in the SAME order as WARP_TYPES in types.ts.
+// Warp types (0..15), in the SAME order as WARP_TYPES in types.ts.
+// NOTE: the wire type field is 4 bits (0..15) — index 15 (Additive Ultra)
+// is the LAST one that fits. A 17th warp type is a wire format change.
 enum : uint8_t
 {
   WTE_WARP_WAVEFOLD = 0U,
@@ -73,6 +77,7 @@ enum : uint8_t
   WTE_WARP_RING_MOD,
   WTE_WARP_ADDITIVE_SHAPE,
   WTE_WARP_ADDITIVE_HI,
+  WTE_WARP_ADDITIVE_ULTRA,
 };
 
 // Waveshape modes (WTE_WARP_WAVESHAPE param 'Mode'): 0..3.
@@ -113,7 +118,7 @@ struct WteWarpMeta
   WteParamSpec params[WTE_MAX_WARP_PARAMS];
 };
 
-// Full catalog of the 15 warps with their parameter specs + defaults.
+// Full catalog of the 16 warps with their parameter specs + defaults.
 // Keep in sync with WARP_META in src/lib/editor/types.ts.
 inline const WteWarpMeta &wte_warp_meta(uint8_t type)
 {
@@ -150,6 +155,11 @@ inline const WteWarpMeta &wte_warp_meta(uint8_t type)
       // Additive Hi: 9..16 (-1..1, 0 each), Mix (0-1, 0.5)
       {9, {{0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0},
            {0.f, 0}, {0.f, 0}, {0.5f, 0}}},
+      // Additive Ultra: 17..31 (-1..1, 0 each), Mix (0-1, 0.5) — 16 params,
+      // the WTE_MAX_WARP_PARAMS ceiling. Chained with Shape+Hi = 32 partials.
+      {16, {{0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0},
+            {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.f, 0},
+            {0.f, 0}, {0.f, 0}, {0.f, 0}, {0.5f, 0}}},
   };
   return kMeta[(type < WTE_WARP_COUNT) ? type : 0U];
 }

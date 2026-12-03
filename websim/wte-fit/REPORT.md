@@ -751,3 +751,209 @@ own structure instead of shape edges leaking into k>16. The remaining
 0.0716 → 0.0534 gap (render-grid LSQ floor WITH the k=17..31 sine band) is
 exactly the Additive Ultra (§10) — it converts 0.0716 → ~0.053, and the
 ceiling badge (§11) then flags the rest as "механизм ограничен".
+
+## 10. Stage 3B — Additive Ultra (k=17..31), wire v2 (2026-12-03)
+
+The k=17..31 sine band. A new output warp type (index **15** — the LAST
+one that fits the 4-bit wire type field), 16 params: 15 amplitudes
+`17`..`31` ∈ [−1,1] (def 0) + Mix ∈ [0,1] (def 0.5) — the `WTE_MAX_WARP_PARAMS`
+ceiling. Chained with Additive Shape + Additive Hi = a 32-partial series,
+the mechanism's linear reach.
+
+### 10.1 Why a wire version bump
+
+The warp param mask was 9 bits wide (Shape/Hi have 9 params). 16 params
+need a 16-bit mask — a **layout change**, so `WTE_WIRE_VERSION` 1→2 (magic
+`0x57 0x54 0x02`, version byte checked twice in the header; the decoder
+REJECTS v1 packets). Consequences:
+
+| constant | was | now |
+|---|---|---|
+| `WTE_MAX_WARP_PARAMS` (doc.h) / `MAX_WARP_PARAMS` (compress.ts) | 9 | 16 |
+| warp param mask | 9 b | 16 b (all 4 encode/decode sites) |
+| `WTE_WIRE_COMPACT_MAX` | 8192 | 20480 (worst-case compact grew ~11→~18 KB; decode buffer only, main thread) |
+
+The GUL fixture re-capture is a 2-byte change only: the GUL doc has NO
+warps, so the compact stream (and deflate body + crc) is byte-identical —
+magic/version `01 01` → `02 02`, still 214 B. Existing pre-v2 packets are
+unusable by the new decoder (by design — the editor re-sends on load).
+
+### 10.2 Full-stack sites
+
+- **C++**: `osc_wte_doc.h` (enum `WTE_WARP_ADDITIVE_ULTRA`, `WTE_WARP_COUNT`
+  16, catalog entry, `WTE_MAX_WARP_PARAMS` 16), `osc_wte_wire.h` (version 2,
+  16-bit mask ×4, `wte_param_range` case, `COMPACT_MAX`), `osc_wte_render.h`
+  (case 15: 15× `osc_sinf((k+17)·t)` — K-rate table regen, +15 sins/point
+  over the 256-pt frame × 16 frames ≈ negligible).
+- **JS golden**: `render.ts` `'Additive Ultra'` (exact mirror:
+  `Math.sin(TAU·k·t)`, k=17..31, `v(1−m)+(v+a)m`), `types.ts` catalog
+  (16 params) + `WARP_TYPES`/`WarpType`, `wte_compress.ts` (version 2,
+  16-bit mask, `wteParamRange` case, type order).
+- **Rust fitter**: `types.rs` (`WARP_TYPES` 16, `P_ADDITIVE_ULTRA`),
+  `mech.rs` (`warp` case 15 + **`[f64;9]`→`[f64;16]`** at 6 type sites —
+  Mix stays at `p[8]` for Shape/Hi and is `p[15]` for Ultra), `fit.rs`:
+  `FitCtx` basis 16→31 sine columns + `gram_inv_ultra` (15×15, per-block
+  Gram inverse via the shared `block_gram_inv` helper), additive LSQ
+  generalized `ty ∈ {13,14,15}` (block size 8/8/15, `Vec`-sized rhs/a),
+  `OUT_CANDIDATES` +1 (15 after 14 — the band order), the LSQ speed pattern
+  extends (screen pass returns after LSQ; refine pass: amplitudes skip the
+  coarse grid — the LSQ point IS the exact wire-grid point — Mix keeps the
+  full grid).
+- **DFT rival init**: the sine columns extend 1..16 → **1..31** (36-col LSQ:
+  DC + 4 cosines + 31 sines on the render grid), and the rival gains an
+  Ultra warp (amplitudes from the same solve, Mix=1) **only when the
+  k=17..31 sine band is non-negligible** (any |B_k| ≥ 1e-3) — an all-zero
+  Ultra warp is a render-cost identity (15 sines/point) that CMA would just
+  re-zero.
+- **Harnesses**: `make_packet.py` (v2 mask mirror ×3 sites + Ultra catalog
+  + range), `sweep.py` (+5 recipes: 3 per-warp sets + the 32-harmonic chain
+  + all-defaults), `wte-wire.test.ts` (B.9 chained 32-harm, B.9b
+  all-defaults; the test's own `wteParamRange` mirror gained the Ultra case
+  — see 10.4), `3way/three_way.py` (v2 packet builder, Ultra catalog,
+  +`add32` selfcheck recipe).
+
+### 10.3 Speed — the render-cost regression, and the additive fast path
+
+**Candidate cost** (the §8 pattern, extended 2-way → 3-way). The naive
+16-param coordinate ascent would have hit Ultra the same way it hit Hi. The
+shipped pattern (identical to Shape/Hi):
+
+- **screen pass**: the additive LSQ (per Mix grid point: one
+  (block×block) solve against the precomputed Gram inverse + one render)
+  places ALL amplitudes at their exact wire-grid optimum at once — then
+  `lsq_done && !refine` **returns**, no coordinate ascent.
+- **refine pass**: amplitudes skip the coarse grid (`coarse_grid =
+  add_block == 0 || k == add_block` — Mix is the block's last param),
+  keeping only the local ±16/±3 windows (which the wire-quantized LSQ point
+  needs, e.g. when two amplitudes straddle a quantization boundary).
+
+**The render itself got expensive anyway.** The first Ultra build (all of
+the above, no fast path) was SLOWER than B+ on the corpus: fast median
+29.1 s → 37.1 s (+27%), with 47/64 frames up >5 s — and every one of those
+frames ended with Ultra in the recipe. The warp candidate cost was NOT the
+cause (coarse-screen isolation: `WTEFIT_GRID_SCREEN=8` only saved ~12 s of
+the 38 s gap on 6042_43; the `warps` stage went 7.7 s → 23.2 s while the
+stack grew). Cause: Ultra recipes leave a THREE-additive-warp output stack
+(Shape+Hi+Ultra = 31 sine terms/point), so EVERY subsequent render — all
+CMA-ES evals, all warp rounds, both `render` and the LSQ observation pass
+`render_pre_out` — became ~2× dearer. Measured on 6042_43's own snapped
+recipe: 338.8 µs/render (Ultra stack) vs 183.4 µs (B+ stack) — the additive
+sine terms were 75% of the render cost.
+
+**Fix: precompute the additive sine grid (fitter-only, `mech.rs`).** In the
+fitter `t` is ALWAYS the fixed grid t_i = i/(256−1), so the factors
+`sin(TAU·k·t_i)` for k = 1..31 are identical on every render — only the
+amplitudes change. They are computed ONCE (31×256 table, ~63 KB, `OnceLock`)
+and `render`/`render_pre_out` replace the per-point `sin` calls with table
+multiplies, accumulating the same Σ p[k]·row[k][i] in the same left-to-right
+order and applying the same `v(1−m) + (v+a)m` expression per point. A
+ONE-SHARED pool of 8 precomputed buffers serves out- and per-source
+additive warps together (the corpus's fattest stack has 6 additive output
+warps — 043: Ultra+Hi+Shape+Shape+Ultra+Hi; beyond the pool, the extras take
+the general `warp()` path — same math, still exact). `WTEFIT_ADDFAST=0`
+disables the path (calibration / identity checks).
+
+Bit-exactness is by construction and was verified: `--render` output is
+BYTE-IDENTICAL with the fast path on/off (checked on 6042_04 and
+6042_43 recipes), and full fits are bit-identical to the pre-fast-path Ultra
+run (config + metrics, frames 04/43 spot-checked — so the corpus gate
+results of §10.5 stand unchanged).
+
+Measured (native, single core):
+
+| | 04 fast | 43 fast | 43 µs/render (snapped) |
+|---|---|---|---|
+| B+ | 17.7 s | 17.7 s | 183.4 |
+| Ultra, no fast path | 24.0 s | 56.1 s | 338.8 |
+| **Ultra + fast path** | **12.2 s** | **14.4 s** | **55.5 (6.1×)** |
+
+i.e. the Ultra binary is now FASTER than B+ overall (043's `warps` stage
+23.2 s → 5.0 s; its `rank`/`rescan`/CMA all run on the cheaper render too).
+Corpus fast median: 37.1 s (no fast path) → **22.1 s** (with fast path —
+re-run: all 64 configs + metrics bit-identical between the two Ultra runs,
+quality numbers of §10.5 unchanged).
+
+### 10.4 The B.9 failure — and the stale-bundle trap it exposed
+
+First run of the new sweep: 3 of the 5 Ultra recipes FAILED at ~0.3–0.7
+max|Δ|, while the wte-wire B.9 (TS encoder + C++ decoder + JS render) passed
+at 8.2e-5. The sweep's JS side renders the recipe through
+`sweep_js.bundle.mjs`, and `sweep.py`'s `ensure_bundle()` only rebuilt the
+bundle when it was **missing** — it had never been rebuilt for the new
+`render.ts`, so the JS golden silently lacked Ultra (unknown warp =
+identity) and every amplitude recipe diverged by exactly the Ultra
+additive. `ensure_bundle` now compares the bundle against `sweep_js_entry.ts`
+**and the transitively-imported `render.ts`/`types.ts`** (an entry-mtime
+check alone is a trap: editing the golden does not touch the entry).
+Same trap in `3way/jsrender.mjs` (it reuses `mirror-test/bundle.cjs` —
+rebuilt). With fresh bundles: **419 = 412 PASS / 7 RESIDUAL / 0 FAIL**
+(the 7 are the documented caps, unchanged).
+
+(The wte-wire suite caught its own twin: the test's local `wteParamRange`
+mirror lacked the Ultra case, so its dequant used the default [0,1] range
+and silently clamped every negative Ultra amplitude to 0 — negative q12 in
+[0,1) rounds to 0. Adding the case fixed B.9 at 8.2e-5.)
+
+### 10.5 Gates
+
+| gate | result |
+|---|---|
+| corpus fast 64 (vs post-B+ baseline) | **49 improved / 15 same / 0 regressed** (tol max(1e-4,5%)), mean rmsErr **0.1213 → 0.1077** (−11.2%) |
+| corpus precise 10 (vs post-B+ baseline) | **7 improved / 3 same / 0 regressed**, mean **0.1647 → 0.1476** (−10.4%) |
+| cargo test | 16/16 |
+| wte-wire round-trip | **ALL PASS** incl. B.9 (32-harm chain, 16-bit mask, 8.2e-5) + B.9b (all-defaults, mask=0, == bare Sine); GUL fixture re-captured (214 B, only `01 01`→`02 02`) |
+| 3-way sweep | **419 = 412 PASS / 7 RESIDUAL (documented caps) / 0 FAIL** (+5 Ultra recipes) |
+| mirror (Rust↔JS) | 78 configs, max Δ 1.5e-14 (fresh bundle) |
+| three-way selfcheck | rust↔js 8.6e-16, C++ 1.645e-4 (the +`add32` recipe's high-harmonic LUT amplification lifts it from 1.346e-4 — under the 5e-4 gate); the real 04 Ultra recipe passes at 5.3e-5 |
+| svelte-check | 0 err / 3 pre-existing warn |
+| ARM unit (drone-osc ELF) + drone-chain wasm | rebuilt OK — `WTE_MAX_WARP_PARAMS` 16 grows `WTEWarpDoc.params` (45 KB doc vs 29 KB — fits, RAM-only); chain worklet link clean |
+| wtefit wasm artifact | regenerated (bindgen bundler + hand-written loader restored); Node 22 ↔ native: **recipe bit-identical**, metrics agree to 2.5e-16 rel (platform libm: wasm32 has no glibc — `f64::sin` is Rust's soft-float, 1-ulp on some inputs) |
+
+### 10.6 6042_04 — the sharp corners come back
+
+| | rmsErr | maxErr | recipe |
+|---|---|---|---|
+| B+ (DFT rival) | 0.0716 | 0.2660 | 4 cosine Sines + Shape + Hi |
+| **Ultra** | **0.0564** | 0.1909 | same skeleton + **Additive Ultra** (B₁₇..₃₁ from the 36-col LSQ, Mix=1) |
+
+−21% rms, −28% maxErr, and fast ≡ precise bit-for-bit (the rival's init
+already sits at the wire-grid optimum — CMA finds nothing more). Floors:
+render-grid LSQ 0.0692 (k≤16) → **0.0534** (with k=17..31); the 0.003 gap
+to the fit is wire quantization of the 4 source gains/phases + amplitudes.
+The recipe is the full 32-term odd comb the frame actually is.
+
+## 11. Ceiling badge — «механизм ограничен: N%» (UI-only, 2026-12-03)
+
+The fitter cannot tell the user WHY a fit stops improving: optimizer
+exhaustion vs the mechanism's structural limit. The badge answers that from
+the fit result alone (display-only — nothing engine-side):
+
+**Definition.** The mechanism's LINEAR reach is sine k=1..31 (Additive
+Shape/Hi/Ultra) + cosine k=1..16 (sine sources, harmonic ≤ 16) + DC.
+Everything else — **sine k ≥ 32 and cosine k ≥ 17** — cannot be produced
+(nor cancelled) by the mechanism at all. `ceilingPct(target, fit)`
+(`websim/app/src/lib/importWave/ceiling.ts`) computes the share of the
+RESIDUAL (target − fit) power that lives in that band (DFT on the 255 unique
+render-grid phases; k up to 64). Shown as
+«механизм ограничен: N%» when N ≥ 5:
+
+- **high N** → the remaining error is structurally unremovable — the
+  optimizer did its job; only a larger catalog (more harmonics/forms)
+  helps. For 6042_04 post-Ultra: **48%** (pre-Ultra the same diagnostic was
+  68% in k≥17, §8.8 — Ultra absorbed the k=17..31 band and the badge fell).
+- **low N** → most of the residual is in reachable harmonics — optimizer
+  search error, more budget / another seed may still help.
+
+Grid note: the contract `target` is sampled on t = i/(N−1) (the period
+endpoint is duplicated); the DFT runs on the N−1 unique phases — the
+duplicate biases the ratio by < 0.5%, irrelevant for a badge. (Reference
+check: 04 → 47.8% in the module vs 48.2% in a half-weighted Python
+reference; a pure sin-33 residual → exactly 100%.)
+
+Alongside it, the metrics row now shows the B+ clip diagnostics when
+non-zero: «clip цель N%» (the TARGET is clipped at the rail — a property
+of the file, the fit may legitimately fall short) and «clip фит N%»
+(WARNING style — the fitted recipe touches the output clip; drive/gain can
+be pulled back). Both read the additive contract fields
+`targetClippedPct`/`fitClippedPct` (`#[serde(default)]` — old `.fit.json`
+files simply don't show them).
