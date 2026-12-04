@@ -15,8 +15,24 @@
 //
 //   node scripts/batch_tables.mjs [--root <dir>] [--workers 2]
 //                                 [--only <substr>] [--limit N] [--force]
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readdirSync, appendFileSync, mkdirSync } from 'node:fs';
+
+// Async child runner. spawnSync would BLOCK the event loop, so two "workers"
+// would serialize (worker 1's sync call starves worker 2 entirely — measured:
+// the whole batch ran single-threaded). With async spawn both make_seed
+// children run truly concurrently (2 wtefit processes at once = the protocol).
+function run(cmd, args) {
+	return new Promise((resolve) => {
+		const p = spawn(cmd, args, { env: process.env });
+		let out = '';
+		let err = '';
+		p.stdout.on('data', (d) => (out += d));
+		p.stderr.on('data', (d) => (err += d));
+		p.on('close', (code) => resolve({ status: code, stdout: out, stderr: err }));
+		p.on('error', (e) => resolve({ status: -1, stdout: out, stderr: String(e) }));
+	});
+}
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -74,15 +90,9 @@ async function worker(wid) {
 		const t0 = Date.now();
 		log(`[${i + 1}/${todo.length}] (w${wid}) START "${name}"`);
 		try {
-			const r1 = spawnSync('python3', [path.join(HERE, 'select.py'), dir, '--k', '16', '--out', selPath], {
-				encoding: 'utf8',
-				maxBuffer: 32 * 1024 * 1024,
-			});
+			const r1 = await run('python3', [path.join(HERE, 'select.py'), dir, '--k', '16', '--out', selPath]);
 			if (r1.status !== 0) throw new Error('select.py: ' + (r1.stderr || r1.stdout).slice(-300));
-			const r2 = spawnSync('node', [path.join(HERE, 'make_seed.mjs'), selPath], {
-				encoding: 'utf8',
-				maxBuffer: 64 * 1024 * 1024,
-			});
+			const r2 = await run('node', [path.join(HERE, 'make_seed.mjs'), selPath]);
 			const out = (r2.stdout || '') + (r2.stderr ? '\n' + r2.stderr : '');
 			appendFileSync(LOG, out); // full per-frame fit log
 			if (r2.status !== 0) throw new Error('make_seed: ' + out.slice(-300));
