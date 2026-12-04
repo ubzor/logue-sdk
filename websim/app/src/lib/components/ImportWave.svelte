@@ -176,6 +176,25 @@
 					return { ok: false, error: `.fit.json: sources[${i}].${k} не число` };
 				}
 			}
+			// Wire v4 (REPORT §25): a Teeth source must carry the 8-peak
+			// bank {pos, width, amp} × 8 (pos/amp finite numbers, width a
+			// σ-grid value). Classic sources may omit `teeth` entirely.
+			if (s.type === 'Teeth') {
+				if (!Array.isArray(s.teeth) || s.teeth.length !== 8) {
+					return { ok: false, error: `.fit.json: sources[${i}].teeth — массив из 8 пиков` };
+				}
+				for (let j = 0; j < 8; j++) {
+					const pk = s.teeth[j];
+					if (!pk || typeof pk !== 'object') {
+						return { ok: false, error: `.fit.json: teeth[${j}] не объект` };
+					}
+					for (const k of ['pos', 'width', 'amp']) {
+						if (typeof pk[k] !== 'number' || !Number.isFinite(pk[k])) {
+							return { ok: false, error: `.fit.json: teeth[${j}].${k} не число` };
+						}
+					}
+				}
+			}
 		}
 		if (typeof c.combine !== 'string' || !COMBINE_MODES.includes(c.combine)) {
 			return { ok: false, error: `.fit.json: config.combine="${c.combine}" (нужно Sum/Multiply/Min/Max/AM/Wrap)` };
@@ -668,6 +687,11 @@
 			playing: () => playing,
 			renderFrame,
 			LISTEN,
+			/** The local recipe store (smoke tests: inspect/mutate the fitted
+			    recipe directly — e.g. verify setSourceType teeth-init). */
+			get store() {
+				return localStore;
+			},
 		};
 	}
 
@@ -746,8 +770,10 @@
 
 		<!-- Fit control: the NATIVE sidecar (wtefit-server, HTTP — see the
 		     <script module> block above) does the fit on the host CPU with
-		     a 4-thread pool; typical wall time ≈4–20 s (corpus 64:
-		     median 11 s, quiet frames ~4 s, 5-8-voice frames ~18 s).
+		     a 4-thread pool; typical wall time ≈2–6 s (solo warm T=4:
+		     quiet frames ~2 s, 5-8-voice spiky frames up to ~6 s; the
+		     first fit after a service restart pays a one-time rank-cache
+		     warm, ~+0.5 s).
 		     Disabled until a .wav is
 		     loaded (fitBytes) or while a fit is in flight; the badge shows
 		     the elapsed seconds (100 ms interval). -->
@@ -757,7 +783,7 @@
 				class="btn btn-primary btn-xs"
 				disabled={!fitBytes || fitting}
 				onclick={() => void runFit()}
-				title="Fit the loaded .wav into a WaveConfig recipe (native Rust fitter over HTTP, ≈2–5 s — quiet frames ~2 s, 8-voice heavy frames ~4 s; result is tab-local only)"
+				title="Fit the loaded .wav into a WaveConfig recipe (native Rust fitter over HTTP, ≈2–6 s — quiet frames ~2 s, spiky 8-voice frames up to ~6 s; result is tab-local only)"
 			>
 				Fit
 			</button>

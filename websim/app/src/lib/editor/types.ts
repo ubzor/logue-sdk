@@ -68,15 +68,62 @@ export type SourceType =
 	| 'Organ'
 	| 'Sync Saw'
 	| 'Bit Crush'
-	| 'Ring Sine';
+	| 'Ring Sine'
+	| 'Teeth';
 
 export const SOURCE_TYPES: readonly SourceType[] = [
 	'Sine', 'Triangle', 'Saw', 'Square', 'Pulse', 'Half Sine', 'Parabola',
 	'Bell', 'S-Curve', 'Trapezoid', 'Stairs', 'Sine²', 'FM Sine', 'Sinc',
 	'Chirp', 'Wave Pkt', 'Smooth Sq', 'Sharkfin', 'Spike', 'Noise', 'Cubed',
 	'Two Bumps', 'Folded', 'Asym Tri', 'Pinch', 'PD Sine', 'Organ',
-	'Sync Saw', 'Bit Crush', 'Ring Sine',
+	'Sync Saw', 'Bit Crush', 'Ring Sine', 'Teeth',
 ] as const;
+
+// ---------------------------------------------------------------------------
+// Teeth source (type 30, wire v4) — the per-peak bank for spiky waves
+// (REPORT §24/§25). A fixed bank of N narrow circular-Gaussian peaks:
+// v = Σ_j amp_j · exp(−0.5·(d/σ_j)²), d = circular point distance to the
+// peak position. amp = 0 ⇒ the peak is OFF (tooth appearance/disappearance
+// stays continuous across the morph — no slot pop).
+// ---------------------------------------------------------------------------
+
+/** Number of peak slots (fixed — the wire block is 8 peaks × 3 params). */
+export const TEETH_PEAKS = 8;
+
+/** The width grid (σ in render-grid points). v4 FORMAT CONSTANT — mirrored
+ *  1:1 in the C++ catalog (kTeethSigGrid) and the Rust fitter (types.rs). */
+export const TEETH_SIG_GRID = [0.3, 0.5, 0.75, 1.0, 1.5, 2.2, 3.5, 5.6, 9.0] as const;
+
+/** The catalog default width index (σ = 1.0) — the default-omission anchor. */
+export const TEETH_SIG_DEFAULT = 3;
+
+/** One peak of a Teeth source. */
+export interface TeethPeak {
+	/** Position, phase 0..1 (wire: q8 grid). */
+	pos: number;
+	/** Width σ (a TEETH_SIG_GRID value; wire: 3-bit grid index). */
+	width: number;
+	/** Amplitude −1..1 (wire: q12 grid; 0 = peak off). */
+	amp: number;
+}
+
+/** Quantization rule (mirrors C++ wte_teeth_width_idx / Rust teeth_width_idx):
+ *  the index of the FIRST grid value >= width (exact grid values map to
+ *  themselves; midpoints round up; below the grid → 0, above → last). */
+export function teethWidthIdx(width: number): number {
+	for (let i = 0; i < TEETH_SIG_GRID.length; i++) if (width <= TEETH_SIG_GRID[i]) return i;
+	return TEETH_SIG_GRID.length - 1;
+}
+
+/** One default (OFF) peak: pos 0, width grid[TEETH_SIG_DEFAULT], amp 0. */
+export function defaultTeethPeak(): TeethPeak {
+	return { pos: 0, width: TEETH_SIG_GRID[TEETH_SIG_DEFAULT], amp: 0 };
+}
+
+/** The default Teeth bank: 8 OFF peaks. */
+export function defaultTeeth(): TeethPeak[] {
+	return Array.from({ length: TEETH_PEAKS }, defaultTeethPeak);
+}
 
 /**
  * One source within a wave. Stage 2: the config holds only LIVE voices
@@ -96,6 +143,10 @@ export interface SourceConfig {
 	gain: number;
 	/** Vertical DC offset (adds to the wave before the combine step). */
 	bias: number;
+	/** The peak bank — ONLY present on `type === 'Teeth'` sources (wire v4,
+	 *  REPORT §25): 8 fixed slots, amp 0 = peak off. Absent/undefined on
+	 *  every classic shape (the wire carries no extra bits for them). */
+	teeth?: TeethPeak[];
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +489,7 @@ export function newSource(type: SourceType = 'Sine', enabled = true): SourceConf
 		string,
 		number
 	>;
-	return {
+	const cfg: SourceConfig = {
 		enabled,
 		type,
 		harmonic: spec.harmonic,
@@ -446,4 +497,6 @@ export function newSource(type: SourceType = 'Sine', enabled = true): SourceConf
 		gain: spec.gain,
 		bias: spec.bias,
 	};
+	if (type === 'Teeth') cfg.teeth = defaultTeeth();
+	return cfg;
 }

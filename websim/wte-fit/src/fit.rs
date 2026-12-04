@@ -331,13 +331,18 @@ impl Budget {
     /// evals on frame 04 at 12000 vs 10 099 at 500, with the 500/1000
     /// outputs 64/64 BIT-IDENTICAL to the 12000 corpus baseline). 1000 =
     /// main_budget 500 (the .max(500) floor) + a minimal live restart
-    /// budget (~83 evals/seed); WTEFIT_CMA_EVALS=500 skips the restarts
-    /// outright (also 64/64 bit-identical, ~0.3 s less on heavy frames).
+    /// budget (~83 evals/seed). **500** (REPORT §26, re-confirmed on the
+    /// wire-v4 corpus 64/64 bit-identical): the restarts never changed the
+    /// corpus winner in three generations of the corpus (pre-§23, post-§23,
+    /// post-Phase-B Teeth) — the main CMA + plateau stop reaches the same
+    /// basin — so the default now skips them outright (main = 500 via the
+    /// .max floor, restart budget = 0 → the `per > 50` gate skips the fan);
+    /// WTEFIT_CMA_EVALS=1000 restores the live restarts for tuning.
     pub fn cmaes_evals(self) -> usize {
         std::env::var("WTEFIT_CMA_EVALS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(1000)
+            .unwrap_or(500)
     }
     /// Fraction of the CMA-ES budget the MAIN run gets (the rest: restarts).
     pub fn cmaes_main_frac(self) -> f64 {
@@ -445,6 +450,30 @@ pub struct DescriptorJson {
     pub tip_w50: Vec<usize>,
 }
 
+/// Phase-A teeth probe result (REPORT §24) — the per-peak primitive's
+/// measured headroom for one frame. Additive contract field: old .fit.json
+/// files lack it → Default (zeros + no peaks).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct TeethPeakJson {
+    /// Peak position, render-grid index (0..255) on the q8 phase grid.
+    pub pos: usize,
+    /// Peak width σ (points), on TEETH_SIG_GRID.
+    pub sigma: f64,
+    /// Peak amplitude, q12-snapped to [−1,1].
+    pub amp: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct TeethProbeJson {
+    /// Upper bound: free per-peak Gaussians + the full linear span (rms).
+    pub ideal: f64,
+    /// Device-realistic: the shipped fit + the top-16 quantized peaks (rms).
+    pub real: f64,
+    /// The device-realistic peak bank (deepest first).
+    #[serde(default)]
+    pub peaks: Vec<TeethPeakJson>,
+}
+
 /// The fixed JSON contract (the UI agent consumes this shape).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FitOutput {
@@ -464,6 +493,10 @@ pub struct FitOutput {
     /// (old .fit.json files lack it → Default).
     #[serde(default)]
     pub descriptor: DescriptorJson,
+    /// Phase-A teeth probe (REPORT §24) — additive contract field; empty
+    /// unless WTEFIT_TEETH=1 (diagnostic, never affects the fit).
+    #[serde(default)]
+    pub teeth: TeethProbeJson,
     pub config: WaveConfig,
     pub metrics: MetricsJson,
     pub budget: String,
@@ -757,6 +790,388 @@ fn target_descriptor(target: &[f64]) -> TargetDescriptor {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Teeth probe (phase A — fitter-only diagnostic for the per-peak primitive)
+// ---------------------------------------------------------------------------
+// Answers the wire-v4 "Teeth source" decision with per-frame numbers:
+//  * `ideal` — the UPPER BOUND: a per-peak Gaussian bank with FREE
+//    (position, width, amplitude) + the full 48-dim linear span
+//    (DC + cos 1..16 + sin 1..31), LSQ + coordinate refinement. The same
+//    model as the Python probe that showed 2–12× headroom on the spiky
+//    class of the Roikat corpus (2026-12-04 global review).
+//  * `real`  — the DEVICE-REALISTIC number: the SHIPPED fit row + a top-16
+//    peak bank under the device quantizations the wire would carry
+//    (position on the q8 phase grid, width on TEETH_SIG_GRID, amplitude
+//    q12 [−1,1]); the fitter optimizes position/width ON those grids
+//    (coordinate ascent) and the amplitudes come from the LSQ. This is
+//    what a wire-v4 "Teeth" source would add on top of the current
+//    mechanism.
+// WTEFIT_TEETH=1 → the probe lands in FitOutput.teeth (additive field).
+// Diagnostic only: it never touches the fit result or its metrics.
+
+/// Fine width search grid for the `ideal` (free) model.
+const TEETH_SIG_FINE: [f64; 10] = [0.3, 0.5, 0.75, 1.0, 1.5, 2.2, 3.5, 5.6, 9.0, 12.0];
+
+/// One Gaussian peak column on the render grid (t = i/(N−1)):
+/// exp(−0.5·(d/σ)²) with d = the circular point distance.
+fn teeth_col(n: usize, pos: usize, sig: f64) -> Vec<f64> {
+    (0..n)
+        .map(|i| {
+            let d = (i as i32 - pos as i32).rem_euclid(n as i32) as usize;
+            let d = d.min(n - d) as f64;
+            let u = d / sig;
+            (-0.5 * u * u).exp()
+        })
+        .collect()
+}
+
+/// LSQ of `cols` against `target` (columns need not be orthogonal) → the
+/// coefficients and the fit rms.
+fn teeth_bank(cols: &[Vec<f64>], target: &[f64]) -> (Vec<f64>, f64) {
+    let c = lsq_columns(cols, target);
+    let n = target.len();
+    let mut se = 0.0f64;
+    for i in 0..n {
+        let mut v = 0.0f64;
+        for (j, col) in cols.iter().enumerate() {
+            v += c[j] * col[i];
+        }
+        let d = target[i] - v;
+        se += d * d;
+    }
+    (c, (se / n as f64).sqrt())
+}
+
+/// Coordinate refinement of ONE peak (index `i` in the peak columns
+/// `offset..`): position ±{1,2,3} and width over `sigs`, the full bank
+/// re-solved at every candidate (the LSQ re-balances the joint amplitudes).
+fn teeth_refine_peak(
+    cols: &mut Vec<Vec<f64>>,
+    offset: usize,
+    pos: &mut usize,
+    sig: &mut f64,
+    sigs: &[f64],
+    target: &[f64],
+    cur: &mut f64,
+) -> f64 {
+    let n = target.len();
+    for dp in [-3i32, -2, -1, 1, 2, 3] {
+        let p2 = (*pos as i32 + dp).rem_euclid(n as i32) as usize;
+        if p2 == *pos {
+            continue;
+        }
+        let mut cand = cols.clone();
+        cand[offset + 0] = teeth_col(n, p2, *sig);
+        let (_, r) = teeth_bank(&cand, target);
+        if r < *cur - 1e-12 {
+            *cur = r;
+            *cols = cand;
+            *pos = p2;
+        }
+    }
+    for &s2 in sigs {
+        if (s2 - *sig).abs() < 1e-9 {
+            continue;
+        }
+        let mut cand = cols.clone();
+        cand[offset + 0] = teeth_col(n, *pos, s2);
+        let (_, r) = teeth_bank(&cand, target);
+        if r < *cur - 1e-12 {
+            *cur = r;
+            *cols = cand;
+            *sig = s2;
+        }
+    }
+    *cur
+}
+
+/// The phase-A probe: `(ideal_rms, real_rms, real peaks (pos, σ, amp))`.
+/// `fit_row` = the shipped fit's rendered natural-space row (the base the
+/// device-realistic peaks would be added to on a Teeth-equipped device).
+pub fn teeth_probe(target: &[f64], fit_row: &[f64]) -> (f64, f64, Vec<(usize, f64, f64)>) {
+    let n = target.len();
+    let tips = target_tips(target);
+    if tips.is_empty() {
+        let r = rms_err(target, fit_row);
+        return (r, r, vec![]);
+    }
+
+    // ---- ideal: 48-dim span + FREE peaks (the upper bound) ----
+    let mut span: Vec<Vec<f64>> = vec![vec![1.0f64; n]];
+    for k in 1..=16usize {
+        span.push((0..n).map(|i| (TAU * (k as f64) * FitCtx::t(i)).cos()).collect());
+    }
+    for k in 1..=31usize {
+        span.push((0..n).map(|i| (TAU * (k as f64) * FitCtx::t(i)).sin()).collect());
+    }
+    let m = tips.len();
+    let mut pos: Vec<usize> = tips.iter().map(|t| t.idx).collect();
+    let mut sig: Vec<f64> = tips
+        .iter()
+        .map(|t| (t.w50.max(1) as f64) / 1.177) // w50 = half-width@half-depth = 1.177σ
+        .collect();
+    let mut all: Vec<Vec<f64>> = {
+        let pc = pos
+            .iter()
+            .zip(sig.iter())
+            .map(|(&p, &s)| teeth_col(n, p, s))
+            .collect::<Vec<_>>();
+        let mut a = span.clone();
+        a.extend(pc);
+        a
+    };
+    let mut ideal = teeth_bank(&all, target).1;
+    for _ in 0..3 {
+        let mut improved = false;
+        for i in 0..m {
+            let before = ideal;
+            ideal = teeth_refine_peak(&mut all, span.len() + i, &mut pos[i], &mut sig[i], &TEETH_SIG_FINE, target, &mut ideal);
+            if ideal < before - 1e-12 {
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    // ---- real: shipped fit + top-N peaks on the DEVICE grids ----
+    // N defaults to 16 (the POC's upper-ish estimate); the wire-v4 Teeth
+    // source carries 8 — WTEFIT_TEETH_N=8 gives the honest Phase-B number.
+    let n_peaks = env_us("WTEFIT_TEETH_N", 16).min(32);
+    let res: Vec<f64> = (0..n).map(|i| target[i] - fit_row[i]).collect();
+    let m_r = tips.len().min(n_peaks);
+    let mut rpos: Vec<usize> = Vec::new();
+    let mut rsig: Vec<f64> = Vec::new();
+    for t in tips.iter().take(m_r) {
+        // position → q8 phase grid (the wire's position quantization) → back
+        let ph = t.idx as f64 / (n - 1) as f64;
+        rpos.push((dq8_phase(q8_phase(ph)) * (n - 1) as f64).round() as usize);
+        let s0 = (t.w50.max(1) as f64) / 1.177;
+        rsig.push(TEETH_SIG_GRID
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - s0).abs().partial_cmp(&(b - s0).abs()).unwrap())
+            .unwrap());
+    }
+    let mut rcols: Vec<Vec<f64>> = rpos
+        .iter()
+        .zip(rsig.iter())
+        .map(|(&p, &s)| teeth_col(n, p, s))
+        .collect();
+    let mut r_rms = teeth_bank(&rcols, &res).1;
+    for _ in 0..3 {
+        let mut improved = false;
+        for i in 0..m_r {
+            let before = r_rms;
+            r_rms = teeth_refine_peak(&mut rcols, i, &mut rpos[i], &mut rsig[i], &TEETH_SIG_GRID, &res, &mut r_rms);
+            if r_rms < before - 1e-12 {
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    // Final: amplitudes from the LSQ, snapped to q12, rms against the target.
+    let (amp, _) = teeth_bank(&rcols, &res);
+    let mut peaks = Vec::new();
+    let mut se = 0.0f64;
+    for i in 0..n {
+        let mut v = fit_row[i];
+        for (j, col) in rcols.iter().enumerate() {
+            v += dq12_param(q12_param(amp[j], -1.0, 1.0), -1.0, 1.0) * col[i];
+        }
+        let d = target[i] - v;
+        se += d * d;
+    }
+    let real_rms = (se / n as f64).sqrt();
+    for i in 0..m_r {
+        peaks.push((
+            rpos[i],
+            rsig[i],
+            dq12_param(q12_param(amp[i], -1.0, 1.0), -1.0, 1.0),
+        ));
+    }
+    (ideal, real_rms, peaks)
+}
+
+/// Phase B (wire v4, REPORT §25): a real Teeth source rival. Gated on the
+/// spiky class flag (desc.spiky, §23); `WTEFIT_TEETHRIVAL=0` is the off
+/// switch, `=1` forces it even on smooth frames.
+///
+/// Builds the candidate = the main sources + ONE Teeth source whose 8 peaks
+/// are fitted to the residual (target − main render): positions from the
+/// top-8 target tips (q8 grid), widths from w50/1.177 snapped to the sig
+/// grid, amplitudes from the joint LSQ (re-balanced by the coordinate
+/// refinement) snapped to q12. If the main already uses all 8 source slots,
+/// the weakest source (smallest |gain|) is replaced. Best-of on TRUE rms
+/// against the main — can never regress (a losing candidate is discarded).
+fn teeth_rival(
+    main_cfg: &RenderCfg,
+    target: &[f64; EDITOR_POINTS],
+    seed: u64,
+    timing: &mut FitTiming,
+    spiky: bool,
+) -> RenderCfg {
+    let knob_opt = std::env::var("WTEFIT_TEETHRIVAL").ok();
+    let knob = knob_opt.as_deref().unwrap_or("");
+    if knob == "0" || (!spiky && knob != "1") {
+        return main_cfg.clone();
+    }
+    let n = EDITOR_POINTS;
+    let mut main_row = vec![0.0f64; n];
+    render(main_cfg, n, 0, &mut main_row);
+    let main_rms = rms_err(target, &main_row);
+
+    timing.begin();
+    // The residual the teeth must cover (the main fit's job is the low band;
+    // the teeth take the high-band spiky part the sources can't reach).
+    let res: Vec<f64> = (0..n).map(|i| target[i] - main_row[i]).collect();
+    let tips = target_tips(target);
+    let m = tips.len().min(TEETH_PEAKS);
+    if m == 0 {
+        timing.end("teeth_rival");
+        return main_cfg.clone();
+    }
+    // Init: top-m tips -> q8 position, w50/1.177 -> nearest sig grid value.
+    let mut pos: Vec<usize> = Vec::new();
+    let mut sig: Vec<f64> = Vec::new();
+    for t in tips.iter().take(m) {
+        let ph = t.idx as f64 / (n - 1) as f64;
+        pos.push((dq8_phase(q8_phase(ph)) * (n - 1) as f64).round() as usize);
+        let s0 = (t.w50.max(1) as f64) / 1.177;
+        sig.push(
+            TEETH_SIG_GRID
+                .iter()
+                .copied()
+                .min_by(|a, b| (a - s0).abs().partial_cmp(&(b - s0).abs()).unwrap())
+                .unwrap(),
+        );
+    }
+    let mut cols: Vec<Vec<f64>> = pos
+        .iter()
+        .zip(sig.iter())
+        .map(|(&p, &s)| teeth_col(n, p, s))
+        .collect();
+    let mut rms = teeth_bank(&cols, &res).1;
+    for _ in 0..3 {
+        let mut improved = false;
+        for i in 0..m {
+            let before = rms;
+            rms = teeth_refine_peak(&mut cols, i, &mut pos[i], &mut sig[i], &TEETH_SIG_GRID, &res, &mut rms);
+            if rms < before - 1e-12 {
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    let (amp, _) = teeth_bank(&cols, &res);
+    // The wire-v4 teeth bank: 8 peaks × (pos q8, width sig grid, amp q12).
+    let mut teeth = [0.0f64; 24];
+    for j in 0..TEETH_PEAKS {
+        if j < m {
+            teeth[j * 3] = dq8_phase(q8_phase(pos[j] as f64 / (n - 1) as f64));
+            teeth[j * 3 + 1] = sig[j];
+            teeth[j * 3 + 2] = dq12_param(q12_param(amp[j], -1.0, 1.0), -1.0, 1.0);
+        } else {
+            teeth[j * 3 + 1] = TEETH_SIG_GRID[TEETH_SIG_DEFAULT];
+        }
+    }
+    let teeth_src = RSource {
+        enabled: true,
+        type_idx: TEETH_TYPE_IDX as u8,
+        h: 1.0,
+        p: 0.0,
+        g: 1.0,
+        b: 0.0,
+        warps: [ZERO_WARP; 8],
+        nwarps: 0,
+        teeth,
+    };
+    // Candidate: main sources + the Teeth voice (packed — the wire requires
+    // enabled sources in slots 0..k-1). If the main fills all 8 slots, the
+    // weakest source (smallest |gain|) is replaced.
+    let mut cand = main_cfg.clone();
+    let n_src = cand.src.iter().filter(|s| s.enabled).count();
+    if n_src < 8 {
+        for s in 0..8 {
+            if !cand.src[s].enabled {
+                cand.src[s] = teeth_src;
+                break;
+            }
+        }
+    } else {
+        let (mut worst, mut worst_g) = (0usize, f64::MAX);
+        for s in 0..8 {
+            let g = cand.src[s].g.abs();
+            if g < worst_g {
+                worst_g = g;
+                worst = s;
+            }
+        }
+        cand.src[worst] = teeth_src;
+    }
+    cand = cand.packed();
+    let mut cand_row = vec![0.0f64; n];
+    render(&cand, n, 0, &mut cand_row);
+    let cand_rms = rms_err(target, &cand_row);
+    stage_rms_probe("teeth_rival_init", &cand, target);
+
+    // The LSQ+refine candidate is a FROZEN-BASE estimate: the peaks are
+    // fitted to the residual of the frozen main, and on frames with an
+    // additive output-warp stack the bank's contribution is modulated by
+    // the warps (W(base+teeth) ≠ W(base) + teeth) + the clip — so the
+    // frozen-base optimum is not the joint optimum. CMA-ES over the
+    // candidate's FULL space (all sources + warps + the 24 peak fields)
+    // optimizes the true device path (the objective renders the snapped
+    // cfg through `render` = the device model). Best-of plain rms below —
+    // can never regress. WTEFIT_TEETHRIVAL_EVALS (default 250 — REPORT §26:
+    // the plateau stop ends the rival's CMA in <250 evals on the whole
+    // wire-v4 corpus (64/64 bit-identical at 250); 500 restores the old
+    // cap for tuning).
+    let mut best = (cand, cand_rms);
+    let evals = env_us("WTEFIT_TEETHRIVAL_EVALS", 250);
+    if evals > 50 && cand_rms < main_rms {
+        let space = VarSpace::build(&best.0);
+        let best_u = norm_cfg(&space, &best.0);
+        let cma_evals = std::sync::atomic::AtomicUsize::new(0);
+        let workers = fit_threads();
+        timing.begin();
+        let mut objective = |u: &[f64]| {
+            cma_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let c = space.apply(&best.0, u).snapped();
+            with_fit_row(|row| {
+                render(&c, n, 0, row);
+                rms_err(target, row)
+            })
+        };
+        let mut cma = Cmaes::new(best_u.clone(), 0.15, seed + 909);
+        let (u, f) = if workers > 1 {
+            cma.run_sync(&objective, evals, Plateau::production(), workers)
+        } else {
+            cma.run(&mut objective, evals, Plateau::production())
+        };
+        timing.end("teeth_rival_cma");
+        eprintln!(
+            "[teeth-rival] cma evals={} init={:.5} -> {:.5}",
+            cma_evals.load(std::sync::atomic::Ordering::Relaxed),
+            cand_rms,
+            f
+        );
+        if f < best.1 {
+            best = (space.apply(&best.0, &u).snapped(), f);
+        }
+    }
+
+    if best.1 < main_rms - 1e-9 {
+        return best.0;
+    }
+    main_cfg.clone()
+}
+
 fn corner_polish(
     cfg: &RenderCfg,
     m: Metrics,
@@ -881,6 +1296,25 @@ fn corner_polish(
                 let pm = &meta.params[param];
                 (pm.hi - pm.lo) / 4095.0
             }
+            // Wire v4 peak fields: pos = one q8 phase step, amp = one q12
+            // step, width = one ADJACENT σ-grid step from the current value
+            // (the grid is non-uniform; `snapped()` re-snaps the probe to
+            // the first grid value ≥ the landing point, so a multi-step
+            // probe may skip — the walk is heuristic, REPORT §25).
+            Var::Teeth { slot, j } => match j % 3 {
+                0 => 1.0 / 255.0,
+                2 => 2.0 / 4095.0,
+                _ => {
+                    let cur = cfg.src[slot].teeth[j];
+                    let gi = teeth_width_idx(cur);
+                    let nxt = if gi + 1 < TEETH_SIG_GRID.len() {
+                        TEETH_SIG_GRID[gi + 1]
+                    } else {
+                        TEETH_SIG_GRID[TEETH_SIG_GRID.len() - 2]
+                    };
+                    (nxt - cur) / (TEETH_SIG_GRID[8] - TEETH_SIG_GRID[0])
+                }
+            },
         }
     };
     let sweep_n = std::env::var("WTEFIT_CORNER_SWEEPS")
@@ -891,6 +1325,24 @@ fn corner_polish(
     let mut best_jw = jw0;
     let mut best_cfg = cfg.clone();
     let mut probes = 0usize;
+    // Wire v4 (speed, REPORT §25.9): for each Teeth source, the VarSpace
+    // index of each peak's AMP var (peak-major order: pos, width, amp).
+    // The pos/width probes of a peak whose amp is currently SNAPPED to
+    // exactly 0.0 render the IDENTICAL row (amp·exp = 0.0, the
+    // default-omission fast path) -> they can never improve J_w -> skip
+    // the 8 renders. Provably bit-identical: the legacy loop evaluates
+    // those probes, gets the same jj, and keeps the incumbent (strict `<`).
+    // The AMP var itself is never skipped (±1 q12 step around 0 = peak
+    // ignition). The off-state is read from the CURRENT u — a previous
+    // sweep may have moved the amp.
+    let mut peak_amp: [[Option<usize>; TEETH_PEAKS]; 8] = [[None; TEETH_PEAKS]; 8];
+    for (i, v) in space.vars.iter().enumerate() {
+        if let Var::Teeth { slot, j } = v {
+            if j % 3 == 2 {
+                peak_amp[*slot][*j / 3] = Some(i);
+            }
+        }
+    }
     // §22: the 8 probe slots per param (m = 1,2,4,8 × sgn = +,−, legacy
     // order) are pure functions of (cfg, space, u, i, slot) — evaluate them
     // in parallel over the free pool (the corner stage runs LAST, all other
@@ -919,7 +1371,21 @@ fn corner_polish(
                     !(nv < 0.0 || nv > 1.0)
                 })
                 .count();
-            let slots: Vec<Option<(f64, f64)>> =
+            // Inert-off check (see peak_amp above): current SNAPPED amp of
+            // this peak. `None` (impossible for a teeth source in the
+            // space) -> NOT inert (legacy behavior).
+            let mut inert = false;
+            if let Var::Teeth { slot, j } = &space.vars[i] {
+                if j % 3 != 2 {
+                    if let Some(ai) = peak_amp[*slot][*j / 3] {
+                        let raw = space.lo[ai] + u[ai] * (space.hi[ai] - space.lo[ai]);
+                        inert = q12_param(raw, -1.0, 1.0) == q12_param(0.0, -1.0, 1.0);
+                    }
+                }
+            }
+            let slots: Vec<Option<(f64, f64)>> = if inert {
+                vec![None; 8]
+            } else {
                 par_collect(8, nproc(), |k| {
                     let (mm, sgn) = OFFS[k];
                     let du = sgn * mm * stn;
@@ -939,7 +1405,8 @@ fn corner_polish(
                         let jj = jw(row);
                         (jj < best_jw - 1e-9).then_some((jj, du))
                     })
-                });
+                })
+            };
             let mut best_mv: Option<(f64, f64)> = None; // (jw, du)
             for slot in slots {
                 if let Some((jj, du)) = slot {
@@ -1190,6 +1657,32 @@ pub fn fit_bytes_timed(
         );
     }
 
+    // Phase-A teeth probe (REPORT §24): WTEFIT_TEETH=1. Diagnostics only —
+    // the per-peak primitive's measured headroom for this frame.
+    let teeth = if std::env::var("WTEFIT_TEETH").ok().as_deref() == Some("1") {
+        let row = with_fit_row(|row| {
+            render(&cfg, EDITOR_POINTS, 0, row);
+            row.to_vec()
+        });
+        let (ideal, real, peaks) = teeth_probe(&target, &row);
+        let rms = m.rms_err;
+        eprintln!("[teeth] ideal={ideal:.5} real={real:.5} (fit {rms:.5}) peaks={}", peaks.len());
+        TeethProbeJson {
+            ideal,
+            real,
+            peaks: peaks
+                .into_iter()
+                .map(|(p, s, a)| TeethPeakJson {
+                    pos: p,
+                    sigma: s,
+                    amp: a,
+                })
+                .collect(),
+        }
+    } else {
+        TeethProbeJson::default()
+    };
+
     let name = source_name
         .map(|s| {
             let stem = s.strip_suffix(".wav").unwrap_or(s);
@@ -1213,6 +1706,7 @@ pub fn fit_bytes_timed(
             spiky: desc.spiky,
             tip_w50: desc.tips.iter().map(|t| t.w50).collect(),
         },
+        teeth,
         config: wave_config_from_render(&cfg, &name),
         metrics: MetricsJson {
             target_rms: m.target_rms,
@@ -1569,6 +2063,20 @@ pub fn wave_config_from_render(cfg: &RenderCfg, name: &str) -> WaveConfig {
     let sources: Vec<SourceConfig> = (0..k)
         .map(|s| {
             let r = &cfg.src[s];
+            // Teeth (type 30): flat [f64; 24] (peak·3 + field) -> peak list.
+            let teeth = if r.type_idx as usize == TEETH_TYPE_IDX {
+                Some(
+                    (0..TEETH_PEAKS)
+                        .map(|j| TeethPeak {
+                            pos: r.teeth[j * 3],
+                            width: r.teeth[j * 3 + 1],
+                            amp: r.teeth[j * 3 + 2],
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
             SourceConfig {
                 enabled: r.enabled,
                 type_name: SOURCE_TYPES[r.type_idx as usize].to_string(),
@@ -1576,6 +2084,7 @@ pub fn wave_config_from_render(cfg: &RenderCfg, name: &str) -> WaveConfig {
                 phase: r.p,
                 gain: r.g,
                 bias: r.b,
+                teeth,
             }
         })
         .collect();
@@ -2289,6 +2798,7 @@ fn fit_one(
                 b: 0.0,
                 warps: [ZERO_WARP; 8],
                 nwarps: 0,
+                teeth: [0.0; 24],
             };
             let mut rrow = vec![0.0f64; EDITOR_POINTS];
             render(&c, EDITOR_POINTS, 0, &mut rrow);
@@ -2482,9 +2992,13 @@ fn fit_tail(
         cfg = cos_rival(&ctx, &cfg, target, budget, seed, timing);
         stage_rms_probe("cos_rival", &cfg, target);
 
-        // ---- Step 5d: tooth rival (REPORT §23.3) ---------------------------------
+        // ---- Step 5d: tooth rival (REPORT §23.3, classic shapes — off) ----------
         cfg = tooth_rival(&ctx, &cfg, target, budget, seed, timing);
         stage_rms_probe("tooth_rival", &cfg, target);
+
+        // ---- Step 5e: Teeth source rival (wire v4, REPORT §25, spiky-gated) ------
+        cfg = teeth_rival(&cfg, target, seed, timing, spiky);
+        stage_rms_probe("teeth_rival", &cfg, target);
 
         // ---- Step 6: prune redundant sources, then degenerate warps --------------
         // Sources first (their per-source stacks die with them), warps second,
@@ -2715,6 +3229,7 @@ fn source_from_cand(c: &SlotCand) -> RSource {
             p: [0.0; 16],
         }; 8],
         nwarps: 0,
+        teeth: [0.0; 24],
     }
 }
 
@@ -2859,6 +3374,18 @@ fn dft_rival_init(target: &[f64; EDITOR_POINTS], k_sources: usize) -> RenderCfg 
     let a_of = |j: usize| coef[1 + j];
     let b_of = |kk: usize| coef[1 + cos_h.len() + (kk - 1)];
     let mut cfg = RenderCfg::empty();
+    // DC bias compensation: the bias grid has NO zero (127.5 offset), so
+    // every enabled source with bias 0.0 snaps to +ZERO_BIAS. With k enabled
+    // sources the quantized row carries (k-1)*ZERO_BIAS of spurious DC;
+    // pre-subtract it from the DC carrier so the snapped total DC ≈ dc.
+    // Without this the init lands sqrt(floor² + ((k-1)*0.0039)²) — e.g. 8
+    // sources: +0.027 DC, 6.0% instead of the 1.4% quantized floor on
+    // 6042_06 — and the probe gate (init must beat main) then kills the
+    // rival, so its exact-LSQ structure is never tried.
+    let zero_bias = dq8_bias(q8_bias(0.0)); // +0.003922 (rounds up from 0)
+    let n_active =
+        1 + cos_h.iter().enumerate().skip(1).filter(|&(j, _)| a_of(j).abs() >= 1e-3).count();
+    let dc_comp = clampf(dc - (n_active - 1) as f64 * zero_bias, -1.0, 1.0);
     // Source 0: the DC carrier (g=0 when cos_h is empty — the slot exists so
     // the bias has a home).
     let dc_src = RSource {
@@ -2871,9 +3398,10 @@ fn dft_rival_init(target: &[f64; EDITOR_POINTS], k_sources: usize) -> RenderCfg 
         } else {
             0.0
         },
-        b: dq8_bias(q8_bias(dc)),
+        b: dq8_bias(q8_bias(dc_comp)),
         warps: [ZERO_WARP; 8],
         nwarps: 0,
+        teeth: [0.0; 24],
     };
     cfg.src[0] = if !cos_h.is_empty() && a_of(0).abs() >= 1e-3 {
         // slot 0 carries the largest cosine too
@@ -2900,6 +3428,7 @@ fn dft_rival_init(target: &[f64; EDITOR_POINTS], k_sources: usize) -> RenderCfg 
             b: 0.0,
             warps: [ZERO_WARP; 8],
             nwarps: 0,
+            teeth: [0.0; 24],
         };
     }
     // Additive init: sine B_k at ALL harmonics (Shape k=1..8, Hi k=9..16,
@@ -3000,7 +3529,7 @@ fn narrow_features(target: &[f64; EDITOR_POINTS]) -> Vec<(usize, f64)> {
 fn dft_rival(
     main_cfg: &RenderCfg,
     target: &[f64; EDITOR_POINTS],
-    k_sources: usize,
+    _k_sources: usize, // kept for call-site symmetry; the init uses full capacity
     budget: Budget,
     seed: u64,
     timing: &mut FitTiming,
@@ -3018,11 +3547,27 @@ fn dft_rival(
         return main_cfg.clone();
     }
 
-    let dsk = dft_rival_init(target, k_sources);
-
+    // Greedy slot count: build the init for k = 0..=SOURCES_PER_WAVE cosine
+    // slots and keep the best QUANTIZED-rms one. Unconditional top-8 is
+    // wrong: cosines below the gain grid's half-step (0.0039) snap to the
+    // wrong side of their grid cell and ADD error instead of removing it
+    // (6042_35: 5th..8th cosines ~0.002–0.005 — the top-8 init regressed
+    // the frame vs the legacy 4-slot one; the corpus gate caught it).
+    // Top-8 still wins where the tail cosines are real (6042_06: 1.38% vs
+    // 1.97% at 4 slots).
+    let mut dsk: Option<RenderCfg> = None;
+    let mut probe = f64::INFINITY;
     let mut rrow = vec![0.0f64; EDITOR_POINTS];
-    render(&dsk, EDITOR_POINTS, 0, &mut rrow);
-    let probe = rms_err(target, &rrow);
+    for k in 0..=SOURCES_PER_WAVE {
+        let d = dft_rival_init(target, k);
+        render(&d, EDITOR_POINTS, 0, &mut rrow);
+        let r = rms_err(target, &rrow);
+        if r < probe {
+            probe = r;
+            dsk = Some(d);
+        }
+    }
+    let dsk = dsk.unwrap();
 
     let mut mrow = vec![0.0f64; EDITOR_POINTS];
     render(main_cfg, EDITOR_POINTS, 0, &mut mrow);
@@ -4065,6 +4610,7 @@ fn add_warps(ctx: &FitCtx, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS], budge
 enum Var {
     Source { slot: usize, f: u8 }, // 0=h 1=p 2=g 3=b
     Warp { stack: usize, idx: usize, param: usize }, // stack 0 = output, 1..4 = source
+    Teeth { slot: usize, j: usize }, // wire v4: peak j%3 (0=pos 1=width 2=amp)
 }
 
 struct VarSpace {
@@ -4088,10 +4634,26 @@ impl VarSpace {
             if !r.enabled {
                 continue;
             }
-            push(&mut vars, &mut lo, &mut hi, Var::Source { slot: s, f: 0 }, 0.0, 16.0);
-            push(&mut vars, &mut lo, &mut hi, Var::Source { slot: s, f: 1 }, 0.0, 1.0);
+            // Wire v4: a Teeth source's row is the peak bank — h/p are
+            // render-inert (the render never reads them), keep the space
+            // lean (REPORT §25). g/b are live (scale/offset the bank).
+            let teeth = r.type_idx as usize == TEETH_TYPE_IDX;
+            if !teeth {
+                push(&mut vars, &mut lo, &mut hi, Var::Source { slot: s, f: 0 }, 0.0, 16.0);
+                push(&mut vars, &mut lo, &mut hi, Var::Source { slot: s, f: 1 }, 0.0, 1.0);
+            }
             push(&mut vars, &mut lo, &mut hi, Var::Source { slot: s, f: 2 }, 0.0, 2.0);
             push(&mut vars, &mut lo, &mut hi, Var::Source { slot: s, f: 3 }, -1.0, 1.0);
+            if teeth {
+                for j in 0..(TEETH_PEAKS * 3) {
+                    let (l, h) = match j % 3 {
+                        0 => (0.0, 1.0), // pos: q8 phase
+                        1 => (TEETH_SIG_GRID[0], TEETH_SIG_GRID[8]), // width: σ grid (the objective snaps to the grid)
+                        _ => (-1.0, 1.0), // amp: q12
+                    };
+                    push(&mut vars, &mut lo, &mut hi, Var::Teeth { slot: s, j }, l, h);
+                }
+            }
         }
         let warp_vars = |cfg: &RenderCfg, stack: usize, idx: usize, vars: &mut Vec<Var>, lo: &mut Vec<f64>, hi: &mut Vec<f64>| {
             let w = match stack {
@@ -4147,6 +4709,9 @@ impl VarSpace {
                     };
                     w.p[*param] = x;
                 }
+                Var::Teeth { slot, j } => {
+                    c.src[*slot].teeth[*j] = x;
+                }
             }
         }
         c
@@ -4173,10 +4738,20 @@ fn norm_cfg(space: &VarSpace, c: &RenderCfg) -> Vec<f64> {
         if !r.enabled {
             continue;
         }
-        put(&mut v, &mut idx, r.h);
-        put(&mut v, &mut idx, r.p);
+        // MUST mirror `VarSpace::build`'s order exactly (same h/p skip for
+        // Teeth sources, teeth values after g/b).
+        let teeth = r.type_idx as usize == TEETH_TYPE_IDX;
+        if !teeth {
+            put(&mut v, &mut idx, r.h);
+            put(&mut v, &mut idx, r.p);
+        }
         put(&mut v, &mut idx, r.g);
         put(&mut v, &mut idx, r.b);
+        if teeth {
+            for j in 0..(TEETH_PEAKS * 3) {
+                put(&mut v, &mut idx, r.teeth[j]);
+            }
+        }
     }
     let mut warp_vals = |w: &RWarp| {
         if !w.enabled {

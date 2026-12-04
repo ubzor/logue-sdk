@@ -9,6 +9,10 @@ export {
 	COMBINE_MODES,
 	WARP_META,
 	newSource,
+	TEETH_PEAKS,
+	TEETH_SIG_GRID,
+	TEETH_SIG_DEFAULT,
+	teethWidthIdx,
 } from '../../app/src/lib/editor/types';
 export type {
 	SourceType,

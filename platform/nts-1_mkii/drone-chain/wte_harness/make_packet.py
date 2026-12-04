@@ -38,7 +38,7 @@ Two modes:
      (render.ts makeWavetable) in sweep.py.
 
 Packet layout (osc_wte_wire.h):
-    [ magic 3 B 0x57 0x54 0x03 ][ version 1 B = 3 ][ flags 1 B bit0=deflate ]
+    [ magic 3 B 0x57 0x54 0x04 ][ version 1 B = 4 ][ flags 1 B bit0=deflate ]
     [ crc32 4 B LE of the COMPACT stream ][ raw_len 2 B LE ] [ raw-deflate(compact) ]
 
 Compact bitstream (MSB-first): per wave x16:
@@ -79,8 +79,28 @@ SOURCE_TYPES = [
     'Bell', 'S-Curve', 'Trapezoid', 'Stairs', 'Sine²', 'FM Sine', 'Sinc',
     'Chirp', 'Wave Pkt', 'Smooth Sq', 'Sharkfin', 'Spike', 'Noise', 'Cubed',
     'Two Bumps', 'Folded', 'Asym Tri', 'Pinch', 'PD Sine', 'Organ',
-    'Sync Saw', 'Bit Crush', 'Ring Sine',
+    'Sync Saw', 'Bit Crush', 'Ring Sine', 'Teeth',
 ]
+
+# ---------------------------------------------------------------------------
+# Teeth source (type 30, wire v4) — MIRROR of types.ts / osc_wte_doc.h.
+# A bank of N narrow circular-Gaussian peaks; per-peak (pos q8, width 3-bit
+# sig-grid index, amp q12 [-1,1]); amp 0 = peak off.
+# ---------------------------------------------------------------------------
+TEETH_PEAKS = 8
+TEETH_SIG_GRID = [0.3, 0.5, 0.75, 1.0, 1.5, 2.2, 3.5, 5.6, 9.0]
+TEETH_SIG_DEFAULT = 3  # sigma = 1.0
+TEETH_TYPE_IDX = SOURCE_TYPES.index('Teeth')
+
+
+def teeth_width_idx(sig: float) -> int:
+    """Index of the FIRST grid value >= sig (exact grid values map to
+    themselves; midpoints round up; below -> 0, above -> last). Mirrors
+    wte_teeth_width_idx (C++) / teethWidthIdx (TS) 1:1."""
+    for i in range(len(TEETH_SIG_GRID)):
+        if sig <= TEETH_SIG_GRID[i]:
+            return i
+    return len(TEETH_SIG_GRID) - 1
 
 WARP_TYPE_ORDER = [
     'Wavefold', 'Hard Sync', 'FM', 'Waveshape', 'Bitcrush', 'Exponent',
@@ -337,6 +357,48 @@ def encode_recipe(recipe: dict):
         qg = q8_gain(float(src.get('g', 1.0)))
         qb = q8_bias(float(src.get('b', 0.0)))
         w.put(qh, 8); w.put(qp, 8); w.put(qg, 8); w.put(qb, 8)
+        # v4: the Teeth param block (type 30 ONLY — classic shapes stay
+        # byte-identical to v3 here). Mirrors wte_wire_encode / wte_compress.ts.
+        t_idx = source_type_idx(src['type'])
+        dq_teeth = None
+        if t_idx == TEETH_TYPE_IDX:
+            peaks = src.get('teeth', []) or []
+            amp_def = q12_param(0.0, -1.0, 1.0)
+            mask = 0
+            for p in range(TEETH_PEAKS * 3):
+                pk = peaks[(p // 3)] if (p // 3) < len(peaks) else {'pos': 0.0, 'width': TEETH_SIG_GRID[TEETH_SIG_DEFAULT], 'amp': 0.0}
+                field = p % 3
+                if field == 0:
+                    q = q8_phase(float(pk.get('pos', 0.0)))
+                    qdef = 0
+                elif field == 1:
+                    q = teeth_width_idx(float(pk.get('width', TEETH_SIG_GRID[TEETH_SIG_DEFAULT])))
+                    qdef = TEETH_SIG_DEFAULT
+                else:
+                    q = q12_param(float(pk.get('amp', 0.0)), -1.0, 1.0)
+                    qdef = amp_def
+                if q != qdef:
+                    mask |= (1 << p)
+            w.put(mask, 24)
+            dq_teeth = []
+            for p in range(TEETH_PEAKS * 3):
+                pk = peaks[(p // 3)] if (p // 3) < len(peaks) else {'pos': 0.0, 'width': TEETH_SIG_GRID[TEETH_SIG_DEFAULT], 'amp': 0.0}
+                field = p % 3
+                if field == 0:
+                    q = q8_phase(float(pk.get('pos', 0.0)))
+                    if mask & (1 << p):
+                        w.put(q, 8)
+                    dq_teeth.append(q / 255.0)  # pos dequant
+                elif field == 1:
+                    q = teeth_width_idx(float(pk.get('width', TEETH_SIG_GRID[TEETH_SIG_DEFAULT])))
+                    if mask & (1 << p):
+                        w.put(q, 3)
+                    dq_teeth.append(TEETH_SIG_GRID[q & 7])  # width dequant
+                else:
+                    q = q12_param(float(pk.get('amp', 0.0)), -1.0, 1.0)
+                    if mask & (1 << p):
+                        w.put(q, 12)
+                    dq_teeth.append(-1.0 + (q / 4095.0) * 2.0)  # amp dequant
         warps = src.get('warps', []) or []
         pc = min(len(warps), 7)  # 3-bit field (the TS encoder warns+clamps)
         w.put(pc, 3)
@@ -373,7 +435,7 @@ def encode_recipe(recipe: dict):
                 'params': dwp,
             })
             write_warp(w, warp)
-        dq_sources.append({
+        dq_src = {
             'enabled': True,
             'type': src['type'],
             'harmonic': qh * (16.0 / 255.0),
@@ -381,7 +443,15 @@ def encode_recipe(recipe: dict):
             'gain': qg * (2.0 / 255.0),
             'bias': (qb - 127.5) * (2.0 / 255.0),
             'warps': dq_warps,
-        })
+        }
+        if dq_teeth is not None:
+            # flat [pos0,width0,amp0, pos1,width1,amp1, ...] -> peak dicts
+            dq_src['teeth'] = [
+                {'pos': dq_teeth[j * 3], 'width': dq_teeth[j * 3 + 1],
+                 'amp': dq_teeth[j * 3 + 2]}
+                for j in range(TEETH_PEAKS)
+            ]
+        dq_sources.append(dq_src)
 
     # JS renderWave reads perSourceWarp[s] (the warp LIST for slot s); the
     # wire encodes it per slot too, so dequant the same way.
@@ -459,7 +529,7 @@ def make_packet_from_recipe(recipe: dict):
         level=6, method=zlib.DEFLATED, wbits=-15  # raw deflate, like pako
     )
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x03, 3, 1])  # v3
+    hdr = bytes([0x57, 0x54, 0x04, 4, 1])  # v4
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp, compact, dq
 
@@ -495,7 +565,7 @@ def make_packet():
         level=6, method=zlib.DEFLATED, wbits=-15  # raw deflate, like pako
     )
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x03, 3, 1])  # v3
+    hdr = bytes([0x57, 0x54, 0x04, 4, 1])  # v4
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp, compact
 

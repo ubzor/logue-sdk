@@ -11,7 +11,7 @@
       no wave is active (active === null). -->
 <script>
 	import { editor } from '$lib/editor/store.svelte';
-	import { SOURCE_TYPES, SOURCE_PARAM_SPECS } from '$lib/editor/types';
+	import { SOURCE_TYPES, SOURCE_PARAM_SPECS, TEETH_SIG_GRID } from '$lib/editor/types';
 	import WarpStack from '$lib/components/WarpStack.svelte';
 	import CombineEdit from '$lib/components/CombineEdit.svelte';
 
@@ -96,7 +96,9 @@
 						{/each}
 					</select>
 
-					{#each SOURCE_PARAM_SPECS as spec (spec.key)}
+					<!-- Harmonic/Phase are render-inert for a Teeth source
+					     (its row is the peak bank) — hide them there. -->
+					{#each SOURCE_PARAM_SPECS.filter((sp) => src.type !== 'Teeth' || sp.key === 'gain' || sp.key === 'bias') as spec (spec.key)}
 						<div class="src-param">
 							<span class="src-param__lbl">{spec.label ?? spec.key}</span>
 							<input type="range"
@@ -109,6 +111,45 @@
 							</span>
 						</div>
 					{/each}
+
+					<!-- Wire v4 (REPORT §25): the Teeth peak bank — 8 slots
+					     × (position phase, width σ on the device grid,
+					     amplitude; amp 0 = peak OFF, dimmed row). -->
+					{#if src.type === 'Teeth'}
+						<div class="src-teeth">
+							<span class="text-[11px] uppercase tracking-wide opacity-60">Peaks</span>
+							{#each src.teeth ?? [] as pk, pIdx (pIdx)}
+								<div class="teeth-row" class:teeth-row--off={pk.amp === 0}>
+									<span class="teeth-row__lbl" title="Peak number">
+										{pIdx + 1}
+									</span>
+									<input type="range"
+										min={0} max={1} step={1 / 255}
+										class="range range-primary range-xs flex-1 min-w-0"
+										bind:value={pk.pos}
+										title="Position (phase 0..1, q8 on the wire)"
+										oninput={() => store.setTeethPeak(active, sIdx, pIdx, 'pos', pk.pos)} />
+									<select class="select select-primary select-xs teeth-row__sel"
+										value={pk.width}
+										title="Width σ (device grid)"
+										onchange={(e) => store.setTeethPeak(active, sIdx, pIdx, 'width', e.currentTarget.valueAsNumber)}>
+										{#each TEETH_SIG_GRID as g (g)}
+											<option value={g}>{g}</option>
+										{/each}
+									</select>
+									<input type="range"
+										min={-1} max={1} step={1 / 1000}
+										class="range range-primary range-xs flex-1 min-w-0"
+										bind:value={pk.amp}
+										title="Amplitude (−1..1, q12 on the wire; 0 = OFF)"
+										oninput={() => store.setTeethPeak(active, sIdx, pIdx, 'amp', pk.amp)} />
+									<span class="badge badge-soft badge-xs font-mono shrink-0 teeth-row__val">
+										{pk.amp === 0 ? 'off' : pk.amp.toFixed(3)}
+									</span>
+								</div>
+							{/each}
+						</div>
+					{/if}
 
 					<!-- Per-source warp stack -->
 					<div class="src-warps">
@@ -176,6 +217,43 @@
 		margin-top: 0.25rem;
 		border-top: 1px dashed color-mix(in srgb, var(--color-border, #555) 40%, transparent);
 		padding-top: 0.375rem;
+	}
+
+	/* Wire v4 Teeth peak bank: 8 rows × (pos slider · σ select · amp
+	   slider · value badge). OFF peaks (amp = 0) are dimmed. */
+	.src-teeth {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		margin-top: 0.25rem;
+		border-top: 1px dashed color-mix(in srgb, var(--color-border, #555) 40%, transparent);
+		padding-top: 0.375rem;
+	}
+	.teeth-row {
+		display: flex;
+		align-items: center;
+		gap: 0.25rem;
+	}
+	.teeth-row--off {
+		opacity: 0.45;
+	}
+	.teeth-row__lbl {
+		width: 0.75rem;
+		flex-shrink: 0;
+		font-size: 10px;
+		font-family: monospace;
+		opacity: 0.7;
+		text-align: center;
+	}
+	.teeth-row__sel {
+		width: 3.1rem;
+		flex-shrink: 0;
+	}
+	.teeth-row__val {
+		min-width: 3rem;
+		font-size: 10px;
+		padding: 0 0.25rem;
+		text-align: right;
 	}
 
 	.source-edit--disabled {

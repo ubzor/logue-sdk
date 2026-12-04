@@ -150,6 +150,32 @@ pub fn shape(type_idx: u8, t: f64, h: f64, p: f64, frame: u32) -> f64 {
     }
 }
 
+/// The Teeth source (type 30, wire v4, REPORT §25): the per-peak bank — a
+/// sum of narrow circular-Gaussian peaks, independent of (t, h, p):
+///   v = Σ_j amp_j · exp(−0.5·(d/σ_j)²)
+/// with d the circular point distance from grid point `i` to the peak
+/// position `round(pos_j·(points−1))`. GOLDEN semantics mirror: JS render.ts
+/// (f64 Math.exp) and C++ (wte_exp_neg_pos). `teeth` is the flat [f64; 24]
+/// (peak·3 + field: 0=pos 0..1, 1=width σ, 2=amp -1..1).
+#[inline]
+pub fn teeth_value(teeth: &[f64; 24], i: usize, points: usize) -> f64 {
+    let n1 = points as f64 - 1.0;
+    let mut acc = 0.0f64;
+    for j in 0..TEETH_PEAKS {
+        let amp = teeth[j * 3 + 2];
+        if amp == 0.0 {
+            continue;
+        }
+        let pos = (teeth[j * 3] * n1).round() as isize;
+        let d = (i as isize - pos).abs();
+        // circular distance (wrap across the period boundary)
+        let dc = d.min((points as isize - d).abs());
+        let u = (dc as f64) / teeth[j * 3 + 1];
+        acc += amp * (-0.5 * u * u).exp();
+    }
+    acc
+}
+
 /// The 14 warps (mirror of WARP_FNS in render.ts, index == type id).
 /// `p` holds the warp's params positionally in WARP_META key order
 /// (enum params stored as their enum index).
@@ -249,6 +275,10 @@ pub struct RSource {
     pub b: f64,
     pub warps: [RWarp; 8],
     pub nwarps: u8,
+    /// Teeth-only (type 30): 8 peaks × 3 fields (peak·3 + field: 0=pos phase
+    /// 0..1, 1=width σ (a TEETH_SIG_GRID value), 2=amp -1..1). All zero for
+    /// the classic 30 shapes — the renderer never reads it for them.
+    pub teeth: [f64; 24],
 }
 
 /// Render-ready configuration (mirror of the WTEWaveDoc C++ struct: same
@@ -277,6 +307,7 @@ impl RenderCfg {
             b: 0.0,
             warps: [ZERO_WARP; 8],
             nwarps: 0,
+            teeth: [0.0; 24],
         };
         RenderCfg {
             src: [src; 8],
@@ -341,7 +372,27 @@ impl RenderCfg {
                 b: sc.bias,
                 warps: [ZERO_WARP; 8],
                 nwarps: 0,
+                teeth: [0.0; 24],
             };
+            // Teeth (type 30): load the peak bank (missing/short -> defaults:
+            // pos 0, width grid[TEETH_SIG_DEFAULT], amp 0 = off).
+            if t == TEETH_TYPE_IDX {
+                if let Some(peaks) = &sc.teeth {
+                    for j in 0..TEETH_PEAKS {
+                        if let Some(pk) = peaks.get(j) {
+                            r.teeth[j * 3] = pk.pos;
+                            r.teeth[j * 3 + 1] = pk.width;
+                            r.teeth[j * 3 + 2] = pk.amp;
+                        } else {
+                            r.teeth[j * 3 + 1] = TEETH_SIG_GRID[TEETH_SIG_DEFAULT];
+                        }
+                    }
+                } else {
+                    for j in 0..TEETH_PEAKS {
+                        r.teeth[j * 3 + 1] = TEETH_SIG_GRID[TEETH_SIG_DEFAULT];
+                    }
+                }
+            }
             if sc.enabled {
                 if let Some(list) = w.per_source_warp.get(s) {
                     if list.len() > 8 {
@@ -383,6 +434,34 @@ impl RenderCfg {
             r.p = snap_source_param(1, r.p);
             r.g = snap_source_param(2, r.g);
             r.b = snap_source_param(3, r.b);
+            // Teeth (type 30): pos -> q8 phase grid, width -> sig grid,
+            // amp -> q12 [-1,1] (wire v4 quantization, REPORT §25). The
+            // default-omission semantics apply: a param whose quantized value
+            // equals the catalog default's quantized value snaps to the EXACT
+            // default (amp 0.0 = peak OFF), not dequant(q) — mirroring the
+            // C++/TS wire (wte_teeth_is_default), so the fitter's quantized
+            // render matches the device (a 0-amp peak is truly silent).
+            if r.type_idx as usize == TEETH_TYPE_IDX {
+                for j in 0..TEETH_PEAKS {
+                    // pos: default 0.0 (q8 0)
+                    let qpos = q8_phase(r.teeth[j * 3]);
+                    r.teeth[j * 3] = if qpos == q8_phase(0.0) { 0.0 } else { dq8_phase(qpos) };
+                    // width: default grid[TEETH_SIG_DEFAULT]
+                    let widx = teeth_width_idx(r.teeth[j * 3 + 1]);
+                    r.teeth[j * 3 + 1] = if widx == TEETH_SIG_DEFAULT {
+                        TEETH_SIG_GRID[TEETH_SIG_DEFAULT]
+                    } else {
+                        TEETH_SIG_GRID[widx]
+                    };
+                    // amp: default 0.0 (peak off)
+                    let qamp = q12_param(r.teeth[j * 3 + 2], -1.0, 1.0);
+                    r.teeth[j * 3 + 2] = if qamp == q12_param(0.0, -1.0, 1.0) {
+                        0.0
+                    } else {
+                        dq12_param(qamp, -1.0, 1.0)
+                    };
+                }
+            }
         }
         let snap_warp = |w: &mut RWarp| {
             let meta = WARP_META[w.type_idx as usize];
@@ -632,7 +711,11 @@ pub fn render(cfg: &RenderCfg, points: usize, frame: u32, out: &mut [f64]) {
             if !src.enabled {
                 continue;
             }
-            let mut v = shape(src.type_idx, t, src.h, src.p, frame);
+            let mut v = if src.type_idx as usize == TEETH_TYPE_IDX {
+                teeth_value(&src.teeth, i, points)
+            } else {
+                shape(src.type_idx, t, src.h, src.p, frame)
+            };
             v = v * src.g + src.b;
             for wi in 0..src.nwarps as usize {
                 let w = &src.warps[wi];
@@ -711,7 +794,11 @@ pub fn render_pre_out(cfg: &RenderCfg, points: usize, frame: u32, skip_out: usiz
             if !src.enabled {
                 continue;
             }
-            let mut v = shape(src.type_idx, t, src.h, src.p, frame);
+            let mut v = if src.type_idx as usize == TEETH_TYPE_IDX {
+                teeth_value(&src.teeth, i, points)
+            } else {
+                shape(src.type_idx, t, src.h, src.p, frame)
+            };
             v = v * src.g + src.b;
             for wi in 0..src.nwarps as usize {
                 let w = &src.warps[wi];
@@ -777,7 +864,11 @@ pub fn source_rows(cfg: &RenderCfg, points: usize, frame: u32, rows: &mut Vec<Ve
         let mut row = vec![0.0f64; points];
         for i in 0..points {
             let t = i as f64 / den;
-            let mut v = shape(src.type_idx, t, src.h, src.p, frame);
+            let mut v = if src.type_idx as usize == TEETH_TYPE_IDX {
+                teeth_value(&src.teeth, i, points)
+            } else {
+                shape(src.type_idx, t, src.h, src.p, frame)
+            };
             v = v * src.g + src.b;
             for wi in 0..src.nwarps as usize {
                 let w = &src.warps[wi];

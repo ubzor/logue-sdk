@@ -52,8 +52,22 @@ SOURCE_TYPES = [
     "Bell", "S-Curve", "Trapezoid", "Stairs", "Sine²", "FM Sine", "Sinc",
     "Chirp", "Wave Pkt", "Smooth Sq", "Sharkfin", "Spike", "Noise", "Cubed",
     "Two Bumps", "Folded", "Asym Tri", "Pinch", "PD Sine", "Organ",
-    "Sync Saw", "Bit Crush", "Ring Sine",
+    "Sync Saw", "Bit Crush", "Ring Sine", "Teeth",
 ]
+# Teeth source (type 30, wire v4) — MIRROR of types.ts / osc_wte_doc.h.
+TEETH_PEAKS = 8
+TEETH_SIG_GRID = [0.3, 0.5, 0.75, 1.0, 1.5, 2.2, 3.5, 5.6, 9.0]
+TEETH_SIG_DEFAULT = 3  # sigma = 1.0
+TEETH_TYPE_IDX = SOURCE_TYPES.index("Teeth")
+
+
+def teeth_width_idx(sig: float) -> int:
+    """Index of the FIRST grid value >= sig (exact grid values map to
+    themselves; midpoints round up; below -> 0, above -> last)."""
+    for i in range(len(TEETH_SIG_GRID)):
+        if sig <= TEETH_SIG_GRID[i]:
+            return i
+    return len(TEETH_SIG_GRID) - 1
 WARP_TYPES = [
     "Wavefold", "Hard Sync", "FM", "Waveshape", "Bitcrush", "Exponent",
     "CZ Reso", "Bend", "PWM", "Asym", "Formant", "Spectral Tilt", "Ring Mod",
@@ -197,11 +211,39 @@ def build_packet(config):
             psr = config.get("perSourceWarp") or [[], [], [], []]
             for si in range(min(k, 8)):
                 s = srcs[si]
-                w.put(SOURCE_TYPES.index(s["type"]), 5)
+                t_idx = SOURCE_TYPES.index(s["type"])
+                w.put(t_idx, 5)
                 w.put(q8_harmonic(s["harmonic"]), 8)
                 w.put(q8_phase(s["phase"]), 8)
                 w.put(q8_gain(s["gain"]), 8)
                 w.put(q8_bias(s["bias"]), 8)
+                # v4: the Teeth param block (type 30 ONLY). 24-bit non-default
+                # mask over 24 params (p = peak·3 + field: 0=pos q8 8-bit,
+                # 1=width 3-bit sig-grid idx, 2=amp q12 [-1,1]), then the
+                # non-default values ascending. Mirrors wte_wire_encode 1:1.
+                if t_idx == TEETH_TYPE_IDX:
+                    peaks = s.get("teeth") or []
+                    amp_def = q12(0.0, -1.0, 1.0)
+                    mask = 0
+                    qs = []
+                    for p in range(TEETH_PEAKS * 3):
+                        pk = peaks[p // 3] if (p // 3) < len(peaks) else \
+                            {"pos": 0.0, "width": TEETH_SIG_GRID[TEETH_SIG_DEFAULT], "amp": 0.0}
+                        field = p % 3
+                        if field == 0:
+                            q, qdef = q8_phase(pk.get("pos", 0.0)), 0
+                        elif field == 1:
+                            q, qdef = teeth_width_idx(pk.get("width", TEETH_SIG_GRID[TEETH_SIG_DEFAULT])), TEETH_SIG_DEFAULT
+                        else:
+                            q, qdef = q12(pk.get("amp", 0.0), -1.0, 1.0), amp_def
+                        qs.append((q, field))
+                        if q != qdef:
+                            mask |= (1 << p)
+                    w.put(mask, 24)
+                    for p in range(TEETH_PEAKS * 3):
+                        if mask & (1 << p):
+                            q, field = qs[p]
+                            w.put(q, 8 if field == 0 else (3 if field == 1 else 12))
                 warps = psr[si][:8]
                 w.put(len(warps), 3)
                 for pw in warps:
@@ -220,7 +262,7 @@ def build_packet(config):
     crc = zlib.crc32(compact) & 0xFFFFFFFF
     body = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
     comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x03, 3, 1])  # v3 magic + version
+    hdr = bytes([0x57, 0x54, 0x04, 4, 1])  # v4 magic + version (Teeth source)
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
     return hdr + comp
 

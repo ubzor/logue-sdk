@@ -64,6 +64,11 @@ pub struct SourceConfig {
     pub gain: f64,
     /// Vertical DC offset (-1..1, added before the combine step).
     pub bias: f64,
+    /// The peak bank — ONLY present on `type == "Teeth"` sources (wire v4,
+    /// REPORT §25): 8 fixed slots, amp 0 = peak off. Absent on every classic
+    /// shape (the wire carries no extra bits for them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teeth: Option<Vec<TeethPeak>>,
 }
 
 /// The two boolean modifiers on the combined signal (mirrors `CombineModifiers`).
@@ -114,6 +119,7 @@ impl WaveConfig {
             phase: 0.0,
             gain: 1.0,
             bias: 0.0,
+            teeth: None,
         };
         WaveConfig {
             name: name.into(),
@@ -130,13 +136,50 @@ impl WaveConfig {
 // Catalogs (mirror types.ts — order == C++ type id, keep in sync)
 // ---------------------------------------------------------------------------
 
-/// The 30 usable source shapes (index == type id).
-pub const SOURCE_TYPES: [&str; 30] = [
+/// The 31 usable source shapes (index == type id; 30 = Teeth, wire v4).
+pub const SOURCE_TYPES: [&str; 31] = [
     "Sine", "Triangle", "Saw", "Square", "Pulse", "Half Sine", "Parabola", "Bell",
     "S-Curve", "Trapezoid", "Stairs", "Sine²", "FM Sine", "Sinc", "Chirp", "Wave Pkt",
     "Smooth Sq", "Sharkfin", "Spike", "Noise", "Cubed", "Two Bumps", "Folded",
     "Asym Tri", "Pinch", "PD Sine", "Organ", "Sync Saw", "Bit Crush", "Ring Sine",
+    "Teeth",
 ];
+
+// ---------------------------------------------------------------------------
+// Teeth source (type 30, wire v4) — MIRROR of types.ts / osc_wte_doc.h.
+// A bank of N narrow circular-Gaussian peaks; per-peak (pos q8, width 3-bit
+// sig-grid index, amp q12 [-1,1]); amp 0 = peak off.
+// ---------------------------------------------------------------------------
+pub const TEETH_TYPE_IDX: usize = 30;
+pub const TEETH_PEAKS: usize = 8;
+/// The width grid (σ in render-grid points). v4 FORMAT CONSTANT.
+pub const TEETH_SIG_GRID: [f64; 9] = [0.3, 0.5, 0.75, 1.0, 1.5, 2.2, 3.5, 5.6, 9.0];
+/// The catalog default width index (σ = 1.0) — the default-omission anchor.
+pub const TEETH_SIG_DEFAULT: usize = 3;
+
+/// Index of the FIRST grid value >= sig (exact grid values map to themselves;
+/// midpoints round up; below -> 0, above -> last). Mirrors wte_teeth_width_idx
+/// (C++) / teethWidthIdx (TS) 1:1.
+pub fn teeth_width_idx(sig: f64) -> usize {
+    for i in 0..TEETH_SIG_GRID.len() {
+        if sig <= TEETH_SIG_GRID[i] {
+            return i;
+        }
+    }
+    TEETH_SIG_GRID.len() - 1
+}
+
+/// One peak of a Teeth source (mirrors TS `TeethPeak`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TeethPeak {
+    /// Position, phase 0..1 (wire: q8 grid).
+    pub pos: f64,
+    /// Width σ (a TEETH_SIG_GRID value; wire: 3-bit grid index).
+    pub width: f64,
+    /// Amplitude -1..1 (wire: q12 grid; 0 = peak off).
+    pub amp: f64,
+}
 
 /// The 15 warp types (index == type id).
 pub const WARP_TYPES: [&str; 16] = [

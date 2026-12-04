@@ -24,11 +24,12 @@
  *
  *  PACKET LAYOUT
  *      [ magic 3 B ][ version 1 B ][ flags 1 B ][ crc32 4 B LE ][ raw_len 2 B LE ][ deflate(compact) N B ]
- *    magic   = 0x57 0x54 0x03 ('W','T',WTE_WIRE_VERSION)
- *    version = WTE_WIRE_VERSION (decoder rejects anything else; v3 = 8 source
- *              slots with an explicit 4-bit packed source count per wave —
- *              v2's per-slot enabled bit is gone; v2 = 16-bit warp param
- *              mask + WTE_MAX_WARP_PARAMS 16, see the version note)
+ *    magic   = 0x57 0x54 0x04 ('W','T',WTE_WIRE_VERSION)
+ *    version = WTE_WIRE_VERSION (decoder rejects anything else; v4 = the
+ *              Teeth source (type 30) with a 24-bit default-omitted param
+ *              block; v3 = 8 source slots with an explicit 4-bit packed
+ *              source count per wave — v2's per-slot enabled bit is gone;
+ *              v2 = 16-bit warp param mask + WTE_MAX_WARP_PARAMS 16)
  *    flags   = bit0: payload is raw-deflate (1). Reserved for a future
  *              "catalog of N docs" bit.
  *    crc32   = CRC-32 (IEEE) of the compact (post-inflate) stream. Checked
@@ -69,9 +70,16 @@ namespace wte_wire
 // v3 (2026-12-03): 8 source slots. The per-slot 1-bit enabled flag is
 // replaced by one 4-bit packed source count per wave (the enabled sources
 // must occupy slots 0..count-1; the decoder disables slots count..7).
-// v1/v2 packets are REJECTED by the decoder (the version byte is checked
+// v4 (2026-12-04): the Teeth source (type 30) — a per-peak bank for spiky
+// waves (REPORT §24/§25). After a source's standard 5-bit type + 4×q8
+// fields, a TYPE 30 source carries one extra block: a 24-bit non-default
+// mask over its 24 teeth params (peak·3 + field: 0=pos q8-phase 8 bits,
+// 1=width 3-bit kTeethSigGrid index, 2=amp q12 [-1,1]), then the non-
+// default values in ascending param order. Classic shapes (0..29) carry no
+// extra bits — their wire layout is byte-identical to v3 (only the version
+// bytes differ). v1/v2/v3 packets are REJECTED (the version byte is checked
 // twice).
-inline constexpr uint8_t WTE_WIRE_VERSION = 3U;
+inline constexpr uint8_t WTE_WIRE_VERSION = 4U;
 
 // flags byte: bit0 = payload is raw-deflate.
 inline constexpr uint8_t WTE_WIRE_FLAG_DEFLATE = 0x01U;
@@ -81,11 +89,13 @@ inline constexpr uint32_t WTE_WIRE_HDR_LEN = 11U;
 
 // Max size of the compact (uncompressed) stream. Realistic docs are ~1–3 KB;
 // this is the safety ceiling for the fixed decode buffer. The absolute
-// theoretical worst (16 waves, each 4 sources + 16 warps, all 16 params
-// non-default) is ~18 KB and would overflow a smaller buffer — but the
-// editor UI cannot produce that (per-source stack cap is 8, and no user
-// fills all 16 waves to capacity). Sized for the v2 16-bit mask. If it ever
-// must grow, raise this (it only sizes a decode buffer).
+// theoretical worst (16 waves, each 8 sources + full warp stacks, all
+// params non-default, every source a Teeth bank) is ~33 KB and would
+// overflow this buffer — but the editor UI cannot produce that (per-source
+// stack cap, and no user fills all 16 waves to capacity), and a SINGLE
+// full-capacity wave (the fitter's worst case: 8 sources incl. a Teeth bank
+// + 3 additive warps) is ~16 KB, which fits. If it ever must grow, raise
+// this (it only sizes a decode buffer).
 inline constexpr uint32_t WTE_WIRE_COMPACT_MAX = 20480U;
 
 // Max compressed payload accepted. A valid compressed doc is always smaller
@@ -279,6 +289,42 @@ inline bool wte_param_is_default(uint8_t type, uint8_t key, float v)
   return q12_param_quant(v, lo, hi) == q12_param_quant(m.params[key].def, lo, hi);
 }
 
+// ---- Teeth param quantization (v4) ------------------------------------------
+// Param index p (0..23) = peak (p/3, 0..7) · field (p%3): 0 = position
+// (phase 0..1, q8 grid, default 0.0), 1 = width (kTeethSigGrid index, 3
+// bits, default WTE_TEETH_SIG_DEFAULT), 2 = amplitude (q12 [-1,1], default
+// 0.0 — a 0-amplitude peak is OFF). Mirrored 1:1 in wte_compress.ts
+// (teethParamBits/teethQuant/teethDequant) and wte-fit (types.rs).
+inline uint32_t wte_teeth_bits(uint32_t p)
+{
+  const uint32_t f = p % 3U;
+  return (f == 0U) ? 8U : (f == 1U) ? 3U : 12U;
+}
+inline float wte_teeth_default(uint32_t p)
+{
+  const uint32_t f = p % 3U;
+  if (f == 1U) return kTeethSigGrid[WTE_TEETH_SIG_DEFAULT];
+  return 0.f; // pos and amp default to 0
+}
+inline uint32_t wte_teeth_quant(uint32_t p, float v)
+{
+  const uint32_t f = p % 3U;
+  if (f == 0U) return q8_phase_quant(v);
+  if (f == 1U) return wte_teeth_width_idx(v);
+  return q12_param_quant(v, -1.f, 1.f);
+}
+inline float wte_teeth_dequant(uint32_t p, uint32_t q)
+{
+  const uint32_t f = p % 3U;
+  if (f == 0U) return q8_phase_dequant(q);
+  if (f == 1U) return kTeethSigGrid[q & 7U];
+  return q12_param_dequant(q, -1.f, 1.f);
+}
+inline bool wte_teeth_is_default(uint32_t p, float v)
+{
+  return wte_teeth_quant(p, v) == wte_teeth_quant(p, wte_teeth_default(p));
+}
+
 // ---- DECODE (device side) ----------------------------------------------------
 // Inflate the compressed payload and decode the compact stream into `doc`.
 // `payload`/`payload_len` is the FULL packet (header + compressed body).
@@ -340,6 +386,25 @@ inline bool wte_wire_decode(const uint8_t *payload, size_t payload_len, WTEDoc *
         src->phase = q8_phase_dequant(r.get(8));
         src->gain = q8_gain_dequant(r.get(8));
         src->bias = q8_bias_dequant(r.get(8));
+        // v4: the Teeth source (type 30) carries a default-omitted 24-param
+        // block (24-bit mask + non-default values, ascending param order);
+        // classic shapes (0..29) carry NO extra bits — their source layout
+        // is byte-identical to v3.
+        if (src->type == WTE_SOURCE_TEETH)
+        {
+          const uint32_t tmask = r.get(24);
+          for (uint32_t p = 0; p < WTE_TEETH_PARAMS; p++)
+          {
+            if (tmask & (1u << p))
+              src->teeth[p] = wte_teeth_dequant(p, r.get(wte_teeth_bits(p)));
+            else
+              src->teeth[p] = wte_teeth_default(p);
+          }
+        }
+        else
+        {
+          for (uint32_t p = 0; p < WTE_TEETH_PARAMS; p++) src->teeth[p] = 0.f;
+        }
         uint32_t pc = r.get(3);
         if (pc > WTE_MAX_WARPS_PER_STACK) pc = WTE_MAX_WARPS_PER_STACK;
         w->psr_cnt[s] = (uint8_t)pc;
@@ -370,6 +435,7 @@ inline bool wte_wire_decode(const uint8_t *payload, size_t payload_len, WTEDoc *
       {
         src->enabled = 0u;
         src->type = 0; src->harmonic = 1.0f; src->phase = 0.0f; src->gain = 1.0f; src->bias = 0.0f;
+        for (uint32_t p = 0; p < WTE_TEETH_PARAMS; p++) src->teeth[p] = 0.f;
         w->psr_cnt[s] = 0u;
       }
     }
@@ -441,6 +507,19 @@ inline uint32_t wte_wire_encode(const WTEDoc *doc, uint8_t *compact, uint32_t co
       w.put(q8_phase_quant(src.phase), 8);
       w.put(q8_gain_quant(src.gain), 8);
       w.put(q8_bias_quant(src.bias), 8);
+      // v4: the Teeth param block (type 30 only — classic shapes are
+      // byte-identical to v3 here).
+      if (src.type == WTE_SOURCE_TEETH)
+      {
+        uint32_t tmask = 0;
+        for (uint32_t p = 0; p < WTE_TEETH_PARAMS; p++)
+          if (!wte_teeth_is_default(p, src.teeth[p]))
+            tmask |= (1u << p);
+        w.put(tmask, 24);
+        for (uint32_t p = 0; p < WTE_TEETH_PARAMS; p++)
+          if (tmask & (1u << p))
+            w.put(wte_teeth_quant(p, src.teeth[p]), wte_teeth_bits(p));
+      }
       uint32_t pc = wd.psr_cnt[s];
       if (pc > WTE_MAX_WARPS_PER_STACK) pc = WTE_MAX_WARPS_PER_STACK;
       w.put(pc, 3);

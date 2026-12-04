@@ -40,6 +40,9 @@ const {
 	WARP_META,
 	newSource,
 	createDefaultWaves,
+	TEETH_SIG_GRID,
+	TEETH_SIG_DEFAULT,
+	teethWidthIdx,
 } = W;
 
 const CLI = path.resolve(here, '..', 'target', 'release', 'wtefit-cli');
@@ -77,6 +80,22 @@ function snapWarpParam(wtype, key, v) {
 	return lo + clamp(Math.round(t * 4095), 0, 4095) / 4095 * (hi - lo);
 }
 
+function snapTeethPeak(pk) {
+	// Mirrors Rust RenderCfg::snapped() teeth branch 1:1 (wire default-
+	// omission: amp 0.0 = peak OFF -> exact 0.0).
+	const q = (v, lo, hi) => {
+		const t = clamp(hi > lo ? (v - lo) / (hi - lo) : 0, 0, 1);
+		return clamp(Math.round(t * 4095), 0, 4095);
+	};
+	const dq = (qq, lo, hi) => lo + qq / 4095 * (hi - lo);
+	const qp = clamp(Math.round(clamp(pk.pos, 0, 1) * 255), 0, 255);
+	pk.pos = qp === 0 ? 0 : qp / 255;
+	const wi = teethWidthIdx(pk.width);
+	pk.width = wi === TEETH_SIG_DEFAULT ? TEETH_SIG_GRID[TEETH_SIG_DEFAULT] : TEETH_SIG_GRID[wi];
+	const qa = q(pk.amp, -1, 1);
+	pk.amp = qa === q(0, -1, 1) ? 0 : dq(qa, -1, 1);
+}
+
 function snapConfig(cfg) {
 	const c = JSON.parse(JSON.stringify(cfg));
 	for (const s of c.sources) {
@@ -85,6 +104,9 @@ function snapConfig(cfg) {
 		s.phase = snapSourceParam(s.phase, 'phase');
 		s.gain = snapSourceParam(s.gain, 'gain');
 		s.bias = snapSourceParam(s.bias, 'bias');
+		if (s.type === 'Teeth' && Array.isArray(s.teeth)) {
+			for (const pk of s.teeth) snapTeethPeak(pk);
+		}
 	}
 	const snapList = (list) => {
 		for (const w of list) {
@@ -235,6 +257,50 @@ for (const t of SOURCE_TYPES) {
 	// force the exercised type's signature parameters to interesting values
 	if (t === 'Sinc' && chance(0.5)) { cfg.sources[0].harmonic = 0; cfg.sources[0].phase = 0.5; } // x=0 center
 	cases.push({ name: `type_${t}`, cfg, frame: Ri(0, 15), group: 'TYPES' });
+}
+
+// TEETH (type 30, wire v4): the per-peak Gaussian bank — verify the Rust
+// teeth_value (std exp) matches the JS golden (Math.exp) on real peaks:
+// single / multi (mixed widths + a negative amp) / wrap (pos near 0) /
+// all-8-full (worst-case bank) / teeth + classic source.
+function teethBank(specs) {
+	const b = Array.from({ length: 8 }, () => ({ pos: 0, width: 1.0, amp: 0 }));
+	for (let j = 0; j < specs.length; j++) {
+		b[j] = { pos: specs[j][0], width: specs[j][1], amp: specs[j][2] };
+	}
+	return b;
+}
+function teethCfg(name, specs, extraSource) {
+	const src = { ...newSource('Teeth', true), teeth: teethBank(specs) };
+	const sources = [src];
+	const perSourceWarp = [[]];
+	if (extraSource) {
+		sources.push(extraSource);
+		perSourceWarp.push([]);
+	}
+	return {
+		name, sources, combine: 'Sum',
+		modifiers: { invert: false, mirror: false },
+		perSourceWarp, outputWarp: [],
+	};
+}
+{
+	const tCases = [
+		['teeth_single', [[0.25, 1.0, 0.7]]],
+		['teeth_multi', [[0.10, 0.5, 0.6], [0.5, 1.5, -0.4], [0.9, 5.6, 0.5]]],
+		['teeth_wrap', [[0.02, 3.5, 0.9], [0.5, 1.0, -0.3]]],
+		['teeth_8full', [[0.05, 0.3, 0.3], [0.17, 0.5, -0.3], [0.29, 0.75, 0.4], [0.41, 1.0, -0.4], [0.53, 1.5, 0.5], [0.65, 2.2, -0.5], [0.77, 3.5, 0.6], [0.89, 9.0, -0.6]]],
+	];
+	for (const [name, specs] of tCases) {
+		cases.push({ name, cfg: teethCfg(name, specs), frame: 0, group: 'TEETH' });
+	}
+	// teeth + a classic Sine source (mixed wave)
+	cases.push({
+		name: 'teeth_mixed',
+		cfg: teethCfg('teeth_mixed', [[0.25, 1.0, 0.7], [0.75, 0.5, -0.4]],
+			{ ...newSource('Sine', true), harmonic: 1.0, phase: 0.0, gain: 0.5, bias: 0.1 }),
+		frame: 0, group: 'TEETH',
+	});
 }
 
 // noise seed chain: one noise source at every frame index

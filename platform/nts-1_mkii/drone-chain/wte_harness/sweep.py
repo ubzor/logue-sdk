@@ -43,6 +43,7 @@ sys.path.insert(0, HERE)
 
 from make_packet import (  # noqa: E402
     SOURCE_TYPES, WARP_TYPE_ORDER, COMBINE_ORDER,
+    TEETH_SIG_GRID, TEETH_PEAKS,
     make_packet_from_recipe, run_harness,
 )
 
@@ -248,6 +249,50 @@ def make_recipes():
         R.append((f"c5_5src_{c}", "multi5", wave(base5, c)))
         R.append((f"c5_6src_{c}", "multi6", wave(base6, c)))
         R.append((f"c5_8src_{c}", "multi8", wave(base8, c)))
+
+    # c.6 — the Teeth source (type 30, wire v4): a per-peak Gaussian bank.
+    # h/p are ignored by the renderer (v = Σ amp_j·exp(−0.5·(d/σ_j)²)), so
+    # every teeth recipe sets h=1 p=0 g=1 b=0 (identity post-processing).
+    # The 24-bit default-omission mask is the v4 round-trip under test.
+    def tp(pos, width, amp):
+        return {"pos": pos, "width": width, "amp": amp}
+
+    def teeth_src(peaks):
+        return {"type": "Teeth", "h": 1.0, "p": 0.0, "g": 1.0, "b": 0.0,
+                "teeth": peaks}
+
+    # all 8 peaks OFF — default-omission: the 24-bit mask is 0, no values.
+    R.append(("c6_teeth_all_off", "teeth",
+              wave([teeth_src([tp(0.0, TEETH_SIG_GRID[3], 0.0)] * TEETH_PEAKS)])))
+    # one peak: pos 0.25, default width (idx 3, σ=1.0), amp 0.7.
+    R.append(("c6_teeth_single", "teeth",
+              wave([teeth_src([tp(0.25, TEETH_SIG_GRID[3], 0.7)]
+                              + [tp(0.0, TEETH_SIG_GRID[3], 0.0)] * 7)])))
+    # three peaks: non-default widths, one negative amp.
+    R.append(("c6_teeth_three", "teeth",
+              wave([teeth_src([tp(0.10, TEETH_SIG_GRID[1], 0.6),
+                               tp(0.50, TEETH_SIG_GRID[4], -0.4),
+                               tp(0.90, TEETH_SIG_GRID[7], 0.5),
+                               tp(0.0, TEETH_SIG_GRID[3], 0.0)] * 2)])))
+    # a peak straddling the period boundary (pos near 0) — circular wrap.
+    R.append(("c6_teeth_wrap", "teeth",
+              wave([teeth_src([tp(0.02, TEETH_SIG_GRID[5], 0.9),
+                               tp(0.0, TEETH_SIG_GRID[3], 0.0)] * 4)])))
+    # all 8 peaks non-default — worst-case teeth bits (24-bit mask all set).
+    R.append(("c6_teeth_8full", "teeth",
+              wave([teeth_src([
+                  tp(0.05, TEETH_SIG_GRID[0], 0.3), tp(0.17, TEETH_SIG_GRID[1], -0.3),
+                  tp(0.29, TEETH_SIG_GRID[2], 0.4), tp(0.41, TEETH_SIG_GRID[3], -0.4),
+                  tp(0.53, TEETH_SIG_GRID[4], 0.5), tp(0.65, TEETH_SIG_GRID[5], -0.5),
+                  tp(0.77, TEETH_SIG_GRID[6], 0.6), tp(0.89, TEETH_SIG_GRID[8], -0.6),
+              ])])))
+    # Teeth + a classic source + an output warp — mixed in one wave.
+    R.append(("c6_teeth_mixed", "teeth",
+              wave([teeth_src([tp(0.25, TEETH_SIG_GRID[3], 0.7),
+                               tp(0.75, TEETH_SIG_GRID[1], -0.4),
+                               tp(0.0, TEETH_SIG_GRID[3], 0.0)] * 2),
+                    src('Sine', 1.0, 0.0)], 'Sum',
+                   out=[warp('Waveshape', {'Mode': 'Atan', 'Drive': 1})])))
 
     return R
 

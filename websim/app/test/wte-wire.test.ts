@@ -75,9 +75,12 @@ import {
 	WARP_META,
 	WAVESHAPE_MODES,
 	CZ_WINDOWS,
+	TEETH_SIG_GRID,
+	teethWidthIdx,
 	type WaveConfig,
 	type SourceConfig,
 	type SourceType,
+	type TeethPeak,
 	type WarpItem,
 	type WarpParams,
 	type WarpType,
@@ -140,8 +143,14 @@ const FLOAT_TOL = 5e-4; // f32 + sine-LUT (~7.5e-5) + fast-math (~1e-4)
 // (16 waves x +3 bits = 6 bits -> a few extra deflate bytes after the header
 // bytes move). The GUL doc itself is unchanged (4-voice frames = 4 enabled +
 // 4 disabled slots): 214 bytes -> 230 bytes.
+//
+// RE-CAPTURED again for wire v4 (Teeth source, 2026-12-04): ONLY the two
+// magic/version header bytes moved (57 54 03 03 -> 57 54 04 04). The compact
+// stream, CRC and deflate body are byte-identical to the v3 capture —
+// verified programmatically: GUL has no Teeth sources, so the wave bits are
+// unchanged (classic shapes carry NO extra bits in v4). Still 230 bytes.
 const GUL_FIXTURE_HEX =
-	'57540303011c4ab51019012dcf314b82511886e1fb3d1dbf8e62728a30138943' +
+	'57540404011c4ab51019012dcf314b82511886e1fb3d1dbf8e62728a30138943' +
 	'3414487c50040dc2115cda226a6b70756b68687c8506473727d7686c0ac78f7e' +
 	'813fc1a1211afc0d76b4ed596eb81e512f57d8c0272da50955b4f22443ec9c0c' +
 	'f130749c69e6d9532c1d25b0add8d3288f104c1b817b0cb4e1d0500e08fb0baa' +
@@ -259,16 +268,31 @@ function dequantWarp(w: WarpItem): WarpItem {
 // Rebuild the wave with the values the C++ decoder would hold after decoding
 // the packet (the JS-side half of the round-trip).
 function dequantWave(wave: WaveConfig): WaveConfig {
-	const sources: SourceConfig[] = wave.sources.map((s) => ({
-		...s,
-		// The encoder writes sourceTypeIdx(s.type) — the REAL type — so the
-		// C++ decoder receives it unchanged; the dequant config uses it as-is.
-		type: s.type,
-		harmonic: dq8Harmonic(q8Harmonic(s.harmonic)),
-		phase: dq8Phase(q8Phase(s.phase)),
-		gain: dq8Gain(q8Gain(s.gain)),
-		bias: dq8Bias(q8Bias(s.bias)),
-	}));
+	const sources: SourceConfig[] = wave.sources.map((s) => {
+		const d: SourceConfig = {
+			...s,
+			// The encoder writes sourceTypeIdx(s.type) — the REAL type — so the
+			// C++ decoder receives it unchanged; the dequant config uses it as-is.
+			type: s.type,
+			harmonic: dq8Harmonic(q8Harmonic(s.harmonic)),
+			phase: dq8Phase(q8Phase(s.phase)),
+			gain: dq8Gain(q8Gain(s.gain)),
+			bias: dq8Bias(q8Bias(s.bias)),
+		};
+		// Wire v4 (REPORT §25): the teeth peak bank, decoded per the C++
+		// spec — pos: q8 phase; width: 3-bit index into TEETH_SIG_GRID;
+		// amp: q12 [-1,1] WITH default-omission (q == q(0) decodes to the
+		// EXACT default 0.0 = peak OFF, not dequant(2048) = +4.9e-4).
+		if (s.type === 'Teeth' && Array.isArray(s.teeth)) {
+			const qAmp0 = q12(0, -1, 1);
+			d.teeth = s.teeth.map((pk) => ({
+				pos: dq8Phase(q8Phase(pk.pos)),
+				width: TEETH_SIG_GRID[teethWidthIdx(pk.width)],
+				amp: q12(pk.amp, -1, 1) === qAmp0 ? 0 : dq12(q12(pk.amp, -1, 1), -1, 1),
+			}));
+		}
+		return d;
+	});
 	// psr_count is 3 bits: the encoder clamps per-source stacks to 7.
 	const perSourceWarp = wave.perSourceWarp.map((list) =>
 		list.slice(0, 7).map(dequantWarp),
@@ -741,6 +765,88 @@ function runRT(name: string, wave0: WaveConfig, opts: { expectTruncWarn?: boolea
 	return { name, delta, pass, extra, cpp, js };
 }
 
+// ---------------------------------------------------------------------------
+// B.11 — Wire v4 Teeth: JS GOLDEN render check (NO C++ harness — by design)
+// ---------------------------------------------------------------------------
+// The v4 Teeth package is validated on the JS side only (user decision,
+// 2026-12-04): this is a RENDERING check, not a quantization round-trip.
+// `renderWave`'s Teeth branch (the golden f64 Math.exp formula) is compared
+// against an INDEPENDENT reference computed below straight from the spec —
+// circular point distance to round(pos·(N−1)), per-peak Gaussian bank,
+// amp 0 = peak OFF, gain/bias applied AFTER the bank, clip last. Cross-
+// language rendering parity (Rust fitter / C++ device) is covered by the
+// mirror test (Rust vs JS, ≤1e-16 on the TEETH group) and the device build
+// gates. The GUL fixture (A) already proves the classic shapes are
+// byte-identical in v4 (only the 2 magic/version bytes moved).
+function teethBank(spec: Array<[number, number, number]>): TeethPeak[] {
+	return Array.from({ length: 8 }, (_, j) =>
+		j < spec.length
+			? { pos: spec[j][0], width: spec[j][1], amp: spec[j][2] }
+			: { pos: 0, width: TEETH_SIG_GRID[3], amp: 0 },
+	);
+}
+function teethWave(name: string, peaks: TeethPeak[], g: number, b: number): WaveConfig {
+	return {
+		name,
+		sources: [{
+			enabled: true, type: 'Teeth', harmonic: 1, phase: 0, gain: g, bias: b, teeth: peaks,
+		}],
+		combine: 'Sum',
+		modifiers: { invert: false, mirror: false },
+		perSourceWarp: [[]],
+		outputWarp: [],
+	};
+}
+// The SPEC, hand-rolled independently of render.ts (same op order: bank sum
+// in peak order, then g/b, then clip).
+function teethReference(cfg: WaveConfig, points: number): number[] {
+	const src = cfg.sources.find((s) => s.enabled);
+	if (!src || src.type !== 'Teeth') throw new Error('teethReference: single enabled Teeth source expected');
+	const peaks = (src.teeth ?? []) as TeethPeak[];
+	const n1 = points - 1;
+	const row: number[] = [];
+	for (let i = 0; i < points; i++) {
+		let acc = 0;
+		for (const pk of peaks) {
+			if (pk.amp === 0) continue;
+			const pos = Math.round(pk.pos * n1);
+			let d = Math.abs(i - pos);
+			d = Math.min(d, points - d);
+			const u = d / pk.width;
+			acc += pk.amp * Math.exp(-0.5 * u * u);
+		}
+		row.push(Math.max(-1, Math.min(1, acc * src.gain + src.bias)));
+	}
+	return row;
+}
+function runTeethJsChecks(report: (ok: boolean, label: string, detail: string) => void): void {
+	const cases: Array<[string, WaveConfig]> = [
+		['B.11a teeth single peak (pos 0.25, σ 1.0, amp 0.7)',
+			teethWave('t1', teethBank([[0.25, 1.0, 0.7]]), 1, 0)],
+		['B.11b teeth wrap (wide peak at pos 0.004 crossing the period boundary, negative amp)',
+			teethWave('t2', teethBank([[0.004, 9.0, 0.9], [0.5, 1.0, -0.3]]), 1, 0)],
+		['B.11c teeth all-8-off (amp 0 skip = exact zero bank)',
+			teethWave('t3', teethBank([]), 1, 0)],
+		['B.11d teeth mixed widths (0.3/1.5/5.6 grid) + gain 0.5 + bias 0.125',
+			teethWave('t4', teethBank([[0.1, 0.3, 0.6], [0.4, 1.5, -0.4], [0.75, 5.6, 0.5]]), 0.5, 0.125)],
+	];
+	for (const [label, cfg] of cases) {
+		const d = maxDelta(renderWave(cfg, POINTS, 0), teethReference(cfg, POINTS));
+		report(d <= 1e-12, label, `max|Δ| = ${d.toExponential(3)} (tol 1e-12, f64 both sides)`);
+	}
+	// The all-off bank must be EXACTLY the bias at every point (the amp===0
+	// fast path contributes 0.0, not ~0): any off-peak leaking would break
+	// the device's peak-OFF morph. 0.25 is a power of two -> exact in f64.
+	const offRow = renderWave(teethWave('toff', teethBank([]), 2.5, 0.25), POINTS, 0);
+	let offBad = 0;
+	for (const v of offRow) if (v !== 0.25) offBad++;
+	report(
+		offBad === 0,
+		'B.11e teeth all-off + gain 2.5 + bias 0.25 (every point EXACTLY 0.25 — off peaks contribute 0.0)',
+		`off points = ${offBad}`,
+	);
+}
+
 function main(): number {
 	const args = process.argv.slice(2);
 	if (args.includes('--gen-fixture')) {
@@ -758,6 +864,14 @@ function main(): number {
 	// ---- A. fixture invariant ------------------------------------------------
 	const fx = checkFixture();
 	report(fx.pass, 'A. GUL fixture (pre/post fix)', fx.detail);
+
+	if (args.includes('--js-only')) {
+		// JS-only mode (wire v4 Teeth package): the C++ harness section is
+		// intentionally NOT run — rendering check, not quantization.
+		runTeethJsChecks(report);
+		console.log(failures === 0 ? '\nALL PASS (js-only)' : `\n${failures} FAILURE(S)`);
+		return failures === 0 ? 0 : 1;
+	}
 
 	// ---- B.1 full round-trip -------------------------------------------------
 	// Spec'd config WITH Wavefold + Waveshape 'Atan'. Since the Part-0b C++
@@ -856,6 +970,9 @@ function main(): number {
 	const rtFive = runRT('b10b_five', makeFiveVoiceConfig());
 	report(rtFive.pass, 'B.10b five voices (count = 5; trailing slots decode as disabled defaults, no stray bits)',
 		`max|Δ| = ${rtFive.delta.toExponential(3)} (tol ${FLOAT_TOL})${rtFive.extra}`);
+
+	// ---- B.11 Wire v4 Teeth: JS golden render check (no C++ harness) --------
+	runTeethJsChecks(report);
 
 	// ---- C++ renderer diagnostics (informational — evidence for the report) --
 	const wf = wavefoldDiag();

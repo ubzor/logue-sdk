@@ -18,6 +18,7 @@
 import {
 	MAX_SOURCES_PER_WAVE,
 	newSource,
+	defaultTeeth,
 	newWarp,
 	defaultWarpParams,
 	packWave,
@@ -126,6 +127,8 @@ export class LocalRecipeStore {
 		const s = this.waves[waveIndex]?.sources[srcIndex];
 		if (s) {
 			s.type = type;
+			// Wire v4: (re)create the 8-peak bank on the way in (all OFF).
+			if (type === 'Teeth' && !s.teeth) s.teeth = defaultTeeth();
 			this.bump();
 		}
 	}
@@ -139,6 +142,21 @@ export class LocalRecipeStore {
 		const s = this.waves[waveIndex]?.sources[srcIndex];
 		if (s) {
 			s[key] = value;
+			this.bump();
+		}
+	}
+
+	/** Wire v4 (REPORT §25): mutate one field of a Teeth source's peak bank. */
+	setTeethPeak(
+		waveIndex: number,
+		srcIndex: number,
+		peak: number,
+		field: 'pos' | 'width' | 'amp',
+		value: number
+	): void {
+		const s = this.waves[waveIndex]?.sources[srcIndex];
+		if (s?.teeth && peak >= 0 && peak < s.teeth.length) {
+			s.teeth[peak][field] = value;
 			this.bump();
 		}
 	}

@@ -2427,3 +2427,522 @@ no DFT, no render): verified 64/64 bit-identical to the B-only corpus.
   smoke GREEN (fit ≡ corpus CLI on 04, «шипы 16 (узких 8) · spiky»
   badge rendered, «сид 187 B», 0 console errors); server restarted onto
   the new binary (:8001).
+
+## 24. The DC rival fix + the per-peak teeth probe: the measured case for a wire-v4 "Teeth" source (2026-12-04)
+
+### 24.1 The question
+
+User: «how much accuracy can we still squeeze out of spiky waves?
+`Roikat_6042_19.wav` — every tooth got averaged away» and, widened:
+«is the current parameterization (8 sources from 30 shapes + warps) a
+good basis, or should we roll back to some other method entirely?».
+The answer, measured on the 64-frame Roikat corpus rather than argued:
+
+**Two different stories.**
+
+1. **Low band (k ≤ 31, smooth/mid frames) — the system is at its
+   optimum.** Ruler = the *realistic floor*: the best QUANTIZED linear
+   recipe (DC + top-8 |C_k| cosines as Sine sources p=0.25/0.75 with
+   q8-snapped gains, bias-compensated; sines 1..31 via the additive
+   warps, q12), rendered through the production CLI. **60/64 frames
+   sit at or BELOW that floor** — the nonlinear carriers (Sinc/Cubed/
+   Pinch/Wave Pkt) beat the best quantized linear recipe (07: 0.43×,
+   00/01: 0.10× of the linear floor). There is nothing to win in the
+   low band; replacing the mechanism there would only lose.
+2. **Teeth (k ≥ 32, the spiky class) — a measured 2–12× ceiling.**
+   No one of the 30 templates carries "a comb of N independent narrow
+   peaks with free position/depth/width". A per-peak probe (below)
+   wins on **48/48** spiky frames by 2–12×.
+
+Replacing the whole paradigm (control lattice / splines — strong on
+smooth material where we are already at the floor, structurally
+incapable of 1–2-point teeth; wavelets / a learned basis — the same
+narrow-peak bank, dearer on DSP and without morphing) is NOT
+justified. The per-peak Gaussian is the sweet spot: universal for
+teeth (probed), cheap on DSP (exp / parabola), morphable (position /
+amplitude / width all interpolate). The fix is therefore not a new
+method but ONE new primitive: a **Teeth source** (wire v4), with the
+existing mechanism as its base.
+
+### 24.2 The spike probe (upper bound) and the data-integrity correction
+
+Probe model: target tips (§19 convention: local extrema, depth ≥ 0.15
+vs the ±10 base, spacing ≥ 5, cap 24) + circular-Gaussian columns
+(free position ±3 refine, σ grid, amplitude via a joint 48-dim LSQ
+with the full linear span DC + cos 1..16 + sin 1..31 on the render
+grid). This is the UPPER BOUND of any per-peak mechanism.
+
+**Correction (data integrity).** An interim message in this
+conversation reported «probe 0/48, the ceiling is reached» — that was
+read from a TRUNCATED `<background-result>` block (it showed the
+ascending tail of the 48-frame list, not the summary). Two clean
+re-runs agree with each other and with the saved output
+(`probe_clean.txt`): the probe wins **48/48** spiky frames. Numbers
+must always be re-verified from the saved output file, never from a
+truncated harness echo.
+
+Top wins (fit → probe, relative % of target rms):
+
+| frame | fit | probe | gain |
+|---|---|---|---|
+| 22 | 7.89% | 0.67% | 12× |
+| 15 | 11.22% | 1.30% | 8.6× |
+| 47 | 13.31% | 1.90% | 7× |
+| 42 | 29.43% | 4.39% | 6.7× |
+| 24 | 14.82% | 2.28% | 6.5× |
+| 04 | 8.23% | 2.33% | 3.5× |
+| 07 | 7.12% | 2.00% | 3.6× |
+| **19** (the reported frame) | **14.94%** | **8.40%** | **1.8×** |
+
+Frame 19 is the *hardest* of the class even for the upper bound:
+78% of its residual power sits at sine k ≥ 32 (52% at k ≥ 48) — the
+teeth are so narrow that even a free Gaussian bank only captures
+~55% of the tooth energy. Every other spiky frame is 2× better off.
+
+### 24.3 The `dft_rival` DC-bias bug (the Tier-0 fitter fix)
+
+The 4 frames sitting ABOVE the realistic floor (06 1.53×, 03 1.39×,
+05 1.18×, 20 1.16×) are all COSINE-COMB frames whose exact-LSQ rival
+init was silently poisoned:
+
+* The bias grid has NO zero (127.5 offset, q8): `0.0` snaps to
+  **+0.003922**.
+* `dft_rival_init` put the full DC into source 0's bias and
+  `b: 0.0` into the rest — with 8 enabled sources the quantized row
+  carried **(k−1)·0.003922 ≈ +0.027 of spurious DC**.
+* The init therefore landed at ~6% instead of the 1.4% quantized
+  floor on 06 — WORSE than the main fit — and the probe gate
+  (`init must beat main, else return main`) KILLED the rival before
+  its exact DFT structure was ever polished.
+
+**Fix** (1 line + a capacity change, both in `dft_rival_init` /
+`dft_rival`):
+
+1. Pre-subtract `(n_active − 1) · zero_bias` from the DC carrier's
+   bias before snapping, so the snapped total DC ≈ the true DC.
+2. The rival is a structurally-different candidate — it deserves the
+   FULL slot capacity, not the main skeleton's k (a 4-voice main
+   skeleton that dropped 4 real cosines is exactly what the rival
+   should catch: 06 at 4 slots = 1.97% vs 8 slots = 1.38%).
+3. Greedy slot count: build the init for k = 0..=8 and keep the best
+   QUANTIZED-rms one. Unconditional top-8 is wrong in the other
+   direction — cosines below the gain grid's half-step (0.0039) snap
+   to the wrong side of their grid cell and ADD error.
+
+The corpus gate caught the trap: the first version (DC fix + blind
+top-8) improved 6 frames but REGRESSED 35 (0.02467 → 0.02541).
+Diagnosis — it was not a bad init at all: the DC-compensated rival
+improved the mirror combo's candidate (3 voices) enough to trigger
+the DESIGNED minimal-voices tie-break (§14): +0.00074 rms (≤ the
+`max(1e-3, 0.25%·targetRms)` = 0.00162 budget) bought 4→3 voices.
+The greedy-k version changed nothing on 35 (bit-identical) — the
+"regression" stands as a §14-class trade (same category as frame 00's
+k4→2), documented, not a bug. Greedy-k DID help 05 in the right
+direction: same rms (0.017686), 7→3 voices.
+
+**Corpus 64 (dcf2 vs f23): 57 identical / 6 improved / 1 trade /
+0 violations.**
+
+| frame | before | after | rel | voices |
+|---|---|---|---|---|
+| 06 | 0.01086 | **0.00747** | −31% | 4→8 |
+| 03 | 0.02157 | 0.01774 | −18% | 8→7 |
+| 05 | 0.01989 | 0.01769 | −11% | 6→3 |
+| 04 | 0.04469 | 0.04316 | −3% | 7 |
+| 30 | 0.03348 | 0.03298 | −1.5% | 7→8 |
+| 20 | 0.05058 | 0.04994 | −1.3% | 1→4 |
+| 35 | 0.02467 | 0.02541 | +3% (trade) | 4→3 |
+
+06 now sits at 1.45% — the quantized floor for that frame is 1.38%
+(hand-made grid-aligned recipe), i.e. within 5% of the mechanism
+limit. All four above-floor frames are at or near the floor now.
+
+### 24.4 The teeth probe, phase A (fitter-only diagnostic)
+
+`WTEFIT_TEETH=1` adds a `teeth` field to `FitOutput` (additive
+contract; `TeethProbeJson { ideal, real, peaks[] }`, default-empty on
+old files and in the default (probe-off) service runs). Two numbers
+per frame:
+
+* `ideal` — the §24.2 upper bound, in Rust (48-dim span + free peaks,
+  LSQ + 3 coordinate-refine passes).
+* `real` — the DEVICE-REALISTIC estimate: the SHIPPED fit row + a
+  top-16 peak bank under the quantizations a wire-v4 Teeth source
+  would carry (position on the q8 phase grid, width on a 9-step
+  σ grid 0.3..9, amplitude q12 [−1,1]); the fitter optimizes
+  position/width ON those grids and the amplitudes come from the LSQ.
+  For recipes whose out-warps are the additive (linear-in-v) ones,
+  post-hoc peak addition is EXACTLY what the device would render;
+  recipes with Bitcrush are mildly optimistic.
+
+**Class results (48 spiky / 16 smooth of the corpus):**
+
+| model | spiky | smooth |
+|---|---|---|
+| `ideal` | **48/48** win, median ratio 0.427 (min 0.074) | — |
+| `real`  | **47/48** win, median ratio 0.754, range 0.602..1.092 | 14/16 win, max ratio 1.000 |
+
+The device-realistic model improves **every spiky frame by 8–40%**
+(median −25%) on top of the current best fit, and it never harms a
+smooth frame (the quiet frames' tiny tips get near-zero amplitudes).
+Spots: 07 −40% (7.1%→4.3%), 22 −34%, 04 −28% (8.2%→5.9%), 19 −21%
+(14.9%→11.8%). The single loss (42, −9%): the narrowest teeth of the
+corpus (narrow=18, w50 2–3 pts) with a Bitcrush-carrying base recipe —
+the POC's frozen-base model is suboptimal there; the phase-B rival
+optimizes the base AND the peaks jointly, and the best-of gate simply
+drops the candidate if it does not win.
+
+### 24.5 Decision: phase B = the wire-v4 "Teeth" source
+
+The probe is the go/no-go: **GO.** Scope (full-stack pattern of
+Stages 1/2):
+
+* **Mechanism**: new source type **30** ("Teeth") — the 5-bit wire
+  type field has room (30 of 32 used). N = **8 fixed slots** ×
+  (position q8, width 3-bit index into the 9-step σ grid, amplitude
+  q12 [−1,1]) = 24 params + the 5 standard source params. Fixed slot
+  count with **amplitude = 0 ⇒ peak off** is the morph-stability
+  constraint: teeth appear/disappear continuously, no pop.
+* **Wire v4**: magic `57 54 04`; the C++ decoder rejects v3;
+  self-describing catalog entry (param count/ranges) like Additive
+  Ultra (v2). Pre-existing ≤29-type packets decode unchanged.
+* **Rendering**: circular-Gaussian peaks summed in the source slot
+  (C++: `osc_expf`-class cheap exp; JS mirror `Math.exp`; parity via
+  the 3-way sweep like every other shape).
+* **Fitter**: `teeth_rival` for spiky frames (the §23 descriptor gate):
+  peaks initialized from `target_tips` (pos/σ), amplitudes from the
+  LSQ against the residual, coordinate refinement on the wire grids,
+  then CMA-ES over the extended VarSpace; best-of {main, rival}.
+* **UI**: a `SourceEdit` card for the Teeth type (N×3 param rows,
+  compact); the «сид» badge picks the wire bytes up automatically.
+* **Expected** (honest, device-quantized — the `real` column): spiky
+  class median −25% relative error; 19: 14.9% → ~11–12%; 04: 8.2% →
+  ~6%. The remaining gap to the `ideal` upper bound is quantization
+  + the 8-peak cap + the frozen-base model — phase B's joint
+  optimization recovers part of it.
+
+Not done: the q12-gain idea (gain grid q8→q12 would help the quiet
+frames 03/05/30) — subsumed: it needs a wire bump anyway, and v4 is
+now spent on the higher-leverage Teeth source.
+
+### 24.6 Gates (this package)
+
+* cargo test 17/17 (the new `run_sync ≡ run` regression test still
+  passes; no CMA changes).
+* **Corpus 64 (dcf2 vs f23)**: 57 identical / 6 improved / 1 trade
+  (35, the §14-class min-voices trade, documented) / **0
+  violations**.
+* **Greedy-k inertness** (dcf2 vs the blind-top-8 dcf): 63
+  bit-identical / 1 change (05: identical rms, 7→3 voices — an
+  improvement under the min-voices rule).
+* **Probe inertness** (teeth64 vs dcf2 with `WTEFIT_TEETH=1` on):
+  **64/64 bit-identical** — the probe is diagnostic-only, never
+  touches the fit or its metrics.
+* **T-invariance**: 03/04/05/06/20/30/35/00/19 — T=1 ≡ T=4
+  bit-identical (9/9; the greedy-k loop is sequential, the probe is
+  after all parallel stages).
+* No wire/renderer/TS changes in this package (fitter-only) —
+  ARM unit, drone-chain wasm, wte-wire, sweep, three-way formally
+  untouched; UI unchanged (the `.fit.json` validator is
+  additive-tolerant — `teeth` passes through).
+* Server restarted onto the new binary (:8001); headless smoke: fit
+  ≡ corpus CLI on 06 (rms + config bit-identical), `teeth` field
+  default-empty in the service response, 0 console errors.
+
+## 25. Wire v4 — the "Teeth" source: the per-peak Gaussian bank lands (full-stack, 2026-12-04)
+
+User trigger: «начинай сразу phase b» — the §24 POC had justified a
+per-peak device mechanism (spike probe 48/48 win, 2–12× headroom on the
+spiky class; device-realistic N=8 frozen-base POC: 47/48 win, median
+ratio 0.862); Phase B builds it for real.
+
+### 25.1 The mechanism
+
+A new source **type 30 "Teeth"**: a bank of **N = 8 fixed peak slots**,
+each `(pos, width, amp)`:
+
+* **pos** — q8 phase [0,1); the peak center is the grid point
+  `round(pos·(points−1))`.
+* **width** — σ in render-grid points, a **3-bit index into the 9-step
+  device grid** `0.3 / 0.5 / 0.75 / 1.0 / 1.5 / 2.2 / 3.5 / 5.6 / 9.0`
+  (first grid value ≥ σ; catalog default idx 3 = σ 1.0).
+* **amp** — q12 [−1,1]. **amp = 0 is a first-class OFF state** (peak
+  absent) — appearance/disappearance morphs without slot reassignment.
+
+Row = `Σ_j amp_j · exp(−0.5·(d_j/σ_j)²)`, `d_j` = the circular point
+distance to the peak center, then the standard source tail (× gain +
+bias, per-source warps, combine, modifiers, output warps, clip). The
+bank is deliberately LINEAR in the amps: the 8 peaks are 8 basis
+functions the fitter can LSQ-fit (and the C++/JS/Rust renders all agree
+to ~1e-16 — the Gaussian is `Math.exp` / `wte_exp_neg_pos` / `std exp`).
+
+### 25.2 Wire v4
+
+* Magic `57 54 04`, version byte 4; the C++ decoder rejects v3 (and the
+  TS/Python encoders emit v4). `WTE_WIRE_COMPACT_MAX` stays 20480 (the
+  worst-case single wave — 8 peaks all non-default — adds ≤ 24 mask
+  bits + 24×13 value bits ≈ 0.4 KB raw, still deflate-small).
+* Per type-30 source, AFTER the standard 5+4×8 source bits: a
+  **24-bit non-default mask** (peak-major, field pos→width→amp) then the
+  non-default values ascending (pos 8-bit / width 3-bit / amp 12-bit).
+  Default = (pos 0.0, width idx 3, amp 0.0). Classic shapes carry **no
+  extra bits** — verified: the GUL fixture (16 waves, no Teeth) is
+  byte-identical to v3 except the two magic/version bytes (230 B, wte-
+  wire A).
+* **Default-omission semantics** (the wire's standing rule, Key Learning
+  #7) sharpened for the OFF state: a peak param whose quantized value
+  equals its default's q decodes to the EXACT default — for amp that is
+  **0.0, not dequant(2048) = +4.9e-4**. An off peak must contribute
+  exactly 0.0 in every renderer, or the morph leaks. Mirrored 1:1 in
+  C++ (`wte_teeth_dequant`), TS (`wte_compress.ts`), Rust (`snapped()`),
+  and the two JS snap mirrors (`jsrender.mjs` / `mirror.mjs` — the same
+  default-omission snap, so Rust.quantized ≡ JS.snapped bit-exactly).
+
+Self-describing catalog pattern (the Additive Ultra precedent): no wire
+version semantics change beyond the magic — pre-v4 docs of classic
+shapes decode byte-identically.
+
+### 25.3 Full-stack sites
+
+* C++: `osc_wte_doc.h` (WTE_SOURCE_COUNT 31, `WTE_SOURCE_TEETH`, the grid
+  + default, `WTESourceDoc.teeth[24]`), `osc_wte_wire.h` (v4 magic both
+  sides, teeth block enc/dec, disabled-slot zeroing), `osc_wte_render.h`
+  (the Teeth branch — libm-free, `wte_exp_neg_pos`).
+* TS: `types.ts` (Source 'Teeth', `TEETH_SIG_GRID`, `TeethPeak`,
+  `defaultTeeth`), `render.ts` (the GOLDEN branch — f64 `Math.exp`,
+  `SOURCE_FNS` is now `Record<Exclude<SourceType,'Teeth'>>`),
+  `wte_compress.ts` (VERSION 4, the teeth block in `writeWaveBits`),
+  both stores (`setTeethPeak`, `setSourceType` re-creates the bank),
+  `SourceEdit.svelte` (the Teeth card: 8 rows × pos-slider · σ-select ·
+  amp-slider · off-badge; the render-inert Harmonic/Phase sliders are
+  hidden for Teeth), `ImportWave.svelte` (the `.fit.json` validator
+  accepts the 8-peak bank).
+* Harness/tests: `make_packet.py` (catalog + teeth enc/deq + **the v4
+  header** — the stale-v3-header trap would have rejected every sweep
+  packet), `sweep.py` (c.6 ×6 Teeth recipes), `three_way.py` (v4 + teeth),
+  `mirror-test/` (bundle + 5 TEETH configs), `wte-wire.test.ts` (GUL
+  re-capture + B.11).
+* Rust fitter: `types.rs` (`teeth: Option<Vec<TeethPeak>>` in the
+  contract), `mech.rs` (`RSource.teeth[24]`, `teeth_value`, the 3 render
+  call sites, `snapped()` default-omission), `fit.rs` (the §25.4 rival +
+  the VarSpace/corner-walk extensions).
+
+### 25.4 The fitter: `teeth_rival` (spiky-gated, best-of, never regresses)
+
+Pipeline step 5e in `fit_tail` (after the main CMA polish), gated on the
+§23 spiky flag (`WTEFIT_TEETHRIVAL=0` off, `=1` force on smooth frames):
+
+1. **Init** — the main cfg's render is the frozen base; the residual
+   (target − base) gets a bank from the top-8 target tips (the §23
+   `target_tips`, depth-desc): pos = tip → q8 phase, σ = w50/1.177 →
+   nearest grid value, amps = joint LSQ over the 8 peak columns (re-
+   balanced by 3 sweeps of `teeth_refine_peak`: pos ±{1,2,3} + the full
+   σ grid, the whole bank re-solved at every candidate).
+2. **The candidate** = main sources + the Teeth voice (or the weakest
+   source replaced, when the main already fills all 8 slots) — packed,
+   rendered through the FULL device path (combine → warps → clip).
+3. **CMA-ES polish** over the candidate's extended space (all sources +
+   warps + the 24 peak fields; `WTEFIT_TEETHRIVAL_EVALS` default 500,
+   plateau stop). The objective renders the snapped cfg through
+   `render` = the device model, so it optimizes what the device
+   actually plays.
+4. **Best-of plain rms** against the main — a losing candidate is
+   discarded. The §19 corner walk (which now ALSO steps the teeth
+   fields: pos = one q8 step, amp = one q12 step, width = one adjacent
+   σ-grid step) polishes the winner's tips afterwards.
+
+**VarSpace extensions** (bit-inert on non-Teeth cfgs): `Var::Teeth
+{slot, j}` × 24 per Teeth source; h/p are SKIPPED for a Teeth source
+(render-inert — the space stays lean); `norm_cfg` mirrors the order.
+
+### 25.5 What the POC forecast missed — and two traps
+
+* **The POC `real` column over-predicted.** It evaluated the bank
+  LINEARLY ON TOP OF THE FROZEN BASE (`base_row + Σ amps·cols`), i.e.
+  post-warp and unclipped. The real device path applies the main
+  recipe's additive output-warp stack to `(base + bank)` — a 32-term
+  series MODULATES the bank — and clips the tips. Net: on frames where
+  the main's cancellation balance already spends the full 8-voice +
+  additive budget, a small-amplitude bank (±0.02…0.11) often nets
+  NEGATIVE in true rms. The rival's best-of makes the downside zero;
+  the upside lands where the residual really is inexpressible high-band
+  energy. POC median 0.862 → realized median over all 64 = 1.000
+  (bit-identical) with 22 winners at 0.811…0.998. The POC star frames
+  15/19/22/47 ended up BIT-IDENTICAL (the rival ran, measured, and
+  honestly lost — e.g. 22: rival init 0.0606 vs main 0.0487 in the
+  natural combo).
+* **CMA-ES at the production σ0 = 0.15 does nothing on these frames**
+  (measured on 04: 4×425 evals, best = the init, runs wander to
+  0.55…0.60 — the §19.4 cancellation balance again: any single-param
+  jump is catastrophic in plain rms). Kept anyway (it is near-free and
+  can jump basins where the walk can't); the RIDGE-FOLLOWING on the
+  winner is the corner walk's job — which is why the walk gained teeth
+  stepping.
+* **Stage-probe gotcha (diagnostics only)**: `stage_rms_probe` inside
+  `fit_tail` prints TRANSFORMED-space rms for the mirror/invert combos
+  (it renders the pre-modifier cfg against the transformed target).
+  Those numbers do NOT transfer to natural space once the modifiers are
+  applied — the invert modifier does not commute with the nonlinear
+  warp stack (§21.2, documented). The inter-combo selection has always
+  used the true natural-space metrics; the probe just looked like a
+  free 0.033 on 22. Read combo probes only on the natural combo.
+
+### 25.6 Corpus 64 (T=4, NPROC=2) vs the pre-Phase-B `dcf2` baseline
+
+* **22 improved / 42 bit-identical / 0 trade / 0 violations** (best-of
+  guarantee held). Mean rmsErr 0.078588 → 0.076551 (−2.6%).
+* Winners (22 frames, all carrying a Teeth source now): 20 −18.9%,
+  08 −17.9%, 10 −17.0%, 57 −11.2%, 07 −9.1%, 61 −8.2%, 18 −8.1%,
+  09 −6.7%, 50 −6.4%, 04 −5.4% (the §19/§20 case study: 0.0432→0.0408,
+  all 8 peaks live at ±0.02…0.11 — the high-band glue between the
+  additive comb's 32 partials), … down to 62 −0.75%. Median winner
+  −5.4%, mean −6.6%.
+* The 42 identical frames include every smooth frame (the spiky gate
+  keeps the rival off) and the spiky frames where the rival lost —
+  bit-for-bit, no metric drift.
+* Timing: corpus total 193 s (T=4, NPROC=2) — the rival adds ≈0.3–1 s
+  per spiky frame (the CMA polish is parallel over the 4 combos).
+
+### 25.7 Gates
+
+* **cargo 17/17** (lib unit tests).
+* **Mirror test** (Rust fitter render vs JS golden): TEETH group
+  (single / multi / wrap / 8-full / mixed) unq 5.6e-17, quant
+  1.1e-16; overall 1.7e-14. Rust.quantized ≡ JS.snapped = 0.0 exactly
+  on the teeth fixtures (the default-omission snap in both JS mirrors).
+* **wte-wire (JS-only per user — rendering check, not quantization
+  round-trip)**: A. GUL fixture 230 B, only `57 54 03 03` → `57 54 04
+  04` moved (body byte-identical → classic shapes unaffected); B.11
+  teeth golden render vs an independent spec reference — all 5 cases
+  max|Δ| = 0.0 (incl. the all-off bank EXACTLY = bias at every point,
+  the off-peak fast path). The C++ harness round-trip (B.1…B.10) is
+  unchanged code-wise and skipped for this package; the C++ decoder +
+  renderer were verified by a standalone compile/round-trip render at
+  the start of the package.
+* **svelte-check 0 err / 3 warn** (pre-existing).
+* **T-invariance**: 04/07/11/20/22/60 — T=1 ≡ T=4 bit-identical (6/6).
+* **C++ compile gates**: ARM unit (Docker) links `drone_osc.elf`;
+  drone-chain `make wasm` builds + syncs the glue.
+* Server restarted onto the new binary (:8001, /health ok, 4 threads).
+* **Headless smoke (Chrome, rebuilt sim) — ALL GREEN**:
+  * `.fit.json` drop (04, carries the Teeth source): loaded, no error, 8
+    voice cards incl. **1 Teeth card with 8 peak rows** (σ-select values
+    1/3.5/9/1/1/1/1/1.5 = the fitted widths), 0 off-rows (all 8 peaks
+    live), badges `rel 7.5%` / `шипы 16(узких 8)· spiky` / `механизм
+    ограничен: 74%` / `пол 7.4%` / `сид 145 B`; type-switch Sine→Teeth
+    initializes the bank (8 rows rendered), switch-back removes them;
+    amp-slider to 0 dims the row (`.teeth-row--off`) + `off` badge. 0
+    console errors.
+  * **LIVE fit path**: dropped 04.wav → Fit (native service, 8.5 s wall)
+    → **rms 0.04084910078854594 BIT-IDENTICAL to the corpus CLI output**,
+    1 Teeth source in 8 voices, all badges + the Teeth card rendered, 0
+    console errors.
+
+### 25.8 Smoke-test trap: the synthetic `change` event must BUBBLE
+
+The first smoke version dispatched `new Event('change')` (the default
+`bubbles:false`) and the type-switch "did nothing" — 3 hours of
+diagnosis (store-direct probe, compiled-runtime walk) before the cause
+surfaced. Svelte 5 does NOT `addEventListener` per element: handlers are
+stored in a per-element symbol map and invoked by a DELEGATED walker on
+`window`+`document` (bubble phase). A non-bubbling event never reaches
+the walker → the handler silently never runs. Per the HTML spec a REAL
+select change DOES bubble ("Fire an event named change at element, with
+the bubbles attribute initialized to **true**"), so real user interaction
+always works and only the synthetic event was wrong. Fix:
+`new Event('change', { bubbles: true })`. (A Svelte-5 smoke test that
+drives a `<select>` or `<input type=checkbox>` without `bubbles` is a
+no-op by construction.)
+
+* Note: `window.__importWave.store` (the local recipe store) was added to
+  the debug hook to make the store-direct probe possible; it is
+  test-only and harmless in production.
+
+## 26. Speed package: CMA restarts out, rival budget halved, off-peak walk skip (2026-12-04)
+
+### 26.1 The complaint, and what the slowdown actually was
+
+User: after Phase B the spiky frames fit much better, but the overall fit
+speed dropped. Measured (solo, warm, T=4, no contention — the only honest
+ruler; the first corpus comparison was thrown out because it ran while a
+Docker build was on the same machine, inflating deltas to +3–4 s/frame):
+
+- **Quiet frames: unchanged** (00: 1.91 → 1.93 s).
+- **Spiky frames: +0.15…+0.8 s** (07 +0.26, 19 +0.15, 24 +0.80).
+- Per-phase attribution on frame 24 (CPU, new vs base `02a475c9`): the
+  Phase-B additions are the corner walk over the teeth vars (0 → 455 ms —
+  the teeth winner newly fires the §19 gate) and the teeth_rival
+  init+refine+CMA (≈180 ms); the giants (`rank` 6.8 s, `cmaes_main` 7.4 s
+  CPU) are identical to the base — pre-existing, not a regression.
+
+So "the overall slowdown" = the spiky-only machinery (§23 spike-CMA +
+corner walk, Phase-B rival + teeth-corner-walk) stacked on exactly the
+frames the user was testing.
+
+### 26.2 Levers — all corpus-gated (64-frame Roikat_6042, T=4, NPROC=2)
+
+1. **CMA restarts out of the default** — `WTEFIT_CMA_EVALS` default
+   1000 → **500**. With total = 500 the main keeps its floor
+   (`max(0.4·total, 500) = 500`, unchanged) and the restart budget is 0,
+   so `per = 0` fails the `per > 50` gate and the whole restart fan is
+   skipped. The plateau stop (25 gen / tol 1e-6) converges every main CMA
+   on the corpus in ~500–800 evals, and the restarts **never changed the
+   corpus winner in three generations of the corpus** (pre-§23 — §22,
+   post-§23, post-Phase-B): gate = 64/64 STRICT bit-identical to the
+   teethv4 baseline. Wall: the `cmaes_restart` bucket (up to 3.2 s CPU on
+   frame 24) is gone.
+2. **`WTEFIT_TEETHRIVAL_EVALS` 500 → 250** — the rival's CMA plateaus
+   below 250 evals on the entire corpus: 64/64 bit-identical (the `tr250`
+   run, which also corpus-verified the skip below).
+3. **Off-peak corner-walk skip** (the §25.9 code): for a peak whose amp
+   snaps to EXACTLY 0.0 (the wire default-omission, `q12_param(amp,−1,1)
+   == q12_param(0,−1,1)` — the same test `snapped()` uses), the pos/width
+   probes render a bit-identical row (0·exp = 0.0, the fast path), can
+   never beat the incumbent (strict `<`), and are skipped without
+   rendering. The `probes` diag counter keeps the legacy semantics
+   (counts in-range candidates regardless of the skip). On the current
+   corpus it saves nothing — all 22 teeth winners finish with 8 LIVE
+   peaks (the walk ignites the off ones) — pure insurance for
+   off-peak-heavy recipes.
+4. **T=8 re-verified and rejected**: 8 frames × 2 reps = 35.85 s (T=4)
+   vs 38.82 s (T=8) = **+8.3%**. Even with the nproc-token pool (§22) the
+   CMA population fans and cross-phase syncs lose on this machine. T=4
+   ships.
+5. **`WTEFIT_SPIKECMA_EVALS` 1500 → 500**: 64/64 bit-identical, but saves
+   zero wall (the plateau ends before 500) — left unchanged; the knob
+   stays for tuning.
+
+### 26.3 Result
+
+Final corpus (new defaults, no env): **64/64 bit-identical to teethv4**
+(metrics + config). Solo wall, best of 2, warm:
+
+| frame | base (§23) | teethv4 | **final** |
+|-------|-----------|---------|-----------|
+| 00    | 1.87 s    | 1.85 s  | **1.83 s**|
+| 04    | 5.81 s    | 5.03 s  | **4.16 s**|
+| 07    | 5.89 s    | 6.08 s  | **5.47 s**|
+| 19    | 3.88 s    | 4.10 s  | **3.62 s**|
+| 24    | 5.48 s    | 6.11 s  | **5.44 s**|
+
+- vs teethv4: sum 23.17 → 20.52 s (−11%) — every spiky frame reclaims its
+  Phase-B regression.
+- vs the pre-improvement base: 23.35 → 20.52 s (−12%) — the final
+  configuration is **faster than the baseline Phase B replaced**, while
+  carrying its quality.
+
+Service smoke: restarted onto the final binary (:8001); 04.wav over HTTP
+= 5.8 s (includes the one-time rank-cache warm on the first request after
+restart) and 07.wav warm = 5.7 s — **metrics bit-identical** to the
+corpus CLI in both (only `name`/`source` differ, the documented service
+behavior). UI Fit hint updated: ≈2–6 s (quiet ~2 s, spiky 8-voice up to
+~6 s).
+
+### 26.4 What remains, honestly
+
+The spiky-over-quiet premium is now mostly the §23 sharp-teeth machinery
+(spike-CMA ~0.2 s + corner walk ~0.2–0.4 s) plus the teeth rival
+(~0.1–0.2 s) — the price of the quality the user accepted. The giants
+(`rank`, `cmaes_main`) are untouched since the committed state; the next
+real lever there would be a corpus-gated search change (rescan φ-screen
+§21.3) with the usual sharp-teeth risk.

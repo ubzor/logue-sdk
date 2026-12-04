@@ -24,7 +24,10 @@
 // decodes the compact stream.
 
 import { deflate } from 'pako';
-import { WARP_META, WAVESHAPE_MODES, CZ_WINDOWS, SOURCE_TYPES } from './types';
+import {
+	WARP_META, WAVESHAPE_MODES, CZ_WINDOWS, SOURCE_TYPES,
+	TEETH_SIG_GRID, TEETH_SIG_DEFAULT, TEETH_PEAKS, teethWidthIdx, defaultTeethPeak,
+} from './types';
 import type { ParamSpec, WarpParams, WaveshapeMode, CzWindow, WarpType } from './types';
 
 // ---- catalog constants (mirror types.ts / osc_wte_doc.h) -------------------
@@ -41,7 +44,14 @@ const MAX_WARP_PARAMS = 16; // v2: was 9; Additive Ultra has 16 params
 // replaced by one 4-bit packed source count per wave (enabled sources
 // occupy slots 0..n-1; n=0 = empty wave). 4 bits instead of the planned
 // 3 because the count must also encode 0 (a 3-bit 1..8 field cannot).
-const WTE_WIRE_VERSION = 3; // must match WTE_WIRE_VERSION in osc_wte_wire.h
+// v4 (2026-12-04): the Teeth source (type 30) — after a source's standard
+// fields, a type-30 source carries a 24-bit non-default mask over its 24
+// teeth params + the non-default values (asc order). Classic shapes carry
+// no extra bits — their source layout is byte-identical to v3 (only the
+// version bytes differ). REPORT §25.
+const WTE_WIRE_VERSION = 4; // must match WTE_WIRE_VERSION in osc_wte_wire.h
+// The Teeth source type id (30 — index in SOURCE_TYPES / the 5-bit wire field).
+const TEETH_TYPE_IDX = SOURCE_TYPES.indexOf('Teeth');
 const WTE_WIRE_FLAG_DEFLATE = 0x01;
 
 // Catalog order (index == C++ type id). Mirror of WARP_TYPE_ORDER in
@@ -257,11 +267,42 @@ function writeWaveBits(w: BitWriter, wave: any | null, f: number): void {
   w.put(sc, 4);
   for (let s = 0; s < sc; s++) {
     const src = srcs[s];
-    w.put(sourceTypeIdx(src.type), 5); // 5-bit SOURCE type (NOT warpTypeIdx)
+    const tIdx = sourceTypeIdx(src.type);
+    w.put(tIdx, 5); // 5-bit SOURCE type (NOT warpTypeIdx)
     w.put(q8HarmonicQuant(src.harmonic), 8);
     w.put(q8PhaseQuant(src.phase), 8);
     w.put(q8GainQuant(src.gain), 8);
     w.put(q8BiasQuant(src.bias), 8);
+    // v4: the Teeth param block (type 30 ONLY — classic shapes stay
+    // byte-identical to v3 here). 24-bit non-default mask over the 24
+    // teeth params (p = peak·3 + field: 0 = pos q8-phase 8-bit, 1 = width
+    // 3-bit TEETH_SIG_GRID index, 2 = amp q12 [-1,1]), then the non-
+    // default values in ascending param order. Mirrors wte_wire_encode /
+    // wte_wire_decode 1:1 (defaults: pos 0.0, width grid[TEETH_SIG_DEFAULT],
+    // amp 0.0 = peak off).
+    if (tIdx === TEETH_TYPE_IDX) {
+      const peaks = src.teeth || [];
+      const ampDef = q12ParamQuant(0, -1, 1);
+      let mask = 0;
+      for (let p = 0; p < TEETH_PEAKS * 3; p++) {
+        const pk = peaks[(p / 3) | 0] ?? defaultTeethPeak();
+        const field = p % 3;
+        const q = field === 0 ? q8PhaseQuant(pk.pos)
+          : field === 1 ? teethWidthIdx(pk.width)
+          : q12ParamQuant(pk.amp, -1, 1);
+        const qDef = field === 0 ? 0 : field === 1 ? TEETH_SIG_DEFAULT : ampDef;
+        if (q !== qDef) mask |= 1 << p;
+      }
+      w.put(mask, 24);
+      for (let p = 0; p < TEETH_PEAKS * 3; p++) {
+        if (!(mask & (1 << p))) continue;
+        const pk = peaks[(p / 3) | 0] ?? defaultTeethPeak();
+        const field = p % 3;
+        if (field === 0) w.put(q8PhaseQuant(pk.pos), 8);
+        else if (field === 1) w.put(teethWidthIdx(pk.width), 3);
+        else w.put(q12ParamQuant(pk.amp, -1, 1), 12);
+      }
+    }
     // Per-source warp stack for source s (WaveConfig.perSourceWarp[s]).
     // The 3-bit psr_count field cannot carry 8 — 8 would be written as
     // 000b and DECODE as zero warps (a format bug; the format is

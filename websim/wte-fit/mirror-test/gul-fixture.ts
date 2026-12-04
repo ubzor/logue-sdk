@@ -5,7 +5,6 @@
 
 import {
 	newSource,
-	SOURCES_PER_WAVE,
 	WAVE_COUNT,
 } from '../../app/src/lib/editor/types';
 import type {
@@ -64,13 +63,12 @@ export function createDefaultWave(index: number): WaveConfig {
 		harmonic,
 		gain: gain / norm,
 	}));
-	while (srcs.length < SOURCES_PER_WAVE) srcs.push(newSource('Sine', false));
 	return {
 		name: `Wave ${index + 1}`,
 		sources: srcs,
 		combine: 'Sum',
 		modifiers: { invert: false, mirror: false },
-		perSourceWarp: Array.from({ length: SOURCES_PER_WAVE }, () => [] as WarpList),
+		perSourceWarp: srcs.map(() => [] as WarpList),
 		outputWarp: [] as WarpList,
 	};
 }

@@ -15,6 +15,7 @@ import {
 	WAVE_COUNT,
 	MAX_SOURCES_PER_WAVE,
 	newSource,
+	defaultTeeth,
 	newWarp,
 	defaultWarpParams,
 	newWarpId,
@@ -225,6 +226,11 @@ export class EditorStore {
 		const s = this.waves[waveIndex]?.sources[srcIndex];
 		if (s) {
 			s.type = type;
+			// Wire v4: a Teeth source carries the 8-peak bank — (re)create it
+			// on the way in (all peaks OFF) so the card editor has a bank to
+			// edit. Switching back to a classic type leaves the array in
+			// place (render-inert; the encoder skips non-Teeth sources).
+			if (type === 'Teeth' && !s.teeth) s.teeth = defaultTeeth();
 			this.bump();
 		}
 	}
@@ -238,6 +244,21 @@ export class EditorStore {
 		const s = this.waves[waveIndex]?.sources[srcIndex];
 		if (s) {
 			s[key] = value;
+			this.bump();
+		}
+	}
+
+	/** Wire v4 (REPORT §25): mutate one field of a Teeth source's peak bank. */
+	setTeethPeak(
+		waveIndex: number,
+		srcIndex: number,
+		peak: number,
+		field: 'pos' | 'width' | 'amp',
+		value: number
+	): void {
+		const s = this.waves[waveIndex]?.sources[srcIndex];
+		if (s?.teeth && peak >= 0 && peak < s.teeth.length) {
+			s.teeth[peak][field] = value;
 			this.bump();
 		}
 	}

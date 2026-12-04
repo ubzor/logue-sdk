@@ -669,6 +669,32 @@ namespace wte
                                  (int64_t)fl + (int64_t)hPart;
           v = mulberry32f(static_cast<uint32_t>(seed64)) * 2.f - 1.f;
         }
+        else if (src.type == WTE_SOURCE_TEETH)
+        {
+          // v4 Teeth (REPORT §24/§25): the per-peak bank — a sum of narrow
+          // circular-Gaussian peaks, independent of (t, h, p). JS golden
+          // (render.ts, f64 Math.exp): v = Σ_j amp_j·exp(−0.5·(d/σ_j)²)
+          // with d the circular point distance to round(pos_j·(points−1)).
+          // C++: wte_exp_neg_pos (committed wide-range fit, abs err ~3e-7,
+          // returns 0 for argument ≥ 16 — beyond d ≈ 5.66σ where the
+          // Gaussian is < 1.1e-7, below table noise).
+          float acc = 0.f;
+          const float n1 = (float)(points - 1U);
+          for (uint32_t j = 0; j < WTE_TEETH_PEAKS; j++)
+          {
+            const float amp = src.teeth[3 * j + 2];
+            if (amp == 0.f) continue;
+            const float posF = src.teeth[3 * j] * n1;
+            int32_t pos = (int32_t)(posF + 0.5f); // Math.round (posF >= 0)
+            int32_t d = (int32_t)i - pos;
+            if (d < 0) d = -d;
+            if (d > (int32_t)points - d) d = (int32_t)points - d;
+            const float sig = src.teeth[3 * j + 1];
+            const float u = (float)d / sig;
+            acc += amp * wte_exp_neg_pos(0.5f * u * u);
+          }
+          v = acc;
+        }
         else
         {
           v = source_shape(src.type, t, src.harmonic, src.phase);

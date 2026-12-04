@@ -13,7 +13,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const W = require(path.join(here, '..', 'mirror-test', 'bundle.cjs'));
-const { renderWave, WAVESHAPE_MODES, CZ_WINDOWS, WARP_META } = W;
+const { renderWave, WAVESHAPE_MODES, CZ_WINDOWS, WARP_META, TEETH_SIG_GRID, TEETH_SIG_DEFAULT, teethWidthIdx } = W;
 
 const [recipePath, frameArg, snap] = process.argv.slice(2);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -35,6 +35,24 @@ function snapNum(wtype, key, v, bitsInteger) {
 	return spec.min + clamp(Math.round(t * 4095), 0, 4095) / 4095 * (spec.max - spec.min);
 }
 
+function snapTeethPeak(pk) {
+	// pos -> q8 phase grid (default 0.0 -> exact 0); width -> sig grid
+	// (default idx -> exact grid value); amp -> q12 [-1,1] (default 0.0 =
+	// peak OFF -> exact 0.0, the wire default-omission semantics). Mirrors
+	// Rust RenderCfg::snapped() teeth branch 1:1.
+	const q = (v, lo, hi) => {
+		const t = clamp(hi > lo ? (v - lo) / (hi - lo) : 0, 0, 1);
+		return clamp(Math.round(t * 4095), 0, 4095);
+	};
+	const dq = (qq, lo, hi) => lo + qq / 4095 * (hi - lo);
+	const qp = clamp(Math.round(clamp(pk.pos, 0, 1) * 255), 0, 255);
+	pk.pos = qp === 0 ? 0 : qp / 255;
+	const wi = teethWidthIdx(pk.width);
+	pk.width = wi === TEETH_SIG_DEFAULT ? TEETH_SIG_GRID[TEETH_SIG_DEFAULT] : TEETH_SIG_GRID[wi];
+	const qa = q(pk.amp, -1, 1);
+	pk.amp = qa === q(0, -1, 1) ? 0 : dq(qa, -1, 1);
+}
+
 function snapConfig(cfg, bitsInteger) {
 	const c = JSON.parse(JSON.stringify(cfg));
 	for (const s of c.sources) {
@@ -43,6 +61,9 @@ function snapConfig(cfg, bitsInteger) {
 		s.phase = snapSourceParam(s.phase, 'phase');
 		s.gain = snapSourceParam(s.gain, 'gain');
 		s.bias = snapSourceParam(s.bias, 'bias');
+		if (s.type === 'Teeth' && Array.isArray(s.teeth)) {
+			for (const pk of s.teeth) snapTeethPeak(pk);
+		}
 	}
 	const snapList = (list) => {
 		for (const w of list) {

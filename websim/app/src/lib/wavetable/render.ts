@@ -22,7 +22,9 @@ function mulberry32(seed: number): () => number {
 }
 
 type SourceFn = (t: number, harmonic: number, phase: number) => number;
-const SOURCE_FNS: Record<SourceType, SourceFn> = {
+// 'Teeth' is NOT a (t, h, p) shape — it is a per-peak bank (wire v4,
+// REPORT §25) handled with its own branch in renderWave.
+const SOURCE_FNS: Record<Exclude<SourceType, 'Teeth'>, SourceFn> = {
 	Sine: (t, h, p) => Math.sin(TAU * (h * t + p)),
 	Triangle: (t, h, p) => tri(h * t + p),
 	Saw: (t, h, p) => 2 * frac(h * t + p) - 1,
@@ -209,6 +211,24 @@ export function renderWave(config: WaveConfig, points: number, frameIndex = 0): 
 				const seed = frameIndex * 7919 + src.harmonic * 131;
 				const rng = mulberry32(seed + Math.floor(t * 256));
 				v = rng() * 2 - 1;
+			} else if (src.type === 'Teeth') {
+				// v4 per-peak bank (REPORT §25) — the GOLDEN semantics
+				// (f64 Math.exp, circular point distance to
+				// round(pos·(points−1))). Mirrored by C++
+				// (wte_exp_neg_pos) and the Rust fitter (std exp).
+				v = 0;
+				const n1 = points - 1;
+				const peaks = src.teeth ?? [];
+				for (let j = 0; j < peaks.length; j++) {
+					const amp = peaks[j].amp;
+					if (amp === 0) continue;
+					const pos = Math.round(peaks[j].pos * n1);
+					let d = i - pos;
+					if (d < 0) d = -d;
+					if (d > points - d) d = points - d;
+					const u = d / peaks[j].width;
+					v += amp * Math.exp(-0.5 * u * u);
+				}
 			} else {
 				v = SOURCE_FNS[src.type](t, src.harmonic, src.phase);
 			}

@@ -32,8 +32,39 @@ static constexpr uint8_t WTE_WAVE_COUNT = 16U;
 // packed source count; the doc keeps the per-slot enabled flags, so a
 // 4-voice GUL frame is simply 4 enabled + 4 disabled slots).
 static constexpr uint8_t WTE_SOURCES_PER_WAVE = 8U;
-// The 30 usable source shapes (index == type id, order matches types.ts).
-static constexpr uint8_t WTE_SOURCE_COUNT = 30U;
+// The 31 usable source shapes (index == type id, order matches types.ts):
+// the 30 classic shapes + Teeth (type 30, wire v4 — the per-peak bank for
+// spiky waves, REPORT §24/§25).
+static constexpr uint8_t WTE_SOURCE_COUNT = 31U;
+static constexpr uint8_t WTE_SOURCE_TEETH = 30U;
+
+// The Teeth source (type 30): a bank of N narrow circular-Gaussian peaks —
+// the per-peak primitive the Roikat corpus probe measured a 2–12× headroom
+// for on the spiky class (REPORT §24). Each peak carries (position on the
+// q8 phase grid, width = a σ-grid index, amplitude q12 [-1,1]); the source
+// row is Σ_j amp_j · exp(−0.5·(d/σ_j)²) with d the circular point distance.
+// Fixed N with amplitude 0 ⇒ peak OFF keeps tooth appearance/disappearance
+// continuous across the morph (no slot pop).
+static constexpr uint8_t WTE_TEETH_PEAKS = 8U;
+// 24 = 3 (pos / width / amp) × 8 peaks. Parameter index = peak·3 + field
+// (0=pos phase 0..1, 1=width σ float (a grid value), 2=amp −1..1).
+static constexpr uint8_t WTE_TEETH_PARAMS = 3U * WTE_TEETH_PEAKS;
+// The width grid (σ, in render-grid points): 9 steps, 3-bit index on the
+// wire. v4 FORMAT CONSTANT — mirrored 1:1 in types.ts (TEETH_SIG_GRID) and
+// wte-fit (types.rs TEETH_SIG_GRID); changing it is a wire format change.
+static const float kTeethSigGrid[9] = {0.30f, 0.50f, 0.75f, 1.00f, 1.50f, 2.20f, 3.50f, 5.60f, 9.00f};
+// The catalog default width index (σ = 1.0) — the default-omission anchor.
+static constexpr uint8_t WTE_TEETH_SIG_DEFAULT = 3U;
+
+// Quantization rule (deterministic, mirrored 1:1 in types.ts / wte-fit):
+// the index of the FIRST grid value that is >= sig (exact grid values map to
+// themselves; midpoints round UP; below the grid → 0, above → 8).
+inline uint8_t wte_teeth_width_idx(float sig)
+{
+  for (uint8_t i = 0; i < 9U; i++)
+    if (sig <= kTeethSigGrid[i]) return i;
+  return 8U;
+}
 // The 15 warp types (index == type id, order matches types.ts).
 static constexpr uint8_t WTE_WARP_COUNT = 16U;
 // The 6 combine methods.
@@ -185,11 +216,17 @@ inline void wte_default_warp_params(uint8_t type, float *out, uint8_t n)
 struct WTESourceDoc
 {
   uint8_t enabled;  // 0/1
-  uint8_t type;     // 0..29 (WTE source shape)
+  uint8_t type;     // 0..30 (WTE source shape; 30 = Teeth)
   float harmonic;   // 1..16 (dominant partial / repetition factor)
   float phase;      // 0..1 (phase offset, fraction of a period)
   float gain;       // 0..2 (amplitude multiplier)
   float bias;       // -1..+1 (vertical DC offset)
+  // Teeth-only (type 30): peak j (0..7) at [3j] = position (phase 0..1, q8
+  // grid), [3j+1] = width σ (a kTeethSigGrid value), [3j+2] = amplitude
+  // (-1..1, q12 grid). Unused (zero) for the classic 30 shapes — the
+  // renderer never reads it for them. The fitter/UI convention for a Teeth
+  // source: h=1 p=0 g=1 b=0 (identity post-processing).
+  float teeth[WTE_TEETH_PARAMS];
 };
 
 // A warp instance. Order in the stack = order of application (top to
@@ -332,6 +369,7 @@ inline void wte_default_wave(uint8_t index, WTEWaveDoc *w)
     s->phase = 0.f;
     s->gain = (norm > 0.f) ? (r.gain / norm) : 0.f;
     s->bias = 0.f;
+    for (uint8_t p = 0; p < WTE_TEETH_PARAMS; p++) s->teeth[p] = 0.f;
   }
   w->combine = WTE_COMBINE_SUM;
   w->invert = 0U;
