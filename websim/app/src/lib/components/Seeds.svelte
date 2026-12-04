@@ -1,6 +1,7 @@
 <!-- Seeds — the local 16-wave wavetable seed store (prisma/dev.db,
-     populated by scripts/make_seed.mjs). One click loads a saved seed into
-     the Wavetable editor (editor.setWaves). Read-only from the UI side. -->
+     populated by scripts/make_seed.mjs). Selecting a seed in the dropdown
+     loads it into the Wavetable editor immediately (editor.setWaves).
+     Read-only from the UI side. -->
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { editor } from '$lib/editor/store.svelte';
@@ -83,20 +84,18 @@
 		<select
 			class="select select-xs"
 			bind:value={selId}
-			title="Saved 16-wave seeds (64-frame tables reduced by FPS, fitted to WaveConfig, packed into the device wire-v4 document)"
+			onchange={() => void load()}
+			title="Saved 16-wave seeds (64-frame tables reduced by FPS, fitted to WaveConfig, packed into the device wire-v5 document). Selecting one loads it into the table immediately."
 			style="max-width: 320px"
 		>
 			{#each seeds as s (s.id)}
 				<option value={s.id}>{s.name} · {s.packetBytes} B · rel {meanRel(s).toFixed(1)}%</option>
 			{/each}
 		</select>
-		<button type="button" class="btn btn-primary btn-xs" disabled={selId == null || busy} onclick={() => void load()}>
-			{busy ? '…' : 'Load into table'}
-		</button>
 		{#if sel()}
 			<span
 				class="badge badge-soft badge-sm font-mono"
-				title={"Wire-v4 16-wave document (the «сид» for the device). Source frames: " +
+				title={"Wire-v5 16-wave document (the «сид» for the device). Source frames: " +
 					sel().selectedIndices.map((i) => String(i).padStart(2, '0')).join(', ') +
 					"\nPer-wave rel %: " + sel().metrics.map((m) => `${m.idx}:${m.rel.toFixed(1)}`).join(' ')}
 			>

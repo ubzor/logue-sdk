@@ -85,8 +85,8 @@
 	// State is plain Svelte ($state) — the flyonui JS tab plugin is NOT used;
 	// we just toggle .tab-active on the button and .hidden on the other panel
 	// (the plugin only adds ARIA/active-tab: sugar, which we set statically
-	// below). SSR-safe default: "import" (Import Wave is the landing tab).
-	let tab = $state('import');
+	// below). SSR-safe default: "wavetable" (the Wavetable tab is the landing tab).
+	let tab = $state('wavetable');
 
 	// Scope: два canvas-осциллографа (time-domain + FFT). Рефы через bind:this;
 	// подписываемся на $audioController — когда AudioHost опубликует
