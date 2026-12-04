@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <string>
 
 // Host-only: the production osc_api.h pulls in utils/fixed_math.h on
 // non-EMSCRIPTEN builds — and the wasm build therefore NEVER compiles it
@@ -172,6 +173,49 @@ int b64_decode(const char *in, uint8_t *out, size_t cap)
   return (int)n;
 }
 
+bool load_packet(const char *path, std::vector<uint8_t> &out)
+{
+  if (std::strncmp(path, "b64:", 4) == 0)
+  {
+    const char *b64 = path + 4;
+    out.resize(std::strlen(b64) / 4 * 3 + 4);  // upper bound on decoded size
+    const int n = b64_decode(b64, out.data(), out.size());
+    if (n < 0)
+    {
+      std::fprintf(stderr, "error: bad base64 in '--packet b64:...'\n");
+      return false;
+    }
+    out.resize((size_t)n);
+    return true;
+  }
+
+  const bool from_stdin = (path[0] == '-' && path[1] == '\0');
+  std::FILE *f = from_stdin ? stdin : std::fopen(path, "rb");
+  if (!from_stdin && !f)
+  {
+    std::fprintf(stderr, "error: cannot open packet file '%s'\n", path);
+    return false;
+  }
+
+  out.resize(4096);
+  size_t total = 0;
+  while (total < (1U << 20))
+  {
+    if (total == out.size()) out.resize(out.size() * 2);
+    const size_t got = std::fread(out.data() + total, 1, out.size() - total, f);
+    total += got;
+    if (got == 0) break;  // EOF (or read error)
+  }
+  if (!from_stdin) std::fclose(f);
+  if (total == 0)
+  {
+    std::fprintf(stderr, "error: empty packet on %s\n", from_stdin ? "stdin" : "file");
+    return false;
+  }
+  out.resize(total);
+  return true;
+}
+
 // --packet SOURCE: load the full serialized wire packet (11-byte header +
 // raw-deflate body) and decode it with the production decoder
 // wte_wire_decode (magic/version/flags/crc32/inflate/bitstream — all of it).
@@ -189,71 +233,8 @@ int b64_decode(const char *in, uint8_t *out, size_t cap)
 int run_packet(const char *path)
 {
   std::vector<uint8_t> buf;
-
-  if (std::strncmp(path, "b64:", 4) == 0)
-  {
-    const char *b64 = path + 4;
-    buf.resize(std::strlen(b64) / 4 * 3 + 4);  // upper bound on decoded size
-    const int n = b64_decode(b64, buf.data(), buf.size());
-    if (n < 0)
-    {
-      std::fprintf(stderr, "error: bad base64 in '--packet b64:...'\n");
-      return 2;
-    }
-    buf.resize((size_t)n);
-  }
-  else
-  {
-    const bool from_stdin = (path[0] == '-' && path[1] == '\0');
-    std::FILE *f = from_stdin ? stdin : std::fopen(path, "rb");
-    if (!from_stdin && !f)
-    {
-      std::fprintf(stderr, "error: cannot open packet file '%s'\n", path);
-      return 2;
-    }
-
-    if (from_stdin)
-    {
-      // Packets are tiny (<= WTE_WIRE_COMPRESSED_MAX + header); grow until
-      // EOF, hard-capped at 1 MB so a stray pipe cannot OOM the harness.
-      buf.resize(4096);
-      size_t total = 0;
-      while (total < (1U << 20))
-      {
-        if (total == buf.size()) buf.resize(buf.size() * 2);
-        const size_t got =
-            std::fread(buf.data() + total, 1, buf.size() - total, f);
-        total += got;
-        if (got == 0) break;  // EOF (or read error)
-      }
-      buf.resize(total);
-      if (total == 0)
-      {
-        std::fprintf(stderr, "error: empty packet on stdin\n");
-        return 2;
-      }
-    }
-    else
-    {
-      std::fseek(f, 0, SEEK_END);
-      const long sz = std::ftell(f);
-      std::fseek(f, 0, SEEK_SET);
-      if (sz <= 0)
-      {
-        std::fclose(f);
-        std::fprintf(stderr, "error: packet file '%s' is empty\n", path);
-        return 2;
-      }
-      buf.resize((size_t)sz);
-      if (std::fread(buf.data(), 1, buf.size(), f) != buf.size())
-      {
-        std::fclose(f);
-        std::fprintf(stderr, "error: short read on packet file '%s'\n", path);
-        return 2;
-      }
-      std::fclose(f);
-    }
-  }
+  if (!load_packet(path, buf))
+    return 2;
 
   WTEDoc doc;
   if (!wte_wire::wte_wire_decode(buf.data(), buf.size(), &doc))
@@ -264,6 +245,135 @@ int run_packet(const char *path)
     return 2;
   }
   return render_to_stdout(doc);
+}
+
+// Shared packet loader: fills `out` with the raw packet bytes from SOURCE
+// (FILE / - (stdin) / b64:DATA). Returns false (and prints) on error.
+
+// --dump SOURCE: decode the packet with the production decoder and print the
+// WHOLE decoded WTEDoc as JSON (all 16 waves, all 8 slots, post-dequant
+// floats). Machine-readable: the round-trip tests compare it against the TS
+// encoder's expected dequantized document field-by-field.
+// --reencode SOURCE: decode the packet, then re-ENCODE the decoded doc with
+// the production encoder (wte_wire_encode). Prints the re-encoded compact
+// stream as hex. If the decode is faithful (every field at the wire's
+// quantization level), the re-encoded stream is BYTE-IDENTICAL to the
+// original packet body — a strong round-trip invariant.
+int run_reencode(const char *path)
+{
+  std::vector<uint8_t> buf;
+  if (!load_packet(path, buf)) return 2;
+
+  WTEDoc doc;
+  if (!wte_wire::wte_wire_decode(buf.data(), buf.size(), &doc))
+  {
+    std::fprintf(stderr,
+                 "error: wte_wire_decode failed (bad magic/version, crc32 "
+                 "mismatch, inflate error, or bitstream overflow)\n");
+    return 2;
+  }
+  uint8_t compact[wte_wire::WTE_WIRE_COMPACT_MAX];
+  const uint32_t n = wte_wire::wte_wire_encode(&doc, compact, sizeof(compact));
+  if (n == 0)
+  {
+    std::fprintf(stderr, "error: wte_wire_encode failed (overflow)\n");
+    return 2;
+  }
+  for (uint32_t i = 0; i < n; i++) std::printf("%02x", compact[i]);
+  std::printf("\n");
+  return 0;
+}
+
+int run_dump(const char *path)
+{
+  std::vector<uint8_t> buf;
+  if (!load_packet(path, buf)) return 2;
+
+  WTEDoc doc;
+  if (!wte_wire::wte_wire_decode(buf.data(), buf.size(), &doc))
+  {
+    std::fprintf(stderr,
+                 "error: wte_wire_decode failed (bad magic/version, crc32 "
+                 "mismatch, inflate error, or bitstream overflow)\n");
+    return 2;
+  }
+
+  std::string j = "{\"waves\":[";
+  char num[64];
+  for (uint32_t f = 0; f < WTE_WAVE_COUNT; f++)
+  {
+    const WTEWaveDoc &w = doc.waves[f];
+    if (f) j += ",";
+    j += "{\"combine\":"; j += std::to_string(w.combine);
+    j += ",\"invert\":"; j += std::to_string(w.invert);
+    j += ",\"mirror\":"; j += std::to_string(w.mirror);
+    j += ",\"sc\":";
+    {
+      uint32_t n = 0;
+      for (uint32_t s = 0; s < WTE_SOURCES_PER_WAVE; s++) if (w.sources[s].enabled) n++;
+      j += std::to_string(n);
+    }
+    j += ",\"sources\":[";
+    for (uint32_t s = 0; s < WTE_SOURCES_PER_WAVE; s++)
+    {
+      const WTESourceDoc &src = w.sources[s];
+      if (s) j += ",";
+      j += "{\"en\":"; j += std::to_string(src.enabled);
+      j += ",\"type\":"; j += std::to_string(src.type);
+      j += ",\"h\":"; std::snprintf(num, sizeof(num), "%.9g", (double)src.harmonic); j += num;
+      j += ",\"p\":"; std::snprintf(num, sizeof(num), "%.9g", (double)src.phase); j += num;
+      j += ",\"g\":"; std::snprintf(num, sizeof(num), "%.9g", (double)src.gain); j += num;
+      j += ",\"b\":"; std::snprintf(num, sizeof(num), "%.9g", (double)src.bias); j += num;
+      if (src.type == WTE_SOURCE_TEETH)
+      {
+        j += ",\"teeth\":[";
+        for (uint32_t p = 0; p < WTE_TEETH_PARAMS; p++)
+        {
+          if (p) j += ",";
+          std::snprintf(num, sizeof(num), "%.9g", (double)src.teeth[p]);
+          j += num;
+        }
+        j += "]";
+      }
+      j += ",\"psr\":[";
+      for (uint32_t k = 0; k < w.psr_cnt[s]; k++)
+      {
+        const WTEWarpDoc &wr = w.psr[s][k];
+        if (k) j += ",";
+        j += "{\"type\":"; j += std::to_string(wr.type);
+        j += ",\"en\":"; j += std::to_string(wr.enabled);
+        j += ",\"params\":[";
+        for (uint32_t p = 0; p < WTE_MAX_WARP_PARAMS; p++)
+        {
+          if (p) j += ",";
+          std::snprintf(num, sizeof(num), "%.9g", (double)wr.params[p]);
+          j += num;
+        }
+        j += "]}";
+      }
+      j += "]}";
+    }
+    j += "],\"out\":[";
+    for (uint32_t k = 0; k < w.out_cnt; k++)
+    {
+      const WTEWarpDoc &wr = w.out[k];
+      if (k) j += ",";
+      j += "{\"type\":"; j += std::to_string(wr.type);
+      j += ",\"en\":"; j += std::to_string(wr.enabled);
+      j += ",\"params\":[";
+      for (uint32_t p = 0; p < WTE_MAX_WARP_PARAMS; p++)
+      {
+        if (p) j += ",";
+        std::snprintf(num, sizeof(num), "%.9g", (double)wr.params[p]);
+        j += num;
+      }
+      j += "]}";
+    }
+    j += "]}";
+  }
+  j += "]}";
+  std::printf("%s\n", j.c_str());
+  return 0;
 }
 
 } // namespace
@@ -283,7 +393,8 @@ int main(int argc, char **argv)
     {
       std::fprintf(stderr,
                    "usage: %s --builtin {sine1|tri1|square1}\n"
-                   "       %s --packet FILE | - | b64:DATA\n",
+                   "       %s --packet FILE | - | b64:DATA\n"
+                   "       %s --dump FILE | - | b64:DATA\n"                   "       %s --reencode FILE | - | b64:DATA\n",
                    argv[0], argv[0]);
       return 1;
     }
@@ -291,10 +402,15 @@ int main(int argc, char **argv)
   }
   if (argc == 3 && std::strcmp(argv[1], "--packet") == 0)
     return run_packet(argv[2]);
+  if (argc == 3 && std::strcmp(argv[1], "--dump") == 0)
+    return run_dump(argv[2]);
+  if (argc == 3 && std::strcmp(argv[1], "--reencode") == 0)
+    return run_reencode(argv[2]);
 
   std::fprintf(stderr,
                "usage: %s --builtin {sine1|tri1|square1}\n"
-               "       %s --packet FILE | - | b64:DATA\n",
+               "       %s --packet FILE | - | b64:DATA\n"
+               "       %s --dump FILE | - | b64:DATA\n"               "       %s --reencode FILE | - | b64:DATA\n",
                argv[0], argv[0]);
   return 1;
 }

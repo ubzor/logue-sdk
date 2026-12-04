@@ -2946,3 +2946,234 @@ The spiky-over-quiet premium is now mostly the §23 sharp-teeth machinery
 (`rank`, `cmaes_main`) are untouched since the committed state; the next
 real lever there would be a corpus-gated search change (rescan φ-screen
 §21.3) with the usual sharp-teeth risk.
+
+## 27. Seed compression: ε-prune, the template verdict, and wire v5 entropy coding (2026-12-04)
+
+Goal: store as many fitted wavetables as possible in the OSC unit's 48 KB
+firmware budget («за каждый байт стоит бороться»). Per table = one 16-wave
+«сид»: 16 fits packed into the DEVICE wire document. Two independent levers:
+make the RECIPES smaller (fitter) and make the PACKING tighter (wire format).
+
+### 27.1 Levers tried, in order
+
+1. **ε-prune** (fitter-only) — shipped.
+2. **Template mode** (shared mechanism across the 16 waves) — measured DEAD.
+3. **Field coding** (entropy-code the bitstream) — prototype measured
+   −14–15% on real tables → became wire v5, full-stack.
+
+### 27.2 size_prune (shipped, fitter-only)
+
+`fit.rs`: after the main pipeline, a greedy fixpoint on the SNAPPED cfg
+removes parameters whose removal changes the row by ≤ ε in L∞, lowest-delta
+first, fixed scan order, strict `<` on ties, no RNG (deterministic; T-
+invariant). Shipped default is the RELATIVE budget
+`ε = max(WTEFIT_SIZEPRUNE_ABS=1e-3, WTEFIT_SIZEPRUNE_REL=5e-3·targetRms)` —
+an absolute signal budget (a fraction of the tiny current rmsErr would be a
+fraction of a fraction; the absolute form survived the corpus gate, the
+fraction-of-rmsErr form did not). `WTEFIT_SIZEPRUNE=0` → bit-identical to
+pre-§27. Contract: additive `MetricsJson.sizePruned` (number of params
+pruned, `#[serde(default)]`).
+
+Corpus gate (64, T=4, NPROC=2 vs the pre-prune run): mean rel +0.015 pp,
+worst +0.328 pp, 7 improved / 34 same / 23 worse (all within the ε budget) —
+accepted. The pruned recipes are strictly smaller in wire bytes; the quality
+cost is below the fit's own plateau tolerance.
+
+### 27.3 Template mode — killed by data
+
+Hypothesis: the 16 waves of a table share a mechanism (same source types /
+harmonic layout), so fit wave i against an ANCHOR layout (mean recipe) with
+only per-wave scalars free. `wtefit-template` bin: `wtefit-template
+<anchor.fit.json> [--opt <dir>] -- <frame.wav>...` writes FitOutput-shaped
+`<frame>.template.json`.
+
+Measured on the first table (anchor = the mean-recipe fit) AND on the 6042
+corpus (anchor = frame 0): **mean rel +73.32 pp** (anchor-fit vs free-fit),
+16/16 table waves worse, 63/64 corpus frames worse, and the fitted layouts
+came back **distinct in 16/16 (table) and 63/64 (corpus)** of the cases —
+the mechanism does not share. The wavetable's 16 frames are 16 genuinely
+different mechanisms (that is the point of a wavetable). Template mode is a
+measured dead end; the bin stays as a diagnostic.
+
+### 27.4 Field-coding prototype → wire v5
+
+The v4 seed bitstream is dominated by near-constant fields: source types
+(repeat over 16 waves), warp types, warp-param values near catalog defaults,
+teeth masks that are mostly zero. Prototype (TS-only, offline) measured:
+- byte compressors (deflate/lzma over the v4 bytes) — at the Shannon limit,
+  nothing to win (the v4 stream is already raw-deflated once);
+- inter-wave deltas — no win (waves are too different, §27.3);
+- **field-level entropy coding: −14–15% on real tables** → wire v5.
+
+### 27.5 Wire v5 spec (full-stack: C++ / TS / Python×2 / Rust-consumed)
+
+Magic `57 54 05`, version 5; the C++ decoder REJECTS v4. Header is the
+same 11 bytes (magic 3 | version 1 | flags 1 | crc32 4 LE over the COMPACT
+stream | raw_len 2 LE). The compact stream:
+
+1. **Huffman code-LENGTH tables**: 31 source symbols × 4 bits + 16 warp
+   symbols × 4 bits = 188 bits (0 = absent). The canonical CODES are rebuilt
+   identically on both sides from the lengths (the DEFLATE construct —
+   RFC 1951 §3.2.2), so only the lengths travel.
+2. Per wave: `combine(3) | invert(1) | mirror(1) | source_count(4)`.
+3. Per source: `HUFF(srcType) | harmonic(8) | phase(8) | gain(8) | bias(8)`,
+   then for type 30 (Teeth) the teeth block, then `psr_count(3)` + per-source
+   WARPs, and finally `out_count(4)` + output WARPs.
+4. **WARP** = `HUFF(type) | enabled(1) | SPARSE-MASK | Δ-VALUES`.
+   SPARSE-MASK: `flag(1)`; flag=1 → `k(4)` + k × 4-bit set-bit indices
+   (encoder uses sparse iff k ≤ 3); flag=0 → raw 16-bit mask.
+   Δ-VALUES (per set param, ascending): `D = q − qdef ≠ 0`, coded
+   `01|sign(1)|mag(5)` (|D| ≤ 31), `10|sign(1)|mag(7)` (≤ 127), `11|raw(12)`.
+   (qdef = the param's catalog default quantized in its [lo,hi) range;
+   D = 0 is exactly the mask-omitted case → decodes to the EXACT default.)
+5. **Teeth block** = SPARSE-MASK (flag=1 → `k(5)` + k × 5-bit indices, else
+   raw 24) then per set param (peak-major pos/width/amp): `pos raw 8`,
+   `width raw 4` (v5 — §27.8), `amp Δ-coded` (qdef = q12(0.0) = 2048; an
+   omitted amp decodes to EXACTLY 0.0 — the Phase B «or the morph leaks»
+   semantics, mirrored 1:1 in every decoder).
+
+`WTE_WIRE_COMPACT_MAX` stays 20480. Classic (non-Teeth) documents are
+smaller or equal in every measured case; the GUL classic fixture shrank
+230 → 229 B (v4 → v5, outer-deflate win, §27.6).
+
+### 27.6 Hybrid outer deflate
+
+The coded stream is already near the document's entropy, so a second
+deflate pass usually adds overhead — except on zero-heavy documents where
+the Huffman tables + run of empty waves compress further. Measured:
+GUL raw v5 = 301 B vs deflated = **229 B** (deflate wins); fit tables raw
+wins (deflate adds ~+5 B). Decision: **hybrid** — the TS encoder picks the
+SMALLER of raw vs pako raw-deflate (level 9, windowBits −15) per document
+and sets flags bit0. The C++/Python encoders ALWAYS emit raw (no deflate
+compressor on the device side — miniz tinfl is inflate-only), so device-
+produced packets are always flags=0; the decoder handles both via the flag.
+CRC and raw_len always describe the COMPACT stream (post-inflate), so the
+integrity check is format-independent.
+
+### 27.7 Canonical Huffman — and the bug the cross-check caught
+
+Code assignment: `next_code[1] = 0; next_code[len+1] = (first_code[len] +
+count[len]) << 1`, symbols in index order within a length; the length
+builder's merge tie-break is (frequency asc, creation-order asc) so the
+same multiset of frequencies yields the same tree on every implementation.
+The first attempt used a wrong `next_code` recurrence — the TS↔C++
+cross-check (compact byte-identity via `wte_harness --reencode`) caught it
+on the first 5-document run; after the fix all 5 documents byte-identical.
+Lesson: with three implementations of a bit format, a byte-identity cross-
+check is the only real spec — keep it in the tree (`v5_cross.mjs`,
+`v5_py_cross.mjs`).
+
+### 27.8 Teeth width 3 → 4 bits: the silent truncation bug
+
+v4 wrote the teeth WIDTH (the index into the 9-entry σ grid 0.3…9.0) in
+**3 bits**. `put(8, 3)` truncates: idx 8 (σ = 9.0) → `000` = idx 0 (σ = 0.3)
+— a 30× narrower peak. All four encoders (C++/TS/Python×2) truncated
+identically, both decoders read back the truncated value, and the fitter
+actually USES idx 8 (frame 04's widest peak) — so every byte-identity check
+passed while the device rendered a corrupted peak.
+
+Found by three_way triage: 04.json FAILED at 3.386e-2 (far beyond LUT
+noise). The C++-decoded doc showed peak-2 width = 0.3 while the config said
+9.0 — yet the re-encode was byte-identical. A bit-level walk of the stream
+(independent Python reader + direct C++ decode probe) showed the stream
+itself contained `000`: the corruption happened in the ENCODERS, not the
+decoder. Fix (v5, before ship — the format is free to change): width field
+**4 bits** in all four implementations; the C++ decoder clamps the index to
+< 9 for corrupt-data robustness. After the fix: 04 3.386e-2 → 6.6e-5,
+07 2.992e-2 → 1.1e-4 (three_way), corpus re-encoded, all cross-checks back
+to byte-identity. (The fitter and JS golden always kept the full 9-entry
+grid — only the wire truncated; that asymmetry is exactly what made the
+bug visible to a 3-way parity gate and invisible to every byte check.)
+
+### 27.9 Default-omission semantics and the JS wire-snap model gap
+
+Wire semantics (Key Learning #7): a param whose q12 equals its catalog
+default's q12 is OMITTED and decodes to the EXACT default — not
+dequant(qdef). For the [−1,1] additive amplitudes the default 0.0 sits at
+qdef = 2048 whose dequant is +1/4095 ≈ 2.44e-4: an omitted amp decodes to
+exactly 0.0, while a naive dequant gives 2.44e-4.
+
+The C++ decoder and the Python dq (sweep golden) implement this; the
+jsrender.mjs **'wire' snap did not** (it dequantized qdef → 2.44e-4). That
+model gap, not any C++ bug, produced the remaining three_way FAILs:
+`fm` 5.65e-3 (the FM Ratio default q → ΔRatio 2.44e-4 amplified by the FM
+gain Index·TAU·TAU ≈ 23×), `add16` 8.8e-4 / `add32` 7.1e-4 (additive amps
+on the default grid, amplified by Mix), `04` 1.05e-3 (three Ultra amps of
+2.44e-4). Fix: the 'wire' snap now applies the omission semantics
+(`snapNum(..., wire=true)` → returns the exact catalog default when
+q == qdef). The **fitter** snap (Rust, and the 'fitter' JS snap) DELIBERATELY
+does NOT apply them — the documented 1-q12-step self-consistency detail
+(≤ ~8e-3, Key Learnings/known limitations); changing it would move every
+fit and is not part of this package.
+
+### 27.10 three_way.py gate restructure
+
+With the wire snap device-faithful, the comparisons split cleanly:
+
+- **parity gate** = C++ vs JS(wire): both sides now model the device →
+  ≤ `TOL_CPP = 5e-4`, OR ≤ the recipe's documented residual cap.
+- **mirror gate** = Rust vs JS(fitter-snap): bit-tight (< 1e-9) — both are
+  the fitter's own model.
+- **informational** = C++ vs {Rust, JS(fitter-snap)}: bounds the fitter's
+  device model (the documented 1-q12 detail amplified by warp gains — up to
+  5.65e-3 on `fm`); a C++ formula bug still shows in the parity row.
+
+`recipe_caps` mirrors `sweep.py::recipe_caps` (FM LUT-amplified
+THRESH + Index·TAU·LUT_ERR; Exponent p>1 THRESH + p·LUT_ERR; Waveshape-Tahn
+3e-2; 'Bit Crush' source 2⁻³ + THRESH) plus one GENERALIZATION: the
+Bitcrush warp level-straddle cap `2^(1−bits) + THRESH` applies to ANY bit
+count. sweep.py restricts it to bits ≤ 4.5 only because its recipe set never
+straddled a bin boundary at higher bit counts; the class is
+bit-count-independent — corpus frame 11 (Bits=8) demonstrates it: the
+whole diff is exactly one bin (2⁻⁷ = 7.8125e-3) at one point (the f32
+pre-crush value and the f64 pre-crush value land in adjacent bins).
+
+Result: 17 recipes = **16 PASS + 1 RESIDUAL** (11.json, Bitcrush bits=8,
+measured 7.812e-3 ≤ cap 8.312e-3). Parity row is at LUT level everywhere
+(≤ 1.69e-4 on the corpus fits).
+
+### 27.11 Gates (all green)
+
+- **Cross-checks** (compact byte-identity TS ↔ C++ `--reencode` ↔ Python):
+  GUL 229 B (deflate=1), first-table 2013 B (raw), corpus-64 first-16
+  1112 B compact / 1123 B packet (raw), all-empty 17 B, edge-mix 79 B —
+  5/5 docs; Python mirror 4/4 (290 / 2002 / 1112 / 113 B, incl. a
+  handcrafted rich-single doc exercising multi-length Huffman in both
+  symbol sets, sparse k=0..3 + raw masks, all three Δ classes, teeth
+  sparse + off-peaks, a disabled warp, enums).
+- **Sweep 441 = 434 PASS / 7 RESIDUAL / 0 FAIL** (`sweep_results_v5w.txt`;
+  the 7 = c2_FM_1/2 LUT-amplified, c2_Waveshape_0/1 + c4_stairs_tahn +
+  c4_wavefold_bitcrush4_tahn Tahn/do-not-fix, c2_Exponent_3 LUT-amplified —
+  the same documented caps as every previous green run).
+- **wte-wire ALL PASS**: A GUL fixture re-captured at **229 B**
+  (`5754050501b40254ae…`); B.12a–d v5 compact byte-identity (290 / 95 / 84 /
+  50 B); B.11a–e teeth bit-exact (σ-grid round-trips, off-peak = exactly 0.0,
+  incl. 4-bit width); all B.x render round-trips.
+- **three_way**: 17 = 16 PASS + 1 RESIDUAL (§27.10).
+- **Compile**: ARM unit (Docker) clean; drone-chain `make wasm` clean
+  (the audio bundle now carries the v5 decoder).
+- **svelte-check**: 0 errors / 3 pre-existing warnings.
+- **Seed re-encode**: Prisma id=1 ("29 Vocal-ish 20") refreshed to the
+  current pipeline (rel-ε + sizePrune re-fits, 16 waves) and re-packed in
+  v5: **2013 B** (was 2206 B in v4, −9%); per-wave 134–188 B; mean rel
+  31.81% / worst 37.65% (unchanged vs the v4 row).
+- **Headless smoke (Chrome, rebuilt sim)** — 15/15: audio bundle ready
+  (v5 decoder in the worklet), GUL boot → debounced setWteDocument with no
+  [wte] warnings, Wavetable tab canvas, .fit.json drop → «сид 134 B»
+  (4-bit width) + rel 7.5% + «шипы 16(узких 8)· spiky» + ceiling + floor
+  badges + 1 Teeth voice in the local recipe, **live Fit via :8001 in 3.7 s
+  → rmsErr 0.040926151238298784 bit-identical to the corpus CLI**, k=8,
+  0 console errors / exceptions.
+
+### 27.12 Budget outlook
+
+First table (v4 2206 B → **v5 2013 B**); 6042 corpus first-16 (v4 1434 B →
+**1123 B**, −21%). OSC 48 KB, `.bin` 26,968 B → ~21 KB free; the v5 decoder
+is a one-time ~3–5 KB. With v5+rel-ε+sizePrune: **~9–11 tables** fit in the
+OSC budget (vs ~8 on v4). The 100-table batch runs LAST with this exact
+fitter + encoder (DB keeps the JSON recipes, so re-encoding after any future
+wire change is seconds, not re-fits).
+
+Known limitations carried into v5: the Rust fitter snap still lacks the
+default-omission semantics (documented ≤ ~8e-3 detail — §27.9); three_way
+reports C++-vs-fitter-snap as informational for exactly that reason.

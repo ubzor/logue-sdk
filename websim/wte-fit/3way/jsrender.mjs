@@ -4,7 +4,9 @@
 // optionally after snapping the config.
 //   fitter — the fitter spec (Bitcrush Bits = integer round 1..16)
 //   wire   — the wire/C++ semantics (every numeric param q12 in its range,
-//            incl. Bits in [1,16]) — matches what wte_harness decodes.
+//            incl. Bits in [1,16]) — matches what wte_harness decodes,
+//            INCLUDING default omission: a param at its catalog default's
+//            q12 decodes to the EXACT default (not dequant(qdef)).
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,12 +29,25 @@ function snapSourceParam(v, kind) {
 	}
 }
 
-function snapNum(wtype, key, v, bitsInteger) {
+function snapNum(wtype, key, v, bitsInteger, wire) {
 	const spec = WARP_META[wtype].params.find((p) => p.key === key);
 	if (!spec || spec.kind !== 'number') return v;
 	if (bitsInteger && wtype === 'Bitcrush' && key === 'Bits') return clamp(Math.round(v), 1, 16);
 	const t = clamp(spec.max > spec.min ? (v - spec.min) / (spec.max - spec.min) : 0, 0, 1);
-	return spec.min + clamp(Math.round(t * 4095), 0, 4095) / 4095 * (spec.max - spec.min);
+	const q = clamp(Math.round(t * 4095), 0, 4095);
+	if (wire) {
+		// WIRE default-omission semantics (osc_wte_wire.h, Key Learning #7):
+		// a param whose q12 equals the catalog default's q12 is OMITTED from
+		// the bitstream and the decoder restores the EXACT default — not
+		// dequant(qdef) (which is off by up to half a q12 step, e.g. an
+		// Additive amp of 0.0 on the [-1,1] grid dequantizes to +1/4095, but
+		// the device decodes it as exactly 0.0). The fitter snap
+		// (bitsInteger) deliberately does NOT apply this (documented
+		// 1-q12-step self-consistency detail).
+		const td = clamp(spec.max > spec.min ? (spec.def - spec.min) / (spec.max - spec.min) : 0, 0, 1);
+		if (q === clamp(Math.round(td * 4095), 0, 4095)) return spec.def;
+	}
+	return spec.min + q / 4095 * (spec.max - spec.min);
 }
 
 function snapTeethPeak(pk) {
@@ -77,7 +92,9 @@ function snapConfig(cfg, bitsInteger) {
 					const i = CZ_WINDOWS.indexOf(w.params[k]);
 					w.params[k] = CZ_WINDOWS[clamp(i < 0 ? 0 : i, 0, 2)];
 				} else if (spec.kind === 'number') {
-					w.params[k] = snapNum(w.type, k, w.params[k], bitsInteger);
+					// wire = the 'wire' snap (bitsInteger false): applies the
+					// device default-omission semantics.
+					w.params[k] = snapNum(w.type, k, w.params[k], bitsInteger, !bitsInteger);
 				}
 			}
 		}

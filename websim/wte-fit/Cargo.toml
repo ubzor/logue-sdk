@@ -30,6 +30,10 @@ path = "src/bin/cli.rs"
 name = "wtefit-server"
 path = "src/bin/server.rs"
 
+[[bin]]
+name = "wtefit-template"
+path = "src/bin/template.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

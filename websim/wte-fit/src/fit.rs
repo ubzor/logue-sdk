@@ -425,6 +425,12 @@ pub struct MetricsJson {
     /// Additive — old .fit.json files lack it.
     #[serde(default)]
     pub corner_gain: f64,
+    /// Size-aware prune (REPORT §27): how many wire elements (params
+    /// -> default, warps, sources) were removed under the L∞ grid budget;
+    /// 0 = nothing removed (or the prune is off). Additive — old .fit.json
+    /// files lack it.
+    #[serde(default)]
+    pub size_pruned: usize,
 }
 
 /// The §23 target descriptor (JSON contract view of `TargetDescriptor`):
@@ -1649,6 +1655,13 @@ pub fn fit_bytes_timed(
     // gate). Runs once per fit, after all the parallel stages — deterministic
     // and free on non-spiky frames (the gate).
     let (cfg, m, corner_gain) = corner_polish(&cfg, m, &target, budget, timing);
+
+    // ---- Size-aware prune (REPORT §27) -------------------------------------
+    // Shrink the snapped (device) document under a hard L∞ grid budget:
+    // every removable non-default q12 param / warp / source disappears from
+    // the wire packet via default-omission. Flash-size aware (the 48 KB OSC
+    // unit budget), fitter-only — no wire/UI change.
+    let (cfg, m, size_pruned) = size_prune(&cfg, m, &target);
     if std::env::var("WTEFIT_WALL").ok().as_deref() == Some("1") {
         eprintln!(
             "[wall] corner+select = {} ms (total {} ms)",
@@ -1718,6 +1731,7 @@ pub fn fit_bytes_timed(
             target_clipped_pct: m.target_clipped_pct,
             fit_clipped_pct: m.fit_clipped_pct,
             corner_gain,
+            size_pruned,
         },
         budget: budget.name().to_string(),
         ms: (now_ms() - t0).max(0.0) as u64,
@@ -3213,6 +3227,285 @@ fn prune_warps(cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) -> (RenderCfg, f6
         }
     }
     (cfg, cur)
+}
+
+/// Size-aware prune (REPORT §27): shrink the SNAPPED document — the bytes
+/// the device decodes — under a hard grid budget. The fitter optimizes rms,
+/// but what gets STORED is a wire packet, and every non-default q12 param
+/// costs 12 bits (default-omission). So the budget is per-point grid drift:
+///
+/// Candidates (scan order decides ties):
+///   P. an enabled output-warp param ≠ its snapped catalog default
+///      -> that default (its bits are omitted by the wire),
+///   W. an enabled output warp -> removed from the stack,
+///   p. a per-source warp param (like P),
+///   w. a per-source warp -> removed,
+///   s. a removable source -> disabled (never the last voice),
+///   T. teeth peaks whose amp is EXACTLY 0.0: pos/width normalized to the
+///      defaults (render-inert — the off-peak skip, REPORT §26 — the delta
+///      is exactly 0, a free win; applied once before the loop).
+///
+/// A candidate is accepted iff
+///     max_i |render(after)[i] − render(before)[i]|  <=  eps
+/// Default ε (no env override) = max(1e-3, 0.5%·targetRms) — a RELATIVE
+/// budget (REPORT §27.2): the fixed 5e-3 absolute bought −11% of bits on the
+/// corpus but took +61% relative on the one near-perfect frame; the relative
+/// form keeps the worst relative regression bounded (≈+25% measured) while
+/// still cutting the same parameters on typical frames. ≈ 32–135 LSB of the
+/// int16 table. Each sweep takes the lowest-delta acceptable candidate
+/// (most conservative on the ear) and loops to a fixpoint. Deterministic:
+/// fixed scan order, strict `<` on ties, no RNG. WTEFIT_SIZEPRUNE=0 -> off
+/// (bit-identical to the pre-§27 output).
+fn size_prune(cfg: &RenderCfg, m: Metrics, target: &[f64]) -> (RenderCfg, Metrics, usize) {
+    if std::env::var("WTEFIT_SIZEPRUNE").ok().as_deref() == Some("0") {
+        return (cfg.clone(), m, 0);
+    }
+    let eps = match std::env::var("WTEFIT_SIZEPRUNE_EPS") {
+        // Absolute override (the A/B protocol keeps using this).
+        Ok(s) => s.parse().ok().unwrap_or(2e-3),
+        Err(_) => {
+            let abs = std::env::var("WTEFIT_SIZEPRUNE_ABS")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(1e-3);
+            let rel = std::env::var("WTEFIT_SIZEPRUNE_REL")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(5e-3);
+            // Relative default: 0.5% of the frame's own energy + a 1e-3 floor
+            // (≈32 LSB of the int16 table). A fixed absolute ε over-prunes
+            // near-perfect frames (a 5e-3 L∞ delta is +61% relative on a
+            // 0.66%-rel frame, REPORT §27.2); relative keeps the WORST
+            // relative regression bounded while quiet frames stay clean.
+            abs.max(rel * m.target_rms)
+        }
+    };
+
+    // Work in SNAP space: the size properties (default-omission) are
+    // properties of the quantized document; snapped() is idempotent, so the
+    // result can stand in as the final cfg.
+    let mut c = cfg.snapped();
+
+    // T. Free win: an off teeth peak (amp == EXACTLY 0.0) contributes
+    // 0·exp(·) = 0.0 regardless of pos/width — normalize those to the
+    // defaults (the wire omits them) at zero grid cost.
+    for s in 0..8usize {
+        let r = &mut c.src[s];
+        if r.enabled && r.type_idx as usize == TEETH_TYPE_IDX {
+            for j in 0..TEETH_PEAKS {
+                if r.teeth[j * 3 + 2] == 0.0 {
+                    r.teeth[j * 3] = 0.0; // pos default
+                    r.teeth[j * 3 + 1] = TEETH_SIG_GRID[TEETH_SIG_DEFAULT]; // width default
+                }
+            }
+        }
+    }
+
+    let mut row = vec![0.0f64; EDITOR_POINTS];
+    render(&c, EDITOR_POINTS, 0, &mut row);
+    let inf = |a: &[f64], b: &[f64]| -> f64 {
+        a.iter().zip(b).map(|(&x, &y)| (x - y).abs()).fold(0.0f64, f64::max)
+    };
+    let mut removed = 0usize;
+
+    // The value the wire decodes when a param's bit is omitted.
+    let snap_def = |ty: usize, k: usize| -> f64 {
+        snap_warp_param(ty, k, WARP_META[ty].params[k].def)
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut best: Option<(f64, Box<dyn FnOnce(&mut RenderCfg)>)> = None;
+        let mut consider = |delta: f64, apply: Box<dyn FnOnce(&mut RenderCfg)>| {
+            if delta <= eps && best.as_ref().map_or(true, |b| delta < b.0) {
+                best = Some((delta, apply));
+            }
+        };
+        let render_delta = |t: &RenderCfg| -> f64 {
+            let mut r2 = vec![0.0f64; EDITOR_POINTS];
+            render(t, EDITOR_POINTS, 0, &mut r2);
+            inf(&row, &r2)
+        };
+
+        // P/W: the output warp stack.
+        for (w, warp) in c.out.iter().enumerate().take(c.nout as usize) {
+            if !warp.enabled {
+                continue;
+            }
+            let ty = warp.type_idx as usize;
+            let meta = WARP_META[ty];
+            for k in 0..meta.params.len() {
+                if warp.p[k] != snap_def(ty, k) {
+                    let def = snap_def(ty, k);
+                    let t = {
+                        let mut t = c.clone();
+                        t.out[w].p[k] = def;
+                        t
+                    };
+                    consider(
+                        render_delta(&t),
+                        Box::new(move |t: &mut RenderCfg| t.out[w].p[k] = def),
+                    );
+                }
+            }
+            let t = {
+                let mut t = c.clone();
+                remove_out(&mut t, w);
+                t
+            };
+            consider(
+                render_delta(&t),
+                Box::new(move |t: &mut RenderCfg| remove_out(t, w)),
+            );
+        }
+
+        // p/w/s: the sources.
+        let n_on = c.src.iter().filter(|s| s.enabled).count();
+        for (s, src) in c.src.iter().enumerate() {
+            if !src.enabled {
+                continue;
+            }
+            for (w, warp) in src.warps.iter().enumerate().take(src.nwarps as usize) {
+                if !warp.enabled {
+                    continue;
+                }
+                let ty = warp.type_idx as usize;
+                let meta = WARP_META[ty];
+                for k in 0..meta.params.len() {
+                    if warp.p[k] != snap_def(ty, k) {
+                        let def = snap_def(ty, k);
+                        let t = {
+                            let mut t = c.clone();
+                            t.src[s].warps[w].p[k] = def;
+                            t
+                        };
+                        consider(
+                            render_delta(&t),
+                            Box::new(move |t: &mut RenderCfg| {
+                                t.src[s].warps[w].p[k] = def
+                            }),
+                        );
+                    }
+                }
+                let t = {
+                    let mut t = c.clone();
+                    remove_src(&mut t, s, w);
+                    t
+                };
+                consider(
+                    render_delta(&t),
+                    Box::new(move |t: &mut RenderCfg| remove_src(t, s, w)),
+                );
+            }
+            if n_on > 1 {
+                let t = {
+                    let mut t = c.clone();
+                    t.src[s].enabled = false;
+                    t.src[s].nwarps = 0;
+                    t
+                };
+                consider(
+                    render_delta(&t),
+                    Box::new(move |t: &mut RenderCfg| {
+                        t.src[s].enabled = false;
+                        t.src[s].nwarps = 0;
+                    }),
+                );
+            }
+        }
+
+        if let Some((_, apply)) = best {
+            apply(&mut c);
+            render(&c, EDITOR_POINTS, 0, &mut row);
+            removed += 1;
+            changed = true;
+        }
+    }
+
+    let m = if removed > 0 { compute_metrics(target, &row) } else { m };
+    (c, m, removed)
+}
+
+/// Template probe (REPORT §27): fit `target` to a FIXED layout — the
+/// anchor's source types and warp stacks — moving only the continuous
+/// params (h/p/g/b + warp params + teeth). The params are INITIALIZED from
+/// `init` (the frame's own free fit; sources matched by type, warp params
+/// only on positional type match) where possible; everything else keeps the
+/// anchor's values. The optimizer is the production CMA-ES on the anchor's
+/// VarSpace — no structure change. Offline tool: measures the quality cost
+/// of the shared-mechanism (template) fit that wire-v5's inter-wave delta
+/// coding would exploit.
+pub fn template_fit(
+    target: &[f64; EDITOR_POINTS],
+    anchor: &RenderCfg,
+    init: Option<&RenderCfg>,
+    seed: u64,
+) -> RenderCfg {
+    let budget = Budget::parse("fast");
+    let mut cfg = anchor.clone();
+    if let Some(i) = init {
+        let mut used = vec![false; 8];
+        for s in 0..8usize {
+            if !cfg.src[s].enabled {
+                break; // packed: slots 0..n-1
+            }
+            // Copy the anchor slot's descriptors out FIRST (the assignments
+            // below would clash with a live &cfg borrow).
+            let anchor_t = cfg.src[s].type_idx;
+            let anchor_nw = cfg.src[s].nwarps;
+            let mut found: Option<usize> = None;
+            for (k, x) in i.src.iter().enumerate() {
+                if x.enabled && !used[k] && x.type_idx == anchor_t {
+                    found = Some(k);
+                    break;
+                }
+            }
+            if let Some(k) = found {
+                used[k] = true;
+                let x = &i.src[k];
+                if anchor_t as usize != TEETH_TYPE_IDX {
+                    cfg.src[s].h = x.h;
+                    cfg.src[s].p = x.p;
+                }
+                cfg.src[s].g = x.g;
+                cfg.src[s].b = x.b;
+                if anchor_t as usize == TEETH_TYPE_IDX {
+                    cfg.src[s].teeth = x.teeth;
+                }
+                for w in 0..anchor_nw as usize {
+                    let aw_t = cfg.src[s].warps[w].type_idx;
+                    if !cfg.src[s].warps[w].enabled || w >= x.nwarps as usize {
+                        continue;
+                    }
+                    let bw = &x.warps[w];
+                    if bw.enabled && bw.type_idx == aw_t {
+                        let meta = WARP_META[aw_t as usize];
+                        for p in 0..meta.params.len() {
+                            cfg.src[s].warps[w].p[p] = bw.p[p];
+                        }
+                    }
+                }
+            }
+        }
+        for w in 0..anchor.nout as usize {
+            let aw_t = anchor.out[w].type_idx;
+            if !anchor.out[w].enabled || w >= i.nout as usize {
+                continue;
+            }
+            let bw = &i.out[w];
+            if bw.enabled && bw.type_idx == aw_t {
+                let meta = WARP_META[aw_t as usize];
+                for p in 0..meta.params.len() {
+                    cfg.out[w].p[p] = bw.p[p];
+                }
+            }
+        }
+        // combine/modifiers: the shared structure keeps the anchor's.
+    }
+    let ctx = FitCtx::new(budget, seed);
+    let mut timing = FitTiming::disabled();
+    cmaes_polish(&ctx, &cfg, &cfg, &[], target, budget, seed, &mut timing, false)
 }
 
 fn source_from_cand(c: &SlotCand) -> RSource {

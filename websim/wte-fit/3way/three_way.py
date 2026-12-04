@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-"""
-three_way.py — 3-way cross-check: Rust --render (quantized) vs JS renderWave
+"""three_way.py — 3-way cross-check: Rust --render (quantized) vs JS renderWave
 (snapped) vs C++ wte_harness --packet (wire-decoded, float32 + LUT sine).
 
 Packet layout mirrors `wte_wire_encode` in
-platform/nts-1_mkii/drone-osc/osc_wte_wire.h EXACTLY (11-byte header,
-crc32 of the compact stream, raw-deflate, MSB-first bitstream). Deliberate
-deviation from the buggy web encoder (wte_compress.ts): the 5-bit source-type
-field is the index into SOURCE_TYPES (what the C++ decoder expects), NOT the
-warpTypeIdx(src.type) quirk. Warp params are ALWAYS transmitted (mask bit set
-for every catalog param) so the decoder never falls back to the raw catalog
-default — the decoded values are then exactly the wire-dequantized recipe
-values.
-
-Quantization is done in float32 (like the C++ encoder/decoder).
+platform/nts-1_mkii/drone-osc/osc_wte_wire.h EXACTLY (v5: 11-byte header,
+canonical-Huffman type codes, sparse masks, Δ-coded values, crc32 of the
+compact stream). The encoder omits at-default params and the decoder restores
+them as the EXACT catalog default — jsrender.mjs's 'wire' snap mirrors that
+(default-omission semantics). Quantization is done in float32 (like the C++
+encoder/decoder).
 
 Usage:
     python3 three_way.py <recipe.json>...     # one or more fit-result /
@@ -22,7 +17,19 @@ Usage:
     python3 three_way.py --selfcheck          # build the hand-crafted
                                               # wire-clean recipes + run
 
-Thresholds:  Rust<->JS  max|Δ| < 1e-9 ;  C++ vs either  max|Δ| <= 5e-4.
+Thresholds:
+  Rust<->JS(fitter-snap)  max|Δ| < 1e-9 — the mirror: both are the fitter's
+      own snapped model and must agree.
+  C++ vs JS(wire)         max|Δ| <= 5e-4 — device parity; the 'wire' snap is
+      device-faithful (incl. default omission). A recipe in a documented
+      residual class (see recipe_caps, the same classes wte_harness/sweep.py
+      caps) is judged RESIDUAL against its cap instead.
+  C++ vs {Rust, JS(fitter-snap)} max|Δ| <= the same cap: the fitter snap does
+      NOT apply the wire default-omission semantics (documented 1-q12-step
+      self-consistency detail, <= ~8e-3), so these compare the FITTER'S
+      DEVICE MODEL against the device — they bound that detail + the
+      device-parity residual. A C++ formula bug still shows up in the
+      JS(wire) comparison.
 """
 
 import json
@@ -42,6 +49,60 @@ JSRENDER = os.path.join(HERE, "jsrender.mjs")
 
 TOL_RUST_JS = 1e-9
 TOL_CPP = 5e-4
+
+# Documented C++(f32 LUT/fast-math) vs JS(f64) residual classes — the same
+# ones wte_harness/sweep.py caps (sweep.py::recipe_caps). A recipe carrying
+# one of these is judged RESIDUAL against its cap, not FAIL:
+#   Bitcrush warp (ANY Bits): the pre-crush value is f32 in C++ and f64 in
+#       JS, so a point near a bin boundary can quantize to adjacent bins —
+#       a 1-bin (2^(1-bits)) difference. sweep.py only caps Bits<=4.5 because
+#       its recipe set never straddled a boundary at higher bit counts; the
+#       class is bit-count-independent (Roikit_6042_11 shows it at Bits=8).
+#   FM warp: the LUT sine error is amplified by the local gain
+#       Index*TAU (out = sin(TAU*(t + Index*sin(TAU*Ratio*t)))).
+#   Exponent p>1: the LUT error is amplified by the derivative p at |v|=1.
+#   Waveshape Tahn: fastertanh2f is a do-NOT-fix sonic-design fit.
+#   'Bit Crush' source: 16-level quantization straddle.
+LUT_ERR = 1.5e-4
+TAU = 2.0 * math.pi
+TAHN_CAP = 3e-2
+
+
+def recipe_caps(cfg):
+    """Documented residual caps for a recipe (list of (name, cap))."""
+    caps = []
+    warp_lists = list(cfg.get("perSourceWarp") or []) + [cfg.get("outputWarp") or []]
+    for wl in warp_lists:
+        for w in wl:
+            if not w.get("enabled", True):
+                continue
+            p = w.get("params", {})
+            if w["type"] == "Bitcrush":
+                b = float(p.get("Bits", 8))
+                caps.append(
+                    (f"Bitcrush bits={b:g} (f32/f64 level-straddle)",
+                     2.0 ** (1.0 - b) + TOL_CPP))
+            if w["type"] == "FM":
+                idx = float(p.get("Index", 0.0))
+                if idx > 1e-9:
+                    caps.append(
+                        (f"FM LUT-amplified (Index={idx:g} -> "
+                         f"{idx * TAU:.1f}x LUT err)",
+                         TOL_CPP + idx * TAU * LUT_ERR))
+            if w["type"] == "Exponent":
+                pw = float(p.get("Power", 1.0))
+                if pw > 1.0 + 1e-9:
+                    caps.append(
+                        (f"Exponent LUT-amplified (Power={pw:g})",
+                         TOL_CPP + pw * LUT_ERR))
+            if w["type"] == "Waveshape" and p.get("Mode") == "Tahn":
+                caps.append(("Waveshape-Tahn (fastertanh2f, do-not-fix)",
+                             TAHN_CAP))
+    for s in cfg.get("sources") or []:
+        if s.get("enabled") and s.get("type") == "Bit Crush":
+            caps.append(("'Bit Crush' source (level-straddle)",
+                         2.0 ** -3 + TOL_CPP))
+    return caps
 
 # ---------------------------------------------------------------------------
 # catalogs (must mirror types.ts / osc_wte_doc.h order == wire type ids)
@@ -173,25 +234,166 @@ class BitWriter:
             out.append((self.bits >> (off * 8)) & 0xFF)
         return bytes(out)
 
-def encode_warp(warp, w):
-    wtype = warp["type"]
-    idx = WARP_TYPES.index(wtype)
-    w.put(idx, 4)
-    w.put(1 if warp.get("enabled", True) else 0, 1)
-    specs = WARP_META[wtype]
-    # mask: transmit EVERY catalog param (decoder never uses raw defaults).
-    # v2: 16-bit mask (Additive Ultra has 16 params — the ceiling).
-    mask = (1 << len(specs)) - 1
-    w.put(mask, 16)
-    params = warp.get("params", {})
-    for i, (key, kind, lo, hi, _def) in enumerate(specs):
-        if not (mask & (1 << i)):
-            continue
+# ---------------------------------------------------------------------------
+# WIRE v5 — entropy coding (REPORT §27). Mirrors the v5 sections of
+# osc_wte_wire.h / wte_compress.ts / make_packet.py. The QUANTIZATION here
+# stays f32 (the C++ arithmetic mirror — unlike make_packet.py's f64/TS
+# mirror); the STREAM LAYOUT (document Huffman tables, sparse masks,
+# delta-coded values, sparse Teeth) is the same v5 bitstream.
+# ---------------------------------------------------------------------------
+
+def build_huffman(freqs):
+    """Canonical Huffman over `freqs` (one entry per catalog symbol).
+    MIRROR of buildHuffman() in wte_compress.ts / wte_huff_lengths (C++):
+    deterministic creation-order tie-break (leaves created first in symbol
+    order, internal nodes in merge order; nodes sorted by (freq asc, order
+    asc)), DEFLATE canonical assignment (RFC 1951 3.2.2):
+    next_code[1] = 0; next_code[len+1] = (first_code[len] + count[len]) << 1.
+    Returns (lens, code); lens 0 = symbol absent (single present symbol = 1)."""
+    n = len(freqs)
+    lens = [0] * n
+    present = [v for v in range(n) if freqs[v] > 0]
+    if not present:
+        return lens, [0] * n
+    if len(present) == 1:
+        lens[present[0]] = 1
+    else:
+        order = 0
+        nodes = []
+        for v in present:
+            nodes.append({'f': freqs[v], 'o': order, 'leaf': True,
+                          'sym': v, 'a': None, 'b': None})
+            order += 1
+        while len(nodes) > 1:
+            nodes.sort(key=lambda x: (x['f'], x['o']))
+            a, b = nodes.pop(0), nodes.pop(0)
+            nodes.append({'f': a['f'] + b['f'], 'o': order, 'leaf': False,
+                          'sym': -1, 'a': a, 'b': b})
+            order += 1
+
+        def assign(nd, d):
+            if nd['leaf']:
+                lens[nd['sym']] = d
+            else:
+                assign(nd['a'], d + 1)
+                assign(nd['b'], d + 1)
+
+        assign(nodes[0], 0)
+        if max(lens) > 15:
+            raise ValueError('three_way: Huffman depth > 15 (4-bit lengths)')
+    code = [0] * n
+    nxt = 0  # next_code[1]
+    for ln in range(1, 16):
+        c = nxt
+        for sym in range(n):
+            if lens[sym] == ln:
+                code[sym] = c
+                c += 1
+        nxt = c << 1  # c == first_code + (number assigned this length)
+    return lens, code
+
+MAX_WARP_PARAMS = 16
+
+def warp_quant(wtype_idx, warp):
+    """ONE warp -> quantized v5 fields (16 q12 slots + 16 default q12 slots).
+    f32 quantization (the C++ mirror)."""
+    name = WARP_TYPES[wtype_idx]
+    specs = WARP_META[name]
+    qs = [0] * MAX_WARP_PARAMS
+    defs = [0] * MAX_WARP_PARAMS
+    params = (warp or {}).get("params", {})
+    for i, (key, kind, lo, hi, d) in enumerate(specs[:MAX_WARP_PARAMS]):
         if kind in ("mode", "window"):
-            v = enum_index(wtype, key, params.get(key, _def))
+            v = enum_index(name, key, params.get(key, d))
+            dd = 0.0  # index 0 = the default enum ('Tahn'/'Saw')
         else:
-            v = params.get(key, _def)
-        w.put(q12(v, lo, hi), 12)
+            v = params.get(key, d)
+            dd = d
+        qs[i] = q12(v, lo, hi)
+        defs[i] = q12(dd, lo, hi)
+    return {"t": wtype_idx,
+            "en": 1 if (warp and warp.get("enabled", True)) else 0,
+            "qs": qs, "def": defs}
+
+def teeth_quant(src):
+    """Teeth (type 30) -> 24 peak-major q values + their defaults (f32)."""
+    peaks = src.get("teeth") or []
+    qs = [0] * (TEETH_PEAKS * 3)
+    defs = [0] * (TEETH_PEAKS * 3)
+    for p in range(TEETH_PEAKS * 3):
+        pk = peaks[p // 3] if (p // 3) < len(peaks) else \
+            {"pos": 0.0, "width": TEETH_SIG_GRID[TEETH_SIG_DEFAULT], "amp": 0.0}
+        f = p % 3
+        if f == 0:
+            qs[p], defs[p] = q8_phase(pk.get("pos", 0.0)), 0
+        elif f == 1:
+            qs[p], defs[p] = (
+                teeth_width_idx(pk.get("width", TEETH_SIG_GRID[TEETH_SIG_DEFAULT])),
+                TEETH_SIG_DEFAULT)
+        else:
+            qs[p], defs[p] = q12(pk.get("amp", 0.0), -1.0, 1.0), \
+                q12(0.0, -1.0, 1.0)
+    return {"qs": qs, "def": defs}
+
+def write_v5_mask(w, mask, nparams, nk, iw):
+    """Sparse mask: flag(1); 1 -> k (nk b) + k set-bit indices (iw b each,
+    ascending) when k <= 3; 0 -> raw nparams-bit mask."""
+    k = bin(mask).count("1")
+    if k <= 3:
+        w.put(1, 1)
+        w.put(k, nk)
+        for i in range(nparams):
+            if mask & (1 << i):
+                w.put(i, iw)
+    else:
+        w.put(0, 1)
+        w.put(mask, nparams)
+
+def write_v5_value(w, q, qdef):
+    """Delta-coded value: D = q - qdef (NONZERO — the mask omits D == 0):
+    01|sign|5 (<=31) / 10|sign|7 (<=127) / 11|raw q12."""
+    d = q - qdef
+    a = abs(d)
+    if a <= 31:
+        w.put(1, 2)
+        w.put(1 if d < 0 else 0, 1)
+        w.put(a, 5)
+    elif a <= 127:
+        w.put(2, 2)
+        w.put(1 if d < 0 else 0, 1)
+        w.put(a, 7)
+    else:
+        w.put(3, 2)
+        w.put(q, 12)
+
+def write_v5_warp(w, wp, hcode, hlens):
+    w.put(hcode[wp["t"]], hlens[wp["t"]])
+    w.put(wp["en"], 1)
+    mask = 0
+    for i in range(MAX_WARP_PARAMS):
+        if wp["qs"][i] != wp["def"][i]:
+            mask |= 1 << i
+    write_v5_mask(w, mask, MAX_WARP_PARAMS, 4, 4)
+    for i in range(MAX_WARP_PARAMS):
+        if mask & (1 << i):
+            write_v5_value(w, wp["qs"][i], wp["def"][i])
+
+def write_v5_teeth(w, t):
+    mask = 0
+    for p in range(TEETH_PEAKS * 3):
+        if t["qs"][p] != t["def"][p]:
+            mask |= 1 << p
+    write_v5_mask(w, mask, TEETH_PEAKS * 3, 5, 5)
+    for p in range(TEETH_PEAKS * 3):
+        if not (mask & (1 << p)):
+            continue
+        f = p % 3
+        if f == 0:
+            w.put(t["qs"][p], 8)
+        elif f == 1:
+            w.put(t["qs"][p], 4)  # v5: 4-bit — the 9-entry sig grid needs idx 8
+        else:
+            write_v5_value(w, t["qs"][p], t["def"][p])
 
 def build_packet(config):
     # v3 contract: sources are PACKED (the fitter's RenderCfg::packed()
@@ -201,70 +403,74 @@ def build_packet(config):
     k = sum(1 for s in srcs if s.get("enabled"))
     assert all((i < k) == bool(s.get("enabled")) for i, s in enumerate(srcs)), \
         "three_way: non-packed source layout (fitter contract violation)"
+    psr = config.get("perSourceWarp") or [[], [], [], []]
+    # frame 0, quantized (f32 — the C++ arithmetic mirror)
+    srcs_q = []
+    for si in range(min(k, 8)):
+        s = srcs[si]
+        t_idx = SOURCE_TYPES.index(s["type"])
+        srcs_q.append({
+            "t": t_idx,
+            "h": q8_harmonic(s["harmonic"]),
+            "p": q8_phase(s["phase"]),
+            "g": q8_gain(s["gain"]),
+            "b": q8_bias(s["bias"]),
+            "teeth": teeth_quant(s) if t_idx == TEETH_TYPE_IDX else None,
+            "warps": [warp_quant(WARP_TYPES.index(pw["type"]), pw)
+                      for pw in psr[si][:7]],  # 3-bit psr field
+        })
+    out_q = [warp_quant(WARP_TYPES.index(ow["type"]), ow)
+             for ow in config.get("outputWarp", [])[:8]]  # 4-bit field
+    wave0 = {"c": COMBINE_MODES.index(config["combine"]),
+             "i": 1 if config["modifiers"]["invert"] else 0,
+             "m": 1 if config["modifiers"]["mirror"] else 0,
+             "sc": min(k, 8), "srcs": srcs_q, "out": out_q}
+    # v5: the Huffman tables are DOCUMENT-wide (all 16 frames) — the 15 empty
+    # frames contribute no symbols, but the table must be built over the doc.
+    V = [wave0] + [{"c": 0, "i": 0, "m": 0, "sc": 0, "srcs": [], "out": []}] * 15
+    fsrc = [0] * len(SOURCE_TYPES)
+    fwarp = [0] * len(WARP_TYPES)
+    for vw in V:
+        for s in vw["srcs"]:
+            fsrc[s["t"]] += 1
+            for wp in s["warps"]:
+                fwarp[wp["t"]] += 1
+        for wp in vw["out"]:
+            fwarp[wp["t"]] += 1
+    slens, shcode = build_huffman(fsrc)
+    wlens, whcode = build_huffman(fwarp)
     w = BitWriter()
-    for frame in range(16):
-        if frame == 0:
-            w.put(COMBINE_MODES.index(config["combine"]), 3)
-            w.put(1 if config["modifiers"]["invert"] else 0, 1)
-            w.put(1 if config["modifiers"]["mirror"] else 0, 1)
-            w.put(min(k, 8), 4)  # v3: packed source count (0..8)
-            psr = config.get("perSourceWarp") or [[], [], [], []]
-            for si in range(min(k, 8)):
-                s = srcs[si]
-                t_idx = SOURCE_TYPES.index(s["type"])
-                w.put(t_idx, 5)
-                w.put(q8_harmonic(s["harmonic"]), 8)
-                w.put(q8_phase(s["phase"]), 8)
-                w.put(q8_gain(s["gain"]), 8)
-                w.put(q8_bias(s["bias"]), 8)
-                # v4: the Teeth param block (type 30 ONLY). 24-bit non-default
-                # mask over 24 params (p = peak·3 + field: 0=pos q8 8-bit,
-                # 1=width 3-bit sig-grid idx, 2=amp q12 [-1,1]), then the
-                # non-default values ascending. Mirrors wte_wire_encode 1:1.
-                if t_idx == TEETH_TYPE_IDX:
-                    peaks = s.get("teeth") or []
-                    amp_def = q12(0.0, -1.0, 1.0)
-                    mask = 0
-                    qs = []
-                    for p in range(TEETH_PEAKS * 3):
-                        pk = peaks[p // 3] if (p // 3) < len(peaks) else \
-                            {"pos": 0.0, "width": TEETH_SIG_GRID[TEETH_SIG_DEFAULT], "amp": 0.0}
-                        field = p % 3
-                        if field == 0:
-                            q, qdef = q8_phase(pk.get("pos", 0.0)), 0
-                        elif field == 1:
-                            q, qdef = teeth_width_idx(pk.get("width", TEETH_SIG_GRID[TEETH_SIG_DEFAULT])), TEETH_SIG_DEFAULT
-                        else:
-                            q, qdef = q12(pk.get("amp", 0.0), -1.0, 1.0), amp_def
-                        qs.append((q, field))
-                        if q != qdef:
-                            mask |= (1 << p)
-                    w.put(mask, 24)
-                    for p in range(TEETH_PEAKS * 3):
-                        if mask & (1 << p):
-                            q, field = qs[p]
-                            w.put(q, 8 if field == 0 else (3 if field == 1 else 12))
-                warps = psr[si][:8]
-                w.put(len(warps), 3)
-                for pw in warps:
-                    encode_warp(pw, w)
-            outw = config.get("outputWarp", [])[:8]
-            w.put(len(outw), 4)
-            for ow in outw:
-                encode_warp(ow, w)
-        else:
-            w.put(0, 3)  # Sum
-            w.put(0, 1)  # invert
-            w.put(0, 1)  # mirror
-            w.put(0, 4)  # v3: src_count = 0
-            w.put(0, 4)  # out_cnt
+    for l in slens:
+        w.put(l, 4)
+    for l in wlens:
+        w.put(l, 4)
+    for vw in V:
+        w.put(vw["c"], 3)
+        w.put(vw["i"], 1)
+        w.put(vw["m"], 1)
+        w.put(vw["sc"], 4)
+        for s in vw["srcs"]:
+            w.put(shcode[s["t"]], slens[s["t"]])
+            w.put(s["h"], 8)
+            w.put(s["p"], 8)
+            w.put(s["g"], 8)
+            w.put(s["b"], 8)
+            if s["teeth"]:
+                write_v5_teeth(w, s["teeth"])
+            w.put(len(s["warps"]), 3)
+            for wp in s["warps"]:
+                write_v5_warp(w, wp, whcode, wlens)
+        w.put(len(vw["out"]), 4)
+        for wp in vw["out"]:
+            write_v5_warp(w, wp, whcode, wlens)
     compact = w.to_bytes()
+    # v5: NO outer deflate (the C++ encoder has no compressor — the raw
+    # coded stream, flags bit0 = 0; the device decoder handles both via the
+    # flags byte, and the TS web encoder's hybrid picks the smaller side).
     crc = zlib.crc32(compact) & 0xFFFFFFFF
-    body = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
-    comp = body.compress(compact) + body.flush()
-    hdr = bytes([0x57, 0x54, 0x04, 4, 1])  # v4 magic + version (Teeth source)
+    hdr = bytes([0x57, 0x54, 5, 5, 0])
     hdr += struct.pack("<I", crc) + struct.pack("<H", len(compact))
-    return hdr + comp
+    return hdr + compact
 
 # ---------------------------------------------------------------------------
 # runners
@@ -497,20 +703,41 @@ def main():
         # the wire-dequantized JS row must equal the fitter-snapped JS row for
         # wire-clean recipes (fitter snap == wire snap there) — compare C++
         # against BOTH, and Rust against the fitter-snapped JS.
-        d_rj = max_diff(rust, js)
-        d_rc = max_diff(rust, cpp)
-        d_jc = max_diff(js, cpp)
-        d_wc = max_diff(run_js(path, "wire"), cpp)
-        worst_rj = max(worst_rj, d_rj)
-        worst_cp = max(worst_cp, d_rc, d_jc, d_wc)
-        ok = d_rj < TOL_RUST_JS and d_rc <= TOL_CPP and d_jc <= TOL_CPP and d_wc <= TOL_CPP
+        js_w = run_js(path, "wire")
+        d_rj = max_diff(rust, js)          # mirror: both fitter-snap
+        d_rc = max_diff(rust, cpp)         # (info) fitter device-model vs C++
+        d_jc = max_diff(js, cpp)           # (info) fitter device-model vs C++
+        d_wc = max_diff(js_w, cpp)         # THE parity gate: device-faithful
+        caps = recipe_caps(config)
+        cap = max([TOL_CPP] + [c for _n, c in caps])
+        # Gate: the Rust<->JS mirror must be bit-tight, and C++ must match the
+        # device-faithful JS('wire') golden within TOL_CPP or the recipe's
+        # documented residual cap. d_rc/d_jc (fitter-snap side vs C++) are
+        # informational only: the fitter snap does not apply default omission
+        # (documented 1-q12-step detail, amplified by any warp gain), so they
+        # bound the fitter's device model, not C++ correctness.
+        ok = d_rj < TOL_RUST_JS and d_wc <= cap
         if not ok:
+            status = "FAIL"
+        elif d_wc > TOL_CPP:
+            status = "RESIDUAL"
+        else:
+            status = "PASS"
+        if status == "FAIL":
             failures += 1
-        print(f"  [{'PASS' if ok else 'FAIL'}] {label:24s} "
-              f"rust-vs-js={d_rj:.3e}  cpp-vs-rust={d_rc:.3e} "
-              f"cpp-vs-js={d_jc:.3e}  cpp-vs-js(wire)={d_wc:.3e}")
+        worst_rj = max(worst_rj, d_rj)
+        worst_cp = max(worst_cp, d_wc)
+        note = ""
+        if status == "RESIDUAL":
+            hit = [n for n, c in caps if c >= d_wc - 1e-12]
+            note = f"  [{', '.join(hit) or caps[0][0]}]"
+        print(f"  [{status:8s}] {label:12s} "
+              f"rust-js={d_rj:.2e}  cpp-rust={d_rc:.2e} "
+              f"cpp-js(fit)={d_jc:.2e}  cpp-js(wire)={d_wc:.2e} "
+              f"cap={cap:.1e}{note}")
     print(f"overall: rust<->js max|Δ| = {worst_rj:.3e} (limit {TOL_RUST_JS}); "
-          f"C++ max|Δ| = {worst_cp:.3e} (limit {TOL_CPP})")
+          f"C++ vs JS(wire) max|Δ| = {worst_cp:.3e} (limit {TOL_CPP} "
+          f"or per-recipe cap)")
     if failures:
         print(f"3-WAY TEST FAILED ({failures} recipes)")
         sys.exit(1)

@@ -52,6 +52,12 @@
 //             Sharkfin h0.25 (fractional) + per-source Bend + output
 //             Exponent — exercises the 5-bit source-TYPE wire path (the
 //             pre-fix warpTypeIdx bug decoded all of these as Sine)
+//   B.12 WIRE v5 BYTE-IDENTITY (2026-12-04, REPORT §27) — the v5 entropy-
+//      coding paths (document Huffman tables, sparse masks, Δ-coded values,
+//      hybrid outer deflate) are validated at the strongest level: TS
+//      encode -> C++ DECODE -> C++ re-ENCODE (`wte_harness --reencode`) must
+//      produce a BYTE-IDENTICAL compact stream. Any field the decoder loses
+//      changes the re-encode. (The v4 round-trip above keeps the render gate.)
 //
 // NOTE on source shapes: the encoder writes the 5-bit source `type` via
 // sourceTypeIdx() (the SOURCE_TYPES catalog order == the C++ decoder's type
@@ -149,15 +155,20 @@ const FLOAT_TOL = 5e-4; // f32 + sine-LUT (~7.5e-5) + fast-math (~1e-4)
 // stream, CRC and deflate body are byte-identical to the v3 capture —
 // verified programmatically: GUL has no Teeth sources, so the wave bits are
 // unchanged (classic shapes carry NO extra bits in v4). Still 230 bytes.
+//
+// RE-CAPTURED again for wire v5 (entropy coding, REPORT §27, 2026-12-04):
+// magic 57 54 05 05. The v5 coded stream (Huffman tables + sparse masks +
+// Δ-coded values) is 290 B; the encoder's hybrid picks the smaller of raw
+// coded vs outer-deflate — for GUL (no warps: zero heavy) deflate wins
+// (229 B, beating v4's 230 B by 1 B).
 const GUL_FIXTURE_HEX =
-	'57540404011c4ab51019012dcf314b82511886e1fb3d1dbf8e62728a30138943' +
-	'3414487c50040dc2115cda226a6b70756b68687c8506473727d7686c0ac78f7e' +
-	'813fc1a1211afc0d76b4ed596eb81e512f57d8c0272da50955b4f22443ec9c0c' +
-	'f130749c69e6d9532c1d25b0add8d3288f104c1b817b0cb4e1d0500e08fb0baa' +
-	'98008563c265e08286e71ab20f353f10ed4b2a6690bf522f309cc4da98525a9e' +
-	'2504de207247ae1cc34e97d22d6879cef7da34709c27ce8d92e394ad18e53971' +
-	'7a1b0e475fb824a9073cb2805fcf0338a6d4faecf2f7e15f324a92f7b5e42026' +
-	'499135b09115';
+	'5754050501b40254ae22013dcc214b435118c6f1fffbb2cb39b2721405d3f52003b5c84d2' +
+	'6c31b0c0b860beec6c1101d0b0b0b7e8013058ba8c160985fc27c3fc23ec20d46111906a3' +
+	'ec327dda2ffc9f6dc657d79501196595f1b7dd202798c99407984011f58579d209053ed149' +
+	'499fe52bf18492d702a770f04a36c3734707294974c135263d94a35a1267edef3153634c69' +
+	'bc43ae74e704c9f168034de40d612bbafeca4272330217287aafb76884cf40056963a1fdd6' +
+	'1f81e1ca052336c1fd98dca0f44c60007b8a8f04b924200d2cfff3f336ff5ee70163079c90' +
+	'2df03c7258b30fbf';
 
 // ---------------------------------------------------------------------------
 // C++ decoder-spec mirror (quant formulas identical to osc_wte_wire.h)
@@ -847,6 +858,54 @@ function runTeethJsChecks(report: (ok: boolean, label: string, detail: string) =
 	);
 }
 
+// ---------------------------------------------------------------------------
+// B.12 — Wire v5 round-trip BYTE-IDENTITY (REPORT §27, 2026-12-04)
+// ---------------------------------------------------------------------------
+// The v5 entropy-coding paths (Huffman tables, sparse masks, Δ-coded values,
+// hybrid outer deflate) are validated at the strongest available level:
+// TS encode -> PRODUCTION C++ decoder (wte_wire_decode) -> PRODUCTION C++
+// encoder (wte_wire_encode) -> the re-encoded compact stream must be
+// BYTE-IDENTICAL to the TS encoder's compact stream. Any field the decoder
+// loses (a wrong Huffman length, a mistread mask bit, a shifted Δ value, a
+// mis-built table) changes the re-encode. This is the wire-fidelity gate;
+// the render round-trips (B.1–B.10) remain the golden-render gate.
+function compactOfPacket(packet: Uint8Array): Buffer {
+	if (packet[4] & 1) {
+		const { inflate } = require('pako');
+		const rawLen = packet[9] | (packet[10] << 8);
+		return Buffer.from(
+			inflate(Buffer.from(packet.subarray(11)), { windowBits: -15, finalLength: rawLen }),
+		);
+	}
+	return Buffer.from(packet.subarray(11));
+}
+
+function runV5Bytes(name: string, waves: WaveConfig[]): { pass: boolean; detail: string } {
+	mkdirSync(SCRATCH, { recursive: true });
+	const packet = compressWteDoc(waves);
+	const tsCompact = compactOfPacket(packet);
+	const wtePath = join(SCRATCH, `v5_${name}.wte`);
+	writeFileSync(wtePath, Buffer.from(packet));
+	let cppCompact: Buffer;
+	try {
+		cppCompact = Buffer.from(
+			execFileSync(HARNESS_BIN, ['--reencode', wtePath], { maxBuffer: 4 * 1024 * 1024 })
+				.toString().trim(),
+			'hex',
+		);
+	} catch (e) {
+		return { pass: false, detail: `harness --reencode failed: ${(e as Error).message.slice(0, 200)}` };
+	}
+	const ok = tsCompact.equals(cppCompact);
+	const nSrc = waves.reduce((a, w) => a + (w.sources || []).filter((s: any) => s.enabled).length, 0);
+	return {
+		pass: ok,
+		detail: ok
+			? `compact ${tsCompact.length} B byte-identical (deflate=${packet[4] & 1 ? 1 : 0}, ${nSrc} sources)`
+			: `compact MISMATCH (ts ${tsCompact.length} B vs cpp ${cppCompact.length} B)`,
+	};
+}
+
 function main(): number {
 	const args = process.argv.slice(2);
 	if (args.includes('--gen-fixture')) {
@@ -866,8 +925,9 @@ function main(): number {
 	report(fx.pass, 'A. GUL fixture (pre/post fix)', fx.detail);
 
 	if (args.includes('--js-only')) {
-		// JS-only mode (wire v4 Teeth package): the C++ harness section is
-		// intentionally NOT run — rendering check, not quantization.
+		// JS-only mode (legacy, wire v4 Teeth package era): the C++ harness
+		// section is intentionally NOT run. Wire v5 is fully C++-validated
+		// (B.12 byte-identity), so the full suite is the default gate.
 		runTeethJsChecks(report);
 		console.log(failures === 0 ? '\nALL PASS (js-only)' : `\n${failures} FAILURE(S)`);
 		return failures === 0 ? 0 : 1;
@@ -973,6 +1033,30 @@ function main(): number {
 
 	// ---- B.11 Wire v4 Teeth: JS golden render check (no C++ harness) --------
 	runTeethJsChecks(report);
+
+	// ---- B.12 Wire v5 round-trip byte-identity (TS <-> C++ encoders) --------
+	const b12a = runV5Bytes('gul', gulWaves());
+	report(b12a.pass, 'B.12a v5 GUL doc (16 frames, classic shapes — hybrid deflate picks smaller)', b12a.detail);
+	const b12b = runV5Bytes('full_warps', makeDoc(makeFullConfig('AM', true)));
+	report(b12b.pass, 'B.12b v5 full config (enum params, sparse masks, Δ values, out warps)', b12b.detail);
+	const b12c = runV5Bytes('teeth_addultra', makeDoc({
+		name: 'v5mix',
+		sources: [
+			{ enabled: true, type: 'Teeth', harmonic: 1, phase: 0, gain: 1, bias: 0,
+				teeth: [
+					{ pos: 0.125, width: 1.0, amp: 0.8 }, { pos: 0.33, width: 0.5, amp: -0.4 },
+					{ pos: 0.0, width: 1.0, amp: 0.0 }, { pos: 0.62, width: 9.0, amp: 0.25 },
+				] },
+			{ enabled: true, type: 'Sine', harmonic: 2.5, phase: 0.5, gain: 0.5, bias: -0.25 },
+		],
+		combine: 'Max',
+		modifiers: { invert: true, mirror: true },
+		perSourceWarp: [[], [{ id: 'm1', type: 'CZ Reso', enabled: true, params: { Reso: 0.9, Window: 'Tri' } }]],
+		outputWarp: [{ id: 'm2', type: 'Additive Ultra', enabled: true, params: { '17': 0.1, '23': -0.3, Mix: 0.25 } }],
+	}));
+	report(b12c.pass, 'B.12c v5 teeth + sparse/off-peak + 16-param Δ values + modifiers', b12c.detail);
+	const b12d = runV5Bytes('empty', []);
+	report(b12d.pass, 'B.12d v5 all-empty doc (16 empty waves)', b12d.detail);
 
 	// ---- C++ renderer diagnostics (informational — evidence for the report) --
 	const wf = wavefoldDiag();
