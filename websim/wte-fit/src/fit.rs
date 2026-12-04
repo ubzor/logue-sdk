@@ -133,9 +133,93 @@ pub fn fit_threads() -> usize {
 /// Run `f(i)` for i in 0..n over up to `workers` threads, collecting the
 /// results in FIXED slots — the returned order is identical to a sequential
 /// `(0..n).map(f)` regardless of scheduling. `workers <= 1` runs in place.
-fn par_collect<R: Send>(
+// ---------------------------------------------------------------------------
+// Global heavy-worker pool (REPORT §22): caps the CONCURRENTLY RUNNABLE
+// evaluator threads at the core count, at every nesting depth.
+//
+// The fan-out sites nest (4 symmetry combos × fit_one × {rank, rescan, warp,
+// CMA, …}), so the raw spawned-thread count is a product of nesting levels —
+// 4 combos × 4 inner = 16 runnable on 8 cores, a measured ~3–5% wall loss
+// (T=4 vs an ideal 8-thread schedule). The pool holds `nproc` tokens; a LEAF
+// worker takes one right before `f(i)` and returns it right after, so at most
+// `nproc` threads are ever inside an evaluator machine-wide (the pool is
+// process-global — concurrent server requests share the same budget).
+//
+// OUTER/INNER SPLIT. A parent worker that fans out nested work must NOT hold
+// a token: it parks in join() (not runnable) while its children work, so a
+// token held across the join reserves a core nobody is using. The first
+// version gated EVERY par_collect, including the parent combo fan-outs —
+// 4 combos held 4 of the 8 tokens for the whole pipeline, leaving the inner
+// rank/rescan/CMA phases 4 runnable threads instead of the 16 before (a
+// measured +26–29% REGRESSION, 04: 4.27 → 5.38 s at T=4). Hence: parents
+// (the symmetry-combo fan-outs, the CMA restart-seed fan) use `par_fan`
+// (no token); only LEAF sites — `par_collect` and cmaes's `par_eval` — gate
+// on the pool. After the split the runnable count is exactly
+// min(leaf demand, nproc): every phase runs saturated at 8, no
+// oversubscription, no idle cores.
+//
+// Bit-identity: the fixed slots, the per-core f64 ops and the reduction order
+// are unchanged — only the scheduling. Deadlock-free: a token holder only
+// runs a leaf `f(i)` that by contract never spawns workers or waits for a
+// token, and parents hold no token while waiting on their token workers —
+// no wait cycle can form. T=1 is untouched (workers ≤ 1 returns the
+// sequential loop, no tokens involved).
+fn nproc() -> usize {
+    std::thread::available_parallelism().map(|g| g.get()).unwrap_or(4)
+}
+
+struct TokenPool {
+    free: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+/// One held token — returned to the pool on drop (panic-safe).
+struct Token<'a>(&'a TokenPool);
+
+impl Drop for Token<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.free.lock().unwrap();
+        *g += 1;
+        drop(g);
+        self.0.cv.notify_one();
+    }
+}
+
+impl TokenPool {
+    /// Block until a core slot is free, take it.
+    fn acquire(&self) -> Token<'_> {
+        let mut g = self.free.lock().unwrap();
+        while *g == 0 {
+            g = self.cv.wait(g).unwrap();
+        }
+        *g -= 1;
+        Token(self)
+    }
+}
+
+static WORKER_POOL: std::sync::OnceLock<TokenPool> = std::sync::OnceLock::new();
+
+fn worker_pool() -> &'static TokenPool {
+    WORKER_POOL.get_or_init(|| TokenPool {
+        free: std::sync::Mutex::new(nproc()),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+/// Run `f` while holding a pool token (cmaes's `par_eval` workers go through
+/// this — that module is a sibling, not a child of `fit`).
+pub(crate) fn with_worker_token<R>(f: impl FnOnce() -> R) -> R {
+    let _tok = worker_pool().acquire();
+    f()
+}
+
+/// Shared fan-out: `workers` threads claim i round-robin, results land in
+/// FIXED slots (the returned order == a sequential `0..n` map). `gate` =
+/// whether the workers draw pool tokens (leaf sites) or run bare (parents).
+fn par_run<R: Send>(
     n: usize,
     workers: usize,
+    gate: bool,
     f: impl Fn(usize) -> R + Send + Sync,
 ) -> Vec<R> {
     if n == 0 {
@@ -144,6 +228,7 @@ fn par_collect<R: Send>(
     if workers <= 1 {
         return (0..n).map(f).collect();
     }
+    let pool = worker_pool();
     let next = std::sync::atomic::AtomicUsize::new(0);
     // (Option::None per slot — no Clone requirement on R.)
     let out: std::sync::Mutex<Vec<Option<R>>> =
@@ -156,7 +241,11 @@ fn par_collect<R: Send>(
                     if i >= n {
                         return;
                     }
-                    out.lock().unwrap()[i] = Some(f(i));
+                    // Leaf: block until a core slot is free (REPORT §22 pool).
+                    let _tok = if gate { Some(pool.acquire()) } else { None };
+                    let r = f(i);
+                    drop(_tok);
+                    out.lock().unwrap()[i] = Some(r);
                 })
             })
             .collect();
@@ -169,6 +258,28 @@ fn par_collect<R: Send>(
         .into_iter()
         .map(|o| o.unwrap())
         .collect()
+}
+
+/// LEAF fan-out over the token pool: `f(i)` must be pure evaluation — no
+/// nested worker spawning (a token holder that fans out would under-serve
+/// its own children, see the OUTER/INNER SPLIT note).
+fn par_collect<R: Send>(
+    n: usize,
+    workers: usize,
+    f: impl Fn(usize) -> R + Send + Sync,
+) -> Vec<R> {
+    par_run(n, workers, true, f)
+}
+
+/// PARENT fan-out (bare threads, no tokens): `f(i)` itself fans out nested
+/// leaf work (the symmetry-combo pipelines, the CMA restart-seed runs). The
+/// parent parks in join() while its children hold the tokens.
+fn par_fan<R: Send>(
+    n: usize,
+    workers: usize,
+    f: impl Fn(usize) -> R + Send + Sync,
+) -> Vec<R> {
+    par_run(n, workers, false, f)
 }
 
 // Per-thread scratch render row for the parallel evaluators (the sequential
@@ -212,14 +323,21 @@ impl Budget {
         "fast"
     }
     /// Total CMA-ES eval budget per symmetry fit (objective = one quantized
-    /// render + RMS). Doubled 6000→12000 when the warp/rank pre-stages
-    /// became ~4x cheaper (stage 1): the saved wall-clock is redirected into
-    /// polish.
+    /// render + RMS). History: 6000 → 12000 (stage 1: the saved wall-clock
+    /// from the ~4x-cheaper warp/rank pre-stages was redirected into polish)
+    /// → **1000** (REPORT §22: the plateau stop — 25 stalled generations,
+    /// tol 1e-6 — converges every CMA instance on the corpus in ~500–800
+    /// evals, so 12000 was a vestigial cap that only wasted wall: 33 824
+    /// evals on frame 04 at 12000 vs 10 099 at 500, with the 500/1000
+    /// outputs 64/64 BIT-IDENTICAL to the 12000 corpus baseline). 1000 =
+    /// main_budget 500 (the .max(500) floor) + a minimal live restart
+    /// budget (~83 evals/seed); WTEFIT_CMA_EVALS=500 skips the restarts
+    /// outright (also 64/64 bit-identical, ~0.3 s less on heavy frames).
     pub fn cmaes_evals(self) -> usize {
         std::env::var("WTEFIT_CMA_EVALS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(12000)
+            .unwrap_or(1000)
     }
     /// Fraction of the CMA-ES budget the MAIN run gets (the rest: restarts).
     pub fn cmaes_main_frac(self) -> f64 {
@@ -560,9 +678,17 @@ fn corner_polish(
     let mut u = norm_cfg(&space, cfg);
     let mut best_jw = jw0;
     let mut best_cfg = cfg.clone();
-    let mut rrow = vec![0.0f64; n];
-    let mut u2 = vec![0.0f64; ndim];
     let mut probes = 0usize;
+    // §22: the 8 probe slots per param (m = 1,2,4,8 × sgn = +,−, legacy
+    // order) are pure functions of (cfg, space, u, i, slot) — evaluate them
+    // in parallel over the free pool (the corner stage runs LAST, all other
+    // fit threads are done), then reduce in SLOT ORDER with the EXACT legacy
+    // selection (strict `<`, first wins). Bit-identical to the sequential
+    // loop; only the wall time drops (~8× on the probe part, REPORT §22).
+    const OFFS: [(f64, f64); 8] = [
+        (1.0, 1.0), (1.0, -1.0), (2.0, 1.0), (2.0, -1.0),
+        (4.0, 1.0), (4.0, -1.0), (8.0, 1.0), (8.0, -1.0),
+    ];
     timing.begin();
     for _sw in 0..sweep_n {
         let mut moved = 0;
@@ -573,25 +699,39 @@ fn corner_polish(
             }
             let stn = st / (space.hi[i] - space.lo[i]);
             let u_base = u[i];
-            let mut best_mv: Option<(f64, f64)> = None; // (jw, du)
-            for m in [1.0_f64, 2.0, 4.0, 8.0] {
-                for sgn in [1.0_f64, -1.0] {
-                    let du = sgn * m * stn;
+            // The legacy `probes` counter: the IN-RANGE candidates (the same
+            // range check and du expression, computed without the renders).
+            probes += (0..8)
+                .filter(|&k| {
+                    let nv = u_base + OFFS[k].1 * OFFS[k].0 * stn;
+                    !(nv < 0.0 || nv > 1.0)
+                })
+                .count();
+            let slots: Vec<Option<(f64, f64)>> =
+                par_collect(8, nproc(), |k| {
+                    let (mm, sgn) = OFFS[k];
+                    let du = sgn * mm * stn;
                     let nv = u_base + du;
                     if nv < 0.0 || nv > 1.0 {
-                        continue;
+                        return None;
                     }
-                    probes += 1;
-                    u2.copy_from_slice(&u);
-                    u2[i] = nv;
-                    let c = space.apply(cfg, &u2).snapped();
-                    render(&c, n, 0, &mut rrow);
-                    let rr = rms_err(target, &rrow);
-                    if rr > rms0 * (1.0 + budget_rel) {
-                        continue;
-                    }
-                    let jj = jw(&rrow);
-                    if jj < best_jw - 1e-9 && best_mv.map_or(true, |b| jj < b.0) {
+                    let mut lu = u.clone();
+                    lu[i] = nv;
+                    let c = space.apply(cfg, &lu).snapped();
+                    with_fit_row(|row| {
+                        render(&c, n, 0, row);
+                        let rr = rms_err(target, row);
+                        if rr > rms0 * (1.0 + budget_rel) {
+                            return None;
+                        }
+                        let jj = jw(row);
+                        (jj < best_jw - 1e-9).then_some((jj, du))
+                    })
+                });
+            let mut best_mv: Option<(f64, f64)> = None; // (jw, du)
+            for slot in slots {
+                if let Some((jj, du)) = slot {
+                    if best_mv.map_or(true, |b| jj < b.0) {
                         best_mv = Some((jj, du));
                     }
                 }
@@ -694,7 +834,7 @@ pub fn fit_bytes_timed(
     // skeleton): fan them over the pool — each with its own FitTiming,
     // merged back in combo order.
     let skel_par: Vec<(bool, bool, f64, FitParts, FitTiming)> =
-        par_collect(combos.len(), workers, |i| {
+        par_fan(combos.len(), workers, |i| {
             let (invert, mirror) = combos[i];
             let mut t = target;
             if mirror {
@@ -756,7 +896,7 @@ pub fn fit_bytes_timed(
     // fan them over the pool (per-thread FitTiming, merged in sorted order);
     // the winner reduction replays in the original order with the exact
     // (rms, min-voices) tie-break.
-    let fulls: Vec<(RenderCfg, Metrics, FitTiming)> = par_collect(n_full, workers, |i| {
+    let fulls: Vec<(RenderCfg, Metrics, FitTiming)> = par_fan(n_full, workers, |i| {
         let (invert, mirror, _s, p) = &skel[i];
         let mut t = target;
         if *mirror {
@@ -3785,7 +3925,7 @@ fn cmaes_polish(
             // base's VarSpace, own seeded RNG) — fan the seed list over the
             // pool; the winner reduction replays in seed order (strict `<`,
             // first-wins on ties).
-            let seed_runs: Vec<(Vec<f64>, f64)> = par_collect(seeds.len(), workers, |i| {
+            let seed_runs: Vec<(Vec<f64>, f64)> = par_fan(seeds.len(), workers, |i| {
                 let (u0, base, s) = &seeds[i];
                 let space_i = VarSpace::build(base);
                 let mut obj_i = |u: &[f64]| {

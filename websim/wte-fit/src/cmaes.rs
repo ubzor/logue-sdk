@@ -447,7 +447,10 @@ fn par_eval<F: Fn(&[f64]) -> f64 + Sync>(xs: &[Vec<f64>], f: &F, workers: usize)
                     if i >= n {
                         return;
                     }
-                    let v = f(&xs[i]);
+                    // Leaf evaluator: hold a core-slot token (REPORT §22 pool)
+                    // so the runnable count is capped at nproc across all the
+                    // nested CMA fan-outs.
+                    let v = crate::fit::with_worker_token(|| f(&xs[i]));
                     fs.lock().unwrap()[i] = v;
                 })
             })

@@ -757,7 +757,7 @@
 				class="btn btn-primary btn-xs"
 				disabled={!fitBytes || fitting}
 				onclick={() => void runFit()}
-				title="Fit the loaded .wav into a WaveConfig recipe (native Rust fitter over HTTP, ≈2–10 s — quiet frames ~2 s, 8-voice heavy frames ~9.5 s; result is tab-local only)"
+				title="Fit the loaded .wav into a WaveConfig recipe (native Rust fitter over HTTP, ≈2–5 s — quiet frames ~2 s, 8-voice heavy frames ~4 s; result is tab-local only)"
 			>
 				Fit
 			</button>

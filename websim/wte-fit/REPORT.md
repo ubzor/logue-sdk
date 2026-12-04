@@ -2097,3 +2097,141 @@ being the riskiest for the sharp-teeth frames. No further speed change was
 made in this session beyond the (reverted) rescan cache; the shipped state
 is rank-cache-ON / rescan-cache-OFF, bit-identical to the §20 corpus
 baseline (cp4rc), mean rmsErr 0.0787.
+
+## 22. Worker pool + parallel corner walk + CMA budget 12000 → 1000 (2026-12-04)
+
+User request: «давай попробуем ещё увеличить скорость» → safe package
+(1: parallel corner walk, 2: CMA budget probe, 4: outer/inner thread split).
+All three shipped; the last one is the big one.
+
+### 22.1 Global heavy-worker pool with an OUTER/INNER split (the first version REGRESSED)
+
+The §17 parallel sites nest: 4 symmetry combos × fit_one × {rank, rescan,
+warp, CMA, …}. The raw spawned-thread count is a product of nesting levels —
+4 combos × 4 inner workers = 16 runnable on 8 cores (~3–5% wall loss, §21.3).
+The pool holds `nproc` tokens; a worker takes one right before `f(i)` and
+returns it right after, so at most `nproc` threads are inside an evaluator
+machine-wide (process-global — concurrent server requests share the budget).
+
+**The trap (measured):** the first version gated EVERY `par_collect`,
+including the PARENT combo fan-outs. A parent parks in `join()` — not
+runnable — while its children work, but it still HELD its token for the
+whole pipeline. Result: 4 combos held 4 of the 8 tokens for the entire fit,
+leaving the inner rank/rescan/CMA phases 4 runnable threads instead of the
+16 before → a **+26–29% REGRESSION** (04: 4.27 → 5.38 s, 05: 1.55 → 2.00 s
+at T=4; still bit-identical — only the scheduling had changed).
+
+**The fix — outer/inner split:** parents (the symmetry-combo fan-outs at
+pass1/pass2, the CMA restart-seed fan) use `par_fan` (bare threads, no
+token); only LEAF sites gate on the pool — `par_collect` (rank, rescan,
+score, warp screen/refine, corner probes) and cmaes's `par_eval` (via the
+pub(crate) `with_worker_token`). After the split the runnable count is
+exactly `min(leaf demand, nproc)` = 8: every phase runs saturated, no
+oversubscription, no idle cores. Bit-identity is preserved by construction
+(fixed slots, per-core f64 ops, reduction order all unchanged). Deadlock-
+free: a token holder only runs a leaf `f(i)` that never spawns workers or
+waits for a token; parents hold no token while waiting on their token
+workers — no wait cycle. T=1 is untouched (`workers <= 1` returns the
+sequential loop, no tokens).
+
+Gates: spot 00/04/05/07/11/13/20 — T=1 AND T=4 BIT-IDENTICAL to the shipped
+cp4rc state, T=1 ≡ T=4 (T-invariance); wall restored (04: 4.34 s, 05: 1.59 s,
+11: 3.56 s, 13: 3.33 s ≈ the pre-pool numbers).
+
+### 22.2 Parallel corner walk (the §19 stage was sequential by habit, not by need)
+
+`corner_polish`'s 8 probes per parameter (m = 1,2,4,8 × sgn = ±, legacy
+order) are pure functions of (cfg, space, u, i, slot) — now evaluated with
+`par_collect(8, nproc())` and reduced in SLOT ORDER with the EXACT legacy
+selection (strict `<`, first wins) → bit-identical to the sequential loop,
+T-invariant (part of the §22.1 spot gate). The diagnostic `probes` counter
+recomputes the legacy in-range test without the renders (same range check
+and du expression). Wall: the probe part runs ~8× faster; absolute gain is
+small (corner ≈ 0.06–0.11 s of a 3–4 s fit — it is the LAST stage, all other
+threads are free, and most frames stop at the `rms0 < 0.015` early-exit),
+but the walk no longer serializes on the worst frames (11: 18–24 bad tips).
+
+### 22.3 CMA budget: 12000 was a vestigial cap — the plateau stop does the real work
+
+**The null probe (a lesson).** `WTEFIT_CMA_EVALS=9000` and `=6000` were run
+on the full 64-frame corpus: 64/64 BIT-IDENTICAL (both) — and the wall
+times were IDENTICAL to the default (200 s / 198 s corpus totals). First
+suspicion: load noise. Direct A/B on frame 04 exposed the truth:
+`cmaesEvals` = 33 824 for 12000, 9000 AND 6000 — **the env knob had no
+effect in that region**. The budget never binds below ~6000 per symmetry
+fit: a bit-identical probe that does not change the eval counter gates
+NOTHING. (An extreme value, 500, moved the evals to 10 099 — the knob is
+alive, the 6000–12000 band was simply inert.)
+
+**Why.** The plateau stop (window 25 generations, tol 1e-6 × max(1,
+baseline), floor 3e-5) converges EVERY CMA instance on the corpus in
+~500–800 evals. Frame 04's 33 824 evals = ~20 CMA instances (4 combos ×
+main+restarts + cos_rival + dft_rival) × their natural plateau length. Once
+a run stalls, no eval can improve the winner by more than ~25×tol ≈ 2.5e-5
+rms — the extra 11 000 evals at the 12000 cap were polishing a plateau that
+was already flat. The 12000 default was set in the stage-1 era («the saved
+wall-clock is redirected into polish») before the plateau stop + the cheap
+pre-stages made the mains converge in hundreds of evals.
+
+**The wall ladder (T=4 spot, frame 04 / 11 / 13 / quiet 05):**
+
+| B (per-combo) | main | 04 | 11 | 13 | 05 |
+|---|---|---|---|---|---|
+| 12000 (shipped) | 4800 | 4.37 s | 3.56 s | 3.33 s | 1.59 s |
+| 3000 | 1200 | 4.27 s | 3.47 s | 3.35 s | 1.52 s |
+| 2000 | 800 | 4.13 s | 3.38 s | 3.26 s | 1.58 s |
+| **1000** | **500** | **3.74 s** | **2.91 s** | **2.77 s** | 1.53 s |
+| 500 | 500 | 3.45 s | 2.68 s | 2.51 s | 1.59 s |
+
+The cliff is between main_budget 800 and 500: the heavy-frame mains plateau
+in 500–800 evals, so everything below 2000 is free until it cuts a main that
+genuinely stalls late — which the corpus gate now answers. Quiet frames are
+unaffected (they plateau in ~4k evals total, already below 6000).
+
+**Gates (the decision):** full 64-frame corpus, T=4, NPROC=2:
+- `WTEFIT_CMA_EVALS=1000` → **64/64 STRICT bit-identical** (mean rmsErr
+  0.078711 unchanged), corpus wall 166 s (was ~200 s, −17%);
+- `WTEFIT_CMA_EVALS=500` → **64/64 STRICT bit-identical**, 153 s (−23%).
+
+**Shipped: default 1000** (`Budget::cmaes_evals()`). It gives main_budget
+500 — the SAME as 500 (the `.max(500)` floor) — while keeping the restart
+mechanism LIVE at a minimal ~83 evals/seed (the corpus says those restarts
+add nothing today, but the path stays alive and tunable via
+`WTEFIT_CMA_EVALS`; `=500` skips them outright for ~0.3 s less on heavy
+frames). The 6000/9000 null probe is documented here so the next speed
+investigation starts from the eval counter, not the JSON diff.
+
+UI: the Fit-button time hint is now ≈2–5 s (corpus-measured: median 5.1 s
+under NPROC=2 contention, max 7.8 s; solo heavy frames 2.5–3.7 s).
+
+### 22.4 Net (vs the shipped pre-§22 state, T=4 solo)
+
+| frame | pre-§22 | post-§22 | |
+|---|---|---|---|
+| 04 (heavy, 8-voice) | 4.27 s | 3.74 s | −12% |
+| 07 | 4.26 s | 3.98 s | −7% |
+| 11 (sharp) | 3.56 s | 2.91 s | −18% |
+| 13 (sharp) | 3.33 s | 2.77 s | −17% |
+| 05 (quiet) | 1.55 s | 1.53 s | ≈ |
+
+Corpus 64 (NPROC=2): median 6.4 → 5.1 s. Combined with §17 (×4.6 vs the
+in-browser wasm) and §20 (×1.75 rank cache), a heavy frame is now ~×11
+faster than the original in-browser wasm fit.
+
+Gates summary: cargo 17/17; new-default spot 00/04/05/07/11/13/20 BIT-
+IDENTICAL (T=1 and T=4, T-invariant); corpus 64 @ B=1000 and @ B=500 both
+64/64 strict bit-identical to cp4rc; svelte-check 0 err / 3 pre-existing
+warnings; headless smoke GREEN — page fit ≡ corpus CLI (rmsErr 0.044694035713781076
+bit-equal, cornerGain 0.3428713720992862, «сид 187 B» badge,
+`configBitIdentical: false` = the documented `name` field only, 0 console
+errors, end-to-end fit ~4 s on the page).
+
+### 22.5 What was NOT touched
+
+- Rescan φ-screen 256 → 128+refine (§21.3) — still the one remaining
+  corpus-gated search change, still the highest risk for the sharp-teeth
+  frames (04/07/11/13). Not taken: the budget cut bought the heavy-frame
+  wall without touching the phase resolution.
+- The 2 inverted symmetry combos still burn a full (now 500-eval) CMA each
+  and collapse to ~0.99 in natural space — correctness-level, unchanged
+  (§21.2).
