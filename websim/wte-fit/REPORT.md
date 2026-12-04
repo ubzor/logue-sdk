@@ -2235,3 +2235,195 @@ errors, end-to-end fit ~4 s on the page).
 - The 2 inverted symmetry combos still burn a full (now 500-eval) CMA each
   and collapse to ~0.99 in natural space — correctness-level, unchanged
   (§21.2).
+
+## 23. Spikiness: cheap target classifier + spiky-aware search (2026-12-04)
+
+User ask: «для шипастых волн один подход, для волн с маленьким кол-вом
+шипов — другой» — a cheap (µs-scale, pre-search) classification of the
+TARGET plus spiky-aware search, in three levels: (A) classifier + UI
+badge, (B) a J_w tip-weighted CMA candidate for spiky frames, (C) a
+tooth_rival spike-carrier skeleton. Discipline: smooth frames stay
+bit-identical, spiky frames never hard-regress (budgeted best-of), no
+branching of existing stages (the §13/B2 calibration of φ-grids /
+top_pairs / budgets stays untouched), every branch env-knobbed with a
+bit-identical off-switch.
+
+### 23.0 (A) The target descriptor
+
+`target_tips(target)` (fit.rs) refactors the §19 target-side tip logic out
+of `tip_ratios` into a shared `TargetTip {idx, depth, sign, w50}` set —
+bit-identical: same extrema test, same 0.15 depth gate against the local
+±10 base, same depth-desc stable sort, same 24 cap, same min-spacing-6
+dedupe, same per-tip (depth, sign) recompute. The only new data is
+`w50` — the half-width at half-depth (samples, both flanks, cap 12/flank,
+base = x[i] − s·depth, the tips.py convention): w50 ≤ 8 reads as a sharp
+tooth (§19.2).
+
+`target_descriptor(target)` computes, once per fit in natural space (µs-
+scale: one moment pass + the tip set + a 256-pt DFT via phasor recursion,
+~32k MACs):
+
+| field | meaning | sine reference |
+|---|---|---|
+| `tips` | significant tips (the §19 set) | 2 |
+| `narrow` | tips with w50 ≤ 8 | 0 |
+| `crest` | max\|x\| / rms(x) | 1.41 |
+| `kurtosis` | m4 / m2² (raw moments) | 1.5 |
+| `hiBand` | DFT power share at k ≥ 32 (the inexpressible sine band — the additive warps reach only sine k ≤ 31) | 0 |
+| `spiky` | the class flag (§23.1) | false |
+| `tipW50` | per-tip widths, tip order | — |
+
+All quantities are even under invert (x → −x) and mirror (reversal), so
+the class is well-defined in natural space although the search branches
+work on transformed copies. Contract: additive top-level `descriptor`
+(`#[serde(default)]`, camelCase) on `FitOutput` — old .fit.json files load
+unchanged; the UI `.fit.json` validator is additive-compatible. UI badge
+in the Import Wave metrics row: «шипы N (узких M) · spiky» (title: the
+full descriptor + what the class enables).
+
+### 23.1 The class rule — calibrated on the corpus
+
+First rule (`narrow ≥ 2 || (crest ≥ 2.0 && narrow ≥ 1)`) classified
+55/64 Roikat_6042 frames as spiky: the farm's frames are toothed by
+nature, the gate selected nothing. Two observations drove the shipped
+rule: (i) the two branches serve different situations, so they get
+INDEPENDENT triggers; (ii) `hiBand` cleanly separates the frames whose
+teeth live in the inexpressible band (11: 0.074, 13: 0.051, rest ≤ 0.002
+until the next cluster at 0.012–0.019).
+
+Shipped rule (env-tunable for no-rebuild calibration):
+
+- **B trigger** (gates the J_w CMA candidate, §23.2): teeth the mechanism
+  CAN represent but the search smooths → `narrow ≥ WTEFIT_SPIKY_NARROW`
+  (default **4**) — 48/64 frames.
+- **C trigger** (gates tooth_rival, §23.3): teeth in the inexpressible
+  band → `hiBand ≥ WTEFIT_TOOTH_HI` (default **0.03**) — 13/64 frames
+  (11, 13, 18, 21, 23, 25, 26, 50, 51, 59, 60, 61, 63; all 13 ⊆ B on this
+  corpus).
+- `spiky` = B ∨ C = **48/64**; smooth = **16/64**
+  (00, 01, 03, 05, 06, 12, 14, 16, 28, 29, 30, 32, 35, 45, 49, 56).
+- `WTEFIT_SPIKECLASS=0` = master safety knob: never spiky → all branches
+  off → bit-identical pre-§23 pipeline.
+- crest/kurtosis stay in the descriptor for the UI/diagnostics; they do
+  not drive the class (they separate poorly on this corpus).
+
+Key frames classify as intended: 04 (narrow 8), 07 (9), 11 (21), 13 (20)
+→ spiky; 00 (0 tips), 05 (2 narrow) → smooth.
+
+### 23.2 (B) The J_w CMA candidate
+
+`cmaes_polish` gains a `spiky` parameter (plumbed from the descriptor
+through `fit_one` → `fit_tail`; rival pipelines pass `false`). For spiky
+frames, after the main CMA + restarts, one extra CMA-ES run: start = the
+current winner u (all restart bases share the main VarSpace layout),
+σ0 = **0.002** (≈ 8 wire-grid steps, the §19.4 survivable-basin width),
+deterministic seed (seed+777), own budget `WTEFIT_SPIKECMA_EVALS`
+(default 1500; the plateau stop ends it at ~400), objective = the §19
+J_w (weight 1+64 inside every significant target tip's ±8 window — all
+tips, so the objective is fit-state-independent).
+
+Three measured findings shaped it:
+
+1. **Strict best-of-plain-rms is a NO-OP by construction** (v1): the
+   winner is a plain-rms local minimum, so a weighted point can only win
+   by trading global rms for sharper teeth — 0/6 corpus frames changed.
+   Acceptance is now the §19 corner discipline: the J_w point must
+   improve J_w by ≥ 1e-4 rel AND cost ≤ `WTEFIT_SPIKECMA_BUDGET`
+   (default 3% plain rms — the SAME bound the corner walk ships).
+2. **σ0=0.15 collapses the population** (the production CMA σ0): the
+   cancellation balance (§19.4) has a ~1–8-grid-step basin; σ0=0.15
+   (≈ 600 steps) throws the whole population into a catastrophic basin
+   — measured jw ×8–9 in ~400 evals, run useless (jw 0.065 → «best»
+   0.57). The ladder: 0.01 still drifts (plain cost +30–170%, 0 accepts);
+   0.005 drifts at the edge (+13–69%, 0 accepts); **0.002 stays inside**
+   and finds real J_w gains within budget (07: a PURE improvement, plain
+   −3.1%). 0.002 is the shipped default (`WTEFIT_SPIKECMA_SIGMA`).
+3. The run fires per symmetry combo (4 combos → 4 parallel J_w runs,
+   each in its own winner; the inter-combo selection on plain rms
+   stays the final arbiter). Cost: 0.3–1.3 s wall on spiky frames at
+   T=4 (in parallel with the sibling combos).
+
+**Corpus result** (64, T=4, NPROC=2, vs the pre-§23 baseline):
+**58 bit-identical / 1 improved / 5 trade (≤ +3%) / 0 violations** — all
+16 smooth frames strict bit-identical, all 6 changes on spiky frames:
+
+| frame | rel plain rms | final tip badness (Σ deficit) |
+|---|---|---|
+| 15 | **−3.35%** (pure gain) | 2.89 → 2.46 (−15%) |
+| 13 | +1.41% | 5.31 → 4.66 (−12%) |
+| 41 | +2.23% | 1.98 → 1.76 (−11%) |
+| 54 | +1.16% | (improved) |
+| 39 | +1.66% | 2.89 → 2.93 (FLAT — the documented wash case: the 3% budget was spent without perceptual gain) |
+| 53 | +0.62% | (improved) |
+
+Mean over changed: +0.62%. The J_w run and the corner walk are
+complementary: CMA moves the point along the gentle ridge (moves larger
+than the walk's ±8-grid-step probes), the walk then polishes on top of
+the J_w point — 13's gain (5.31 → 4.66) is the combined effect.
+
+Knobs: `WTEFIT_SPIKECMA` (0 = off → bit-identical pre-§23.2),
+`WTEFIT_SPIKECMA_SIGMA` (0.002), `WTEFIT_SPIKECMA_EVALS` (1500),
+`WTEFIT_SPIKECMA_BUDGET` (3%), `WTEFIT_SPIKECMA_DIAG` (1 = per-run
+jw/plain/cost/acceptance line).
+
+### 23.3 (C) tooth_rival — the spike-carrier skeleton
+
+Design (mirror of cos_rival, §13): for C-triggered frames, run the
+greedy skeleton against the SHARP part of the target (target minus its
+DC + {cos,sin} 1..16 projection — the teeth, body removed, so the rank
+screen's slots all go to high-band-rich shapes: a Spike/Saw/Square/Wave
+Pkt source carries spectral content far above k = 31, unlike a sine),
+then the standard polish (add_warps + CMA-ES on the FULL target — the
+additive stack re-adds the body) + prune; best-of {main, rival} on TRUE
+rms → can never regress. `WTEFIT_TOOTHRIVAL`: 0 / 2 (hiBand gate) / 1
+(always); the inner skeleton uses `Phase::Skeleton` (stops before
+`fit_tail` — no recursion into the rival).
+
+### 23.4 tooth_rival: measured dead end on the Roikat corpus — shipped OFF
+
+Two measurements, both negative:
+
+1. **Probe** (temporary example, deleted): hand-rolled Spike(h,p) + 3
+   DFT sines, (h,p) grid + LSQ (g,b) — best over ~5k variants per frame:
+   2–3× WORSE than the shipped fit on every C frame
+   (11: 0.214 vs 0.094; 13: 0.197 vs 0.095; 21: 0.421 vs 0.181; 25:
+   0.505 vs 0.178; 51: 0.281 vs 0.158; 61: 0.454 vs 0.179; 59: 0.611 vs
+   0.219). The teeth vary in depth/width (11: mixed narrow/wide, depths
+   0.15–0.9), so one equal-amplitude spike comb (a Spike source's
+   structural constraint) is a poor model.
+2. **Full rival** (greedy skeleton on the sharp part — the honest test,
+   any of 30 shapes per slot): won **0/13** gated frames (0/64 corpus);
+   the skeleton ends up in the main pipeline's basin, polish can't close
+   the gap. Wall cost would have been +4–6 s per gated frame at T=4.
+
+Precedent: Design A (§9) — a structurally-motivated rival that the
+corpus gate killed. Shipped DEFAULT OFF (`WTEFIT_TOOTHRIVAL` default
+"0"); the code and knob stay for other corpora where the teeth might be
+a cleaner comb. The OFF path is an exact no-op (gate check + return —
+no DFT, no render): verified 64/64 bit-identical to the B-only corpus.
+
+### 23.5 Gates summary
+
+- **Corpus 64** (T=4, NPROC=2, final defaults: B on, C off) vs pre-§23:
+  58 strict bit-identical / 1 improved / 5 trade ≤ +3% / **0
+  violations**; all 16 smooth frames bit-identical; mean over changed
+  +0.62%; wall median 5.2 s, total 164 s (the J_w runs ride the parallel
+  combo fan-out).
+- **Phase-0 gate** (descriptor + `tip_ratios` refactor only, search
+  untouched): 64/64 strict bit-identical (excluding the new `descriptor`
+  field) — the refactor is clean.
+- **tooth_rival OFF** = exact no-op: 64/64 bit-identical to the B-only
+  corpus (the only field-level diff in any pair is `ms`).
+- **T-invariance**: spot 00/04/05/07/11/13/20 T=1 ≡ T=4 bit-identical
+  (the J_w run uses the same `run`/`run_sync` pair as the main CMA —
+  T-invariant by construction, §17.2).
+- **Off-switches**: `WTEFIT_SPIKECMA=0` → bit-identical pre-B (verified
+  on all 7 spot frames); `WTEFIT_TOOTHRIVAL=0` (the default) → bit-
+  identical; `WTEFIT_SPIKECLASS=0` → all branches off.
+- Descriptor determinism: all non-`spiky` descriptor fields
+  bit-identical across the three code generations (first rule / final
+  rule / +tooth_rival) — the tip set, moments and DFT are stable.
+- cargo 17/17; svelte-check 0 err / 3 pre-existing warnings; headless
+  smoke GREEN (fit ≡ corpus CLI on 04, «шипы 16 (узких 8) · spiky»
+  badge rendered, «сид 187 B», 0 console errors); server restarted onto
+  the new binary (:8001).

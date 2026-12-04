@@ -813,6 +813,14 @@
 				<span class="badge badge-soft badge-sm font-mono" title="Correlation">
 					corr {fitResult.metrics.corr.toFixed(4)}
 				</span>
+				{#if fitResult.descriptor && (fitResult.descriptor.tips ?? 0) > 0}
+					<span
+						class="badge badge-soft badge-sm font-mono"
+						title="Описатель шипастости ЦЕЛИ (fitter, до поиска): значимые зубья (экстремумы, глубина ≥ 0.15) и узкие из них (полширина ≤ 8 точек); crest = max/rms (синус ≈ 1.41), kurt = m4/m2² (синус ≈ 1.5), hi-band = доля мощности в гармониках k≥32 (механизм их не воспроизводит). «spiky» — для этой волны запускаются дополнительные ветки поиска (J_w CMA / tooth-rival)."
+					>
+						шипы {fitResult.descriptor.tips}{#if (fitResult.descriptor.narrow ?? 0) > 0} (узких {fitResult.descriptor.narrow}){/if}{#if fitResult.descriptor.spiky} · spiky{/if}
+					</span>
+				{/if}
 				{#if ceiling != null && ceiling >= 5}
 					<span
 						class="badge badge-soft badge-warning badge-sm font-mono"

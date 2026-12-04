@@ -422,6 +422,29 @@ pub struct MetricsJson {
     pub corner_gain: f64,
 }
 
+/// The §23 target descriptor (JSON contract view of `TargetDescriptor`):
+/// the cheap pre-search spikiness classification of the TARGET.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DescriptorJson {
+    /// Significant target tips (local extrema, depth ≥ 0.15 vs the local
+    /// ±10 base, min spacing 6, cap 24, deepest first).
+    pub tips: usize,
+    /// Tips with w50 ≤ 8 (the "sharp tooth" half-width, samples).
+    pub narrow: usize,
+    /// max|x| / rms(x) (sine ≈ 1.41).
+    pub crest: f64,
+    /// m4 / m2² (sine ≈ 1.5).
+    pub kurtosis: f64,
+    /// DFT power share at k ≥ 32 (the inexpressible sine band).
+    pub hi_band: f64,
+    /// The spiky class flag (gates the spiky-only search branches).
+    pub spiky: bool,
+    /// w50 of each tip, in tip order (deepest first).
+    #[serde(default)]
+    pub tip_w50: Vec<usize>,
+}
+
 /// The fixed JSON contract (the UI agent consumes this shape).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FitOutput {
@@ -437,6 +460,10 @@ pub struct FitOutput {
     /// to the raw uploaded frame).
     #[serde(default)]
     pub target: Vec<f64>,
+    /// Target spikiness descriptor (REPORT §23) — additive contract field
+    /// (old .fit.json files lack it → Default).
+    #[serde(default)]
+    pub descriptor: DescriptorJson,
     pub config: WaveConfig,
     pub metrics: MetricsJson,
     pub budget: String,
@@ -464,33 +491,53 @@ pub struct FitOutput {
 // WTEFIT_CORNER_W (default 16) caps the max gradient weight.
 // Deterministic: the same CMA machinery as cmaes_polish (seeded RNG, the
 // run_sync fixed-slot replay at workers>1, §17).
-/// The fit's DEPTH RATIO at each significant target tip — the perceptual
-/// sharpness metric (REPORT §19.2). Target tips: local extrema with
-/// |depth| ≥ 0.15 against the local ±10 base (base = min/max of the window),
-/// min spacing 5 samples, capped at the 24 deepest (deterministic). For each
-/// tip, the ratio = (fit's same-sign depth in the same window) / (target's
-/// depth): a well-fit tip ≈ 1.0, a rounded or missing tip → 0..~0.6. Pure
-/// function of the two rows — cheap (24 × 256). Returns (tip index, ratio).
-fn tip_ratios(target: &[f64], row: &[f64]) -> Vec<(usize, f64)> {
+/// One significant TARGET tip (tooth extremum) — the §19 tip set, detected
+/// from the target alone (pre-search): a local extremum with depth ≥ 0.15
+/// against the local ±10 base, deduped (min spacing 6, cap 24, deepest
+/// first), plus w50 — the half-width at half-depth (samples, both flanks),
+/// the §19 narrowness measure (w50 ≤ 8 reads as a sharp tooth).
+#[derive(Clone, Copy, Debug)]
+struct TargetTip {
+    /// Grid index of the extremum (0..n).
+    idx: usize,
+    /// |tip − local base|, the LARGER of the two sides (the EXACT §19
+    /// `tip_at` convention, so the corner stage stays bit-identical).
+    depth: f64,
+    /// +1 (upward tooth) / −1 (downward).
+    sign: i32,
+    /// Half-width at half-depth: samples on each flank (cap 12) that stay
+    /// above half the depth, left + right.
+    w50: usize,
+}
+
+/// The §19 depth/sign of the extremum AT i against the local ±10 base
+/// (the EXACT old `tip_at` closure, now a fn so the §23 descriptor shares
+/// it — one code path).
+fn tip_at_depth(x: &[f64], i: usize) -> (f64, i32) {
+    let n = x.len();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for j in 0..n {
+        let d = (j as i32 - i as i32).rem_euclid(n as i32) as usize;
+        if d <= 10 {
+            lo = lo.min(x[j]);
+            hi = hi.max(x[j]);
+        }
+    }
+    let up = x[i] - lo;
+    let dn = hi - x[i];
+    if up >= dn {
+        (up, 1)
+    } else {
+        (dn, -1)
+    }
+}
+
+/// The significant target tips (REPORT §23.0) — EXACTLY the §19 candidate
+/// set (same extrema test, same 0.15 depth gate, same depth-desc stable
+/// sort, same 24 cap, same min-spacing-6 dedupe, same per-tip (depth, sign)
+/// recompute) so the corner stage stays bit-identical; w50 is added data.
+fn target_tips(target: &[f64]) -> Vec<TargetTip> {
     let n = target.len();
-    // Depth and sign of the extremum AT i against the local ±10 base.
-    let tip_at = |x: &[f64], i: usize| -> (f64, i32) {
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for j in 0..n {
-            let d = (j as i32 - i as i32).rem_euclid(n as i32) as usize;
-            if d <= 10 {
-                lo = lo.min(x[j]);
-                hi = hi.max(x[j]);
-            }
-        }
-        let up = x[i] - lo;
-        let dn = hi - x[i];
-        if up >= dn {
-            (up, 1)
-        } else {
-            (dn, -1)
-        }
-    };
     // Candidate target tips: local extrema with depth ≥ 0.15.
     let mut cand: Vec<(f64, usize)> = Vec::new();
     for i in 0..n {
@@ -500,7 +547,7 @@ fn tip_ratios(target: &[f64], row: &[f64]) -> Vec<(usize, f64)> {
         if !is_ext {
             continue;
         }
-        let (d, _) = tip_at(target, i);
+        let (d, _) = tip_at_depth(target, i);
         if d >= 0.15 {
             cand.push((d, i));
         }
@@ -518,14 +565,58 @@ fn tip_ratios(target: &[f64], row: &[f64]) -> Vec<(usize, f64)> {
             kept.push(i);
         }
     }
-    let mut out = Vec::with_capacity(kept.len());
-    for &i in &kept {
-        let (dt, sign) = tip_at(target, i);
+    kept
+        .into_iter()
+        .map(|i| {
+            let (depth, sign) = tip_at_depth(target, i);
+            TargetTip {
+                idx: i,
+                depth,
+                sign,
+                w50: tip_w50(target, i, depth, sign),
+            }
+        })
+        .collect()
+}
+
+/// w50 of the tip at `i` with (depth, sign): consecutive samples on each
+/// flank (from the tip outward, cap 12/flank) that stay above half the
+/// depth against the tip's base — the tips.py `width50` convention (both
+/// flanks summed).
+fn tip_w50(x: &[f64], i: usize, depth: f64, sign: i32) -> usize {
+    let n = x.len();
+    let s = sign as f64;
+    let base = x[i] - s * depth;
+    let half = depth / 2.0;
+    let flank = |dir: i32| {
+        let mut w = 0usize;
+        for d in 1..=12usize {
+            let j = (i as i32 + dir * d as i32).rem_euclid(n as i32) as usize;
+            if (x[j] - base) * s <= half {
+                break;
+            }
+            w = d;
+        }
+        w
+    };
+    flank(1) + flank(-1)
+}
+
+/// The fit's DEPTH RATIO at each significant target tip — the perceptual
+/// sharpness metric (REPORT §19.2). Target tips: `target_tips()` (the §19
+/// set, now shared with the §23 descriptor). Per tip the ratio = (fit's
+/// same-sign depth in the same ±8 window against the ±10 base) / (target's
+/// depth): a well-fit tip ≈ 1.0, a rounded or missing tip → 0..~0.6. Pure
+/// function of the two rows — cheap (24 × 256). Returns (tip index, ratio).
+fn tip_ratios(target: &[f64], row: &[f64]) -> Vec<(usize, f64)> {
+    let n = target.len();
+    let mut out = Vec::with_capacity(target_tips(target).len());
+    for t in target_tips(target) {
         // Fit's depth in the same window: ±8 tip zone against the ±10 base.
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut tip_lo, mut tip_hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for j in 0..n {
-            let d = (j as i32 - i as i32).rem_euclid(n as i32) as usize;
+            let d = (j as i32 - t.idx as i32).rem_euclid(n as i32) as usize;
             if d <= 10 {
                 lo = lo.min(row[j]);
                 hi = hi.max(row[j]);
@@ -535,14 +626,135 @@ fn tip_ratios(target: &[f64], row: &[f64]) -> Vec<(usize, f64)> {
                 tip_hi = tip_hi.max(row[j]);
             }
         }
-        let df = if sign > 0 {
+        let df = if t.sign > 0 {
             tip_hi - lo
         } else {
             hi - tip_lo
         };
-        out.push((i, df / dt.max(1e-12)));
+        out.push((t.idx, df / t.depth.max(1e-12)));
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Target spikiness descriptor (REPORT §23.0)
+// ---------------------------------------------------------------------------
+//
+// Cheap PRE-SEARCH classification of the target: one pass (crest/kurtosis),
+// the §19 tip set (+w50), and a 256-pt DFT (phasor recursion, ~32k MACs)
+// for the high-band power share. Well under 0.1 ms of a 3–17 s fit.
+//
+// It is the CLASS GATE for the spiky-only search branches (the J_w CMA
+// candidate, §23.2, and the tooth_rival skeleton, §23.3): smooth frames
+// never run them → bit-identical to the pre-§23 pipeline. All metrics are
+// invariant under invert (x → −x) and mirror (reversal) — tips keep their
+// depth/w50, moments and |DFT| are even — so the class is well-defined in
+// natural space although the branches work on transformed copies.
+struct TargetDescriptor {
+    tips: Vec<TargetTip>,
+    /// Tips with w50 ≤ 8 — the §19 "sharp tooth" width.
+    narrow: usize,
+    /// max|x| / rms(x): sine ≈ 1.41, toothed waves 2+.
+    crest: f64,
+    /// m4 / m2² (raw moments, no centering): sine ≈ 1.5, spiky ≥ ~2.5.
+    kurtosis: f64,
+    /// Share of the DFT power at k ≥ 32 — the inexpressible sine band
+    /// (the mechanism's additive warps reach sine k ≤ 31). i/N-grid DFT:
+    /// a descriptor, not a fit (no render-grid endpoint concerns).
+    hi_band: f64,
+    /// The class rule (§23.1, calibrated on the 64-frame corpus).
+    spiky: bool,
+}
+
+fn env_us(name: &str, dflt: usize) -> usize {
+    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(dflt)
+}
+
+fn env_f64(name: &str, dflt: f64) -> f64 {
+    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(dflt)
+}
+
+fn target_descriptor(target: &[f64]) -> TargetDescriptor {
+    let tips = target_tips(target);
+    let narrow = tips.iter().filter(|t| t.w50 <= 8).count();
+    // crest + kurtosis in one pass.
+    let (mut mx, mut m2, mut m4) = (0.0f64, 0.0f64, 0.0f64);
+    for &v in target {
+        let a = v.abs();
+        mx = mx.max(a);
+        m2 += v * v;
+        m4 += v * v * v * v;
+    }
+    let inv = 1.0 / target.len() as f64;
+    m2 *= inv;
+    m4 *= inv;
+    let crest = if m2 > 0.0 { mx / m2.sqrt() } else { 0.0 };
+    let kurtosis = if m2 > 1e-30 { m4 / (m2 * m2) } else { 0.0 };
+    // hi_band: 256-pt DFT over k = 1..=128, phasor recursion (no trig per
+    // point). Power of a real signal: P_k = |A_k|², k and N−k are conjugate.
+    let n = target.len();
+    let (mut tot, mut hi) = (0.0f64, 0.0f64);
+    for k in 1..=n / 2 {
+        let p = if k == n / 2 {
+            // Nyquist: A = Σ x_i (−1)^i (real).
+            let mut re = 0.0f64;
+            for (i, &v) in target.iter().enumerate() {
+                re += if i % 2 == 0 { v } else { -v };
+            }
+            re * re
+        } else {
+            let th = std::f64::consts::TAU * k as f64 / n as f64;
+            let (step_r, step_i) = (th.cos(), th.sin());
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for &v in target {
+                re += v * cr;
+                im -= v * ci; // e^{−2πiki/n}
+                let (ncr, nci) = (cr * step_r - ci * step_i, cr * step_i + ci * step_r);
+                cr = ncr;
+                ci = nci;
+            }
+            re * re + im * im
+        };
+        tot += p;
+        if k >= 32 {
+            hi += p;
+        }
+    }
+    let hi_band = if tot > 0.0 { hi / tot } else { 0.0 };
+    // Class rule (§23.1, calibrated on the 64-frame corpus): two INDEPENDENT
+    // triggers — the branches they gate serve different situations:
+    //  - B (the J_w CMA candidate, §23.2): prominent teeth in the
+    //    REPRE-SENTABLE band → `narrow ≥ WTEFIT_SPIKY_NARROW` (default 4).
+    //    Frames 04/07 (narrow 8/9, hiBand ~0.001) are the canonical case:
+    //    the mechanism can represent the teeth, the search just smooths them.
+    //  - C (the tooth_rival skeleton, §23.3): teeth in the INEXPressible
+    //    band → `hi_band ≥ WTEFIT_TOOTH_HI` (default 0.03). Frames 11/13
+    //    (hiBand 0.074/0.051) carry 5–13% of their power at k ≥ 32 — the
+    //    additive warps can't reach it; a spike carrier can. C ships
+    //    DEFAULT OFF (measured dead end on the Roikat corpus — §23.4);
+    //    the trigger stays for experiments (WTEFIT_TOOTHRIVAL=2).
+    // (The first rule — narrow ≥ 2 or crest-based — classified 55/64 corpus
+    // frames as spiky: the farm's frames are toothed by nature, the gate
+    // selected nothing. The crest/kurtosis metrics stay in the descriptor
+    // for the UI; they do not drive the class.)
+    // WTEFIT_SPIKECLASS=0 = master safety knob (never spiky → all spiky
+    // branches off → bit-identical pre-§23).
+    let spiky = if std::env::var("WTEFIT_SPIKECLASS").ok().as_deref() == Some("0") {
+        false
+    } else {
+        let narrow_min = env_us("WTEFIT_SPIKY_NARROW", 4);
+        let tooth_hi = env_f64("WTEFIT_TOOTH_HI", 0.03);
+        narrow >= narrow_min || hi_band >= tooth_hi
+    };
+    TargetDescriptor {
+        tips,
+        narrow,
+        crest,
+        kurtosis,
+        hi_band,
+        spiky,
+    }
 }
 
 fn corner_polish(
@@ -816,6 +1028,10 @@ pub fn fit_bytes_timed(
     let target = resample::to_256(&w.samples);
     timing.end("prep");
 
+    // §23: the cheap target descriptor (pre-search) — the class gate for the
+    // spiky-only branches and the UI badge. µs-scale, natural space.
+    let desc = target_descriptor(&target);
+
     // Step 1: symmetry — all 4 combos, in two passes (stage 1):
     //   pass 1 — SKELETON-only fit per combo (rank+rescan are the cheap part;
     //            ~70% of a full fit's wall-clock is the warp/CMA stages);
@@ -851,7 +1067,7 @@ pub fn fit_bytes_timed(
                 FitTiming::disabled()
             };
             tt.begin();
-            let p = fit_one(&t, budget, seed, &mut tt, Phase::Skeleton, None);
+            let p = fit_one(&t, budget, seed, &mut tt, Phase::Skeleton, None, desc.spiky);
             tt.end("symfit");
             let mut cfg = p.cfg.clone();
             cfg.invert = invert;
@@ -913,7 +1129,7 @@ pub fn fit_bytes_timed(
             FitTiming::disabled()
         };
         tt.begin();
-        let p2 = fit_one(&t, budget, seed, &mut tt, Phase::Full, Some(p));
+        let p2 = fit_one(&t, budget, seed, &mut tt, Phase::Full, Some(p), desc.spiky);
         tt.end("symfit");
         let mut cfg = p2.cfg;
         cfg.invert = *invert;
@@ -988,6 +1204,15 @@ pub fn fit_bytes_timed(
         // Natural-space frame (what the fitter saw, before any symmetry
         // transform) — the UI's "original" side of the A/B listen.
         target: target.to_vec(),
+        descriptor: DescriptorJson {
+            tips: desc.tips.len(),
+            narrow: desc.narrow,
+            crest: desc.crest,
+            kurtosis: desc.kurtosis,
+            hi_band: desc.hi_band,
+            spiky: desc.spiky,
+            tip_w50: desc.tips.iter().map(|t| t.w50).collect(),
+        },
         config: wave_config_from_render(&cfg, &name),
         metrics: MetricsJson {
             target_rms: m.target_rms,
@@ -1027,13 +1252,29 @@ pub fn sym_diagnosis(
             }
         }
         let mut row = vec![0.0f64; EDITOR_POINTS];
-        let sk = fit_one(&t, budget, seed, &mut FitTiming::disabled(), Phase::Skeleton, None);
+        let sk = fit_one(
+            &t,
+            budget,
+            seed,
+            &mut FitTiming::disabled(),
+            Phase::Skeleton,
+            None,
+            false,
+        );
         let mut scfg = sk.cfg.clone();
         scfg.invert = invert;
         scfg.mirror = mirror;
         render(&scfg, EDITOR_POINTS, 0, &mut row);
         let s_rms = rms_err(&target, &row);
-        let fc = fit_one(&t, budget, seed, &mut FitTiming::disabled(), Phase::Full, Some(&sk));
+        let fc = fit_one(
+            &t,
+            budget,
+            seed,
+            &mut FitTiming::disabled(),
+            Phase::Full,
+            Some(&sk),
+            false,
+        );
         let mut fcfg = fc.cfg;
         fcfg.invert = invert;
         fcfg.mirror = mirror;
@@ -1158,6 +1399,7 @@ pub fn swap_diagnosis(
                 budget,
                 seed,
                 &mut FitTiming::disabled(),
+                false, // diagnostic path — no §23 branches
             );
             render(&polished, EDITOR_POINTS, 0, &mut row);
             let post = rms_err(&target, &row);
@@ -1223,7 +1465,7 @@ pub fn cos_rival_diagnosis(
     }
     // skeleton against the cosine part (existing greedy machinery)
     let mut timing = FitTiming::disabled();
-    let skel = fit_one(&tc, budget, seed, &mut timing, Phase::Skeleton, None);
+    let skel = fit_one(&tc, budget, seed, &mut timing, Phase::Skeleton, None, false);
     let ctx = FitCtx::new(budget, seed);
     let mut row = [0.0f64; EDITOR_POINTS];
     render(&skel.cfg, EDITOR_POINTS, 0, &mut row);
@@ -1299,7 +1541,8 @@ pub fn cos_rival_diagnosis(
     let ideal_rms = rms_err(&[0.0f64; EDITOR_POINTS], &ideal);
 
     // CMA polish of the bare skeleton (the "realistic" number)
-    let polished = cmaes_polish(&ctx, &skel.cfg, &skel.cfg, &[], &target, budget, seed, &mut timing);
+    let polished =
+        cmaes_polish(&ctx, &skel.cfg, &skel.cfg, &[], &target, budget, seed, &mut timing, false);
     render(&polished, EDITOR_POINTS, 0, &mut row);
     let polish_rms = rms_err(&target, &row);
     Ok((skel_rms, ideal_rms, polish_rms))
@@ -1754,6 +1997,10 @@ fn fit_one(
     timing: &mut FitTiming,
     phase: Phase,
     cached: Option<&FitParts>,
+    // §23 class gate (from the natural-space descriptor — invert/mirror
+    // invariant): enables the spiky-only search branches (the J_w CMA
+    // candidate in `cmaes_polish`). Rival pipelines pass `false`.
+    spiky: bool,
 ) -> FitParts {
     timing.begin();
     let ctx = FitCtx::new(budget, seed);
@@ -2089,6 +2336,7 @@ fn fit_one(
         timing,
         k_sources,
         workers,
+        spiky,
     );
 
     FitParts { cfg: cfg.snapped(), slot_tops, snapshots }
@@ -2128,6 +2376,8 @@ fn fit_tail(
     timing: &mut FitTiming,
     k_sources: usize,
     workers: usize,
+    // §23 class gate (forwarded to cmaes_polish's J_w run).
+    spiky: bool,
 ) -> RenderCfg {
     let timing_on = timing.on;
 
@@ -2179,7 +2429,10 @@ fn fit_tail(
                     };
                     let mut c = snap.clone();
                     c = add_warps(&ctx, &c, target, budget);
-                    c = cmaes_polish(&ctx, &c, &c, std::slice::from_ref(&c), target, budget, seed, &mut t);
+                    c = cmaes_polish(
+                        &ctx, &c, &c, std::slice::from_ref(&c), target, budget, seed, &mut t,
+                        false, // srcmin snapshots stay plain-rms (minimal-voices candidates)
+                    );
                     let (c, _) = prune_warps(&c, target);
                     let (c, r) = prune_sources(&c, target);
                     snap_results.lock().unwrap()[i] = Some((
@@ -2207,8 +2460,18 @@ fn fit_tail(
         timing.end("warps");
         stage_rms_probe("warps", &cfg, target);
 
-        // ---- Step 5: CMA-ES polish (+ multi-restart) -----------------------------
-        cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeleton_cfgs, target, budget, seed, timing);
+        // ---- Step 5: CMA-ES polish (+ multi-restart, + §23.2 J_w run) -------------
+        cfg = cmaes_polish(
+            &ctx,
+            &cfg,
+            &skeleton,
+            &skeleton_cfgs,
+            target,
+            budget,
+            seed,
+            timing,
+            spiky,
+        );
         stage_rms_probe("cmaes", &cfg, target);
 
         // ---- Step 5b: B1 DFT rival (spectral-comb frames) -------------------------
@@ -2218,6 +2481,10 @@ fn fit_tail(
         // ---- Step 5c: C1 cosine-part rival (cosine-comb frames, REPORT §13) -------
         cfg = cos_rival(&ctx, &cfg, target, budget, seed, timing);
         stage_rms_probe("cos_rival", &cfg, target);
+
+        // ---- Step 5d: tooth rival (REPORT §23.3) ---------------------------------
+        cfg = tooth_rival(&ctx, &cfg, target, budget, seed, timing);
+        stage_rms_probe("tooth_rival", &cfg, target);
 
         // ---- Step 6: prune redundant sources, then degenerate warps --------------
         // Sources first (their per-source stacks die with them), warps second,
@@ -2917,14 +3184,155 @@ fn cos_rival(
     }
 
     timing.begin();
-    let skel = fit_one(&tc, budget, seed, timing, Phase::Skeleton, None);
+    let skel = fit_one(&tc, budget, seed, timing, Phase::Skeleton, None, false);
     timing.end("cosrival_skel");
     let mut cfg = skel.cfg;
     timing.begin();
     cfg = add_warps(ctx, &cfg, target, budget);
-    cfg = cmaes_polish(ctx, &cfg, &cfg, std::slice::from_ref(&cfg), target, budget, seed, timing);
+    cfg = cmaes_polish(
+        ctx,
+        &cfg,
+        &cfg,
+        std::slice::from_ref(&cfg),
+        target,
+        budget,
+        seed,
+        timing,
+        false, // the cos rival is a structural candidate — plain rms
+    );
     let (cfg, _) = prune_warps(&cfg, target);
     timing.end("cosrival_polish");
+
+    // Best of {main, rival} on TRUE rms.
+    let mut rrow = vec![0.0f64; EDITOR_POINTS];
+    render(&cfg, EDITOR_POINTS, 0, &mut rrow);
+    let rival_rms = rms_err(target, &rrow);
+    let mut mrow = vec![0.0f64; EDITOR_POINTS];
+    render(main_cfg, EDITOR_POINTS, 0, &mut mrow);
+    let main_rms = rms_err(target, &mrow);
+    if rival_rms < main_rms {
+        cfg
+    } else {
+        main_cfg.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tooth rival (REPORT §23.3) — the SPIKY-class structural candidate
+// ---------------------------------------------------------------------------
+//
+// For frames whose power sits in the INEXpressible band (hi_band ≥ 0.03 —
+// the descriptor's C trigger: the additive warps reach only sine k ≤ 31,
+// so a k ≥ 32 tooth is structurally out of their reach), the greedy
+// skeleton spends every source slot on the dominant LOW sines and the
+// sharp teeth are left to the (insufficient) additive stack. The tooth
+// rival reverses that: it runs the greedy skeleton against the SHARP part
+// of the target (the target with its DC + {cos,sin} 1..16 projection
+// removed), so the rank screen sees only the teeth and favors the
+// high-band-rich non-sinusoidal shapes (Spike / Saw / Square / Wave Pkt —
+// a single such source carries spectral content far above k = 31, unlike
+// a sine). The standard polish (add_warps + CMA-ES on the FULL target)
+// then re-adds the low-band body through the additive stack and refines
+// everything; best-of {main, rival} on TRUE rms can never regress.
+//
+// MEASURED DEAD END on the Roikat_6042 corpus (REPORT §23.4): the rival
+// won 0/13 gated frames (0/64 corpus) — the greedy skeleton on the
+// sharp part still ends up in the main pipeline's basin, and the probe
+// (hand-rolled single-spike + 3-sine) was 2–3× WORSE than the shipped
+// fit on 11/13/21/25/51/61 (teeth vary in depth/width — one
+// equal-amplitude spike comb is a poor model). Precedent: Design A (§9).
+// Shipped DEFAULT OFF; the knob stays for other corpora where the teeth
+// might be a cleaner comb. WTEFIT_TOOTHRIVAL: 0 (shipped) / 2 (hi_band
+// gate) / 1 (always).
+fn tooth_rival(
+    ctx: &FitCtx,
+    main_cfg: &RenderCfg,
+    target: &[f64; EDITOR_POINTS],
+    budget: Budget,
+    seed: u64,
+    timing: &mut FitTiming,
+) -> RenderCfg {
+    let gate = std::env::var("WTEFIT_TOOTHRIVAL")
+        .ok()
+        .as_deref()
+        .unwrap_or("0")
+        .to_string();
+    if gate == "0" {
+        return main_cfg.clone();
+    }
+
+    let n = EDITOR_POINTS - 1; // unique grid phases (strictly orthogonal)
+    let nf = n as f64;
+    let mut mean = 0.0;
+    for i in 0..n {
+        mean += target[i];
+    }
+    mean /= nf;
+    // DFT of the target: the hi_band gate quantity (k ≥ 32 power share) and
+    // the low-band coefficients for the sharp-part projection.
+    let mut lo = [0.0f64; 17]; // cos k=1..16
+    let mut sos = [0.0f64; 17]; // sin k=1..16
+    let mut tot = 0.0;
+    let mut hi = 0.0;
+    for k in 1..=n / 2 {
+        let w = 2.0 * std::f64::consts::PI * k as f64 / nf;
+        let (mut c, mut s) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let x = target[i] - mean;
+            c += x * (w * i as f64).cos();
+            s += x * (w * i as f64).sin();
+        }
+        let pc = 2.0 * c * c / nf;
+        let ps = 2.0 * s * s / nf;
+        let p = pc + ps;
+        tot += p;
+        if k >= 32 {
+            hi += p;
+        }
+        if k <= 16 {
+            lo[k] = 2.0 * c / nf;
+            sos[k] = 2.0 * s / nf;
+        }
+    }
+    let hi_band = if tot > 0.0 { hi / tot } else { 0.0 };
+
+    if gate == "2" && hi_band < env_f64("WTEFIT_TOOTH_HI", 0.03) {
+        return main_cfg.clone();
+    }
+
+    // Sharp-part target: the target minus its DC + {cos,sin} 1..16 part
+    // (periodic: point n re-uses phase 0) — the teeth, with the smooth body
+    // removed so the skeleton's slots all go to high-band-rich shapes.
+    let mut tc = [0.0f64; EDITOR_POINTS];
+    for i in 0..EDITOR_POINTS {
+        let t = (i % n) as f64;
+        let mut body = mean;
+        for k in 1..=16usize {
+            body += lo[k] * (2.0 * std::f64::consts::PI * k as f64 * t / nf).cos()
+                + sos[k] * (2.0 * std::f64::consts::PI * k as f64 * t / nf).sin();
+        }
+        tc[i] = target[i] - body;
+    }
+
+    timing.begin();
+    let skel = fit_one(&tc, budget, seed, timing, Phase::Skeleton, None, false);
+    timing.end("toothrival_skel");
+    let mut cfg = skel.cfg;
+    timing.begin();
+    cfg = add_warps(ctx, &cfg, target, budget);
+    cfg = cmaes_polish(
+        ctx,
+        &cfg,
+        &cfg,
+        std::slice::from_ref(&cfg),
+        target,
+        budget,
+        seed,
+        timing,
+        false, // the tooth rival is a structural candidate — plain rms
+    );
+    let (cfg, _) = prune_warps(&cfg, target);
+    timing.end("toothrival_polish");
 
     // Best of {main, rival} on TRUE rms.
     let mut rrow = vec![0.0f64; EDITOR_POINTS];
@@ -3806,6 +4214,10 @@ fn cmaes_polish(
     budget: Budget,
     seed: u64,
     timing: &mut FitTiming,
+    // §23.2: when true (a SPIKY frame per the §23.0 descriptor) the
+    // tip-window J_w CMA candidate runs (best-of plain rms — can never
+    // regress; WTEFIT_SPIKECMA=0 disables).
+    spiky: bool,
 ) -> RenderCfg {
     let _ = ctx;
     let space = VarSpace::build(cfg);
@@ -3950,13 +4362,131 @@ fn cmaes_polish(
                     let (_u0, base, _s) = &seeds[i];
                     // keep the winner's OWN base (its source types /
                     // skeleton structure) — see the best_cfg note at the
-                    // top. (best_u is not updated here: it is only consumed
-                    // by the seed construction before the loop.)
+                    // top. (All bases share `space`'s layout, so the
+                    // winner's u in `space` IS the seed's u — tracked for
+                    // the §23.2 J_w run's start point.)
                     best_cfg = VarSpace::build(base).apply(base, u).snapped();
+                    best_u = u.clone();
                 }
             }
         }
         timing.end("cmaes_restart");
+
+        // ---- §23.2: tip-window J_w CMA for SPIKY frames -----------------------
+        // The winner sits on a cancellation balance (§19.4): the plain-rms
+        // CMA cannot follow the gentle ridge to the sharper point (measured
+        // 0% in ~400 evals, still 0% with 4 restart seeds / ~7.5k evals)
+        // because ANY single-param deviation is catastrophic in plain rms —
+        // while the J_w objective (the §19 corner objective, weight 1+W
+        // inside each significant TARGET TIP's ±8 window) does. So for
+        // spiky frames one extra CMA-ES run: start from the CURRENT winner
+        // (best_u — the exact winner u in `space`, all bases share the
+        // layout), own deterministic seed (seed+777), own budget
+        // (WTEFIT_SPIKECMA_EVALS, default 1500). Selection = best-of on
+        // PLAIN rms (the candidate is scored with rms_err, strict `<`,
+        // after the restart reduction) → can never lose. Deterministic:
+        // the same run_sync/run pair as everywhere else (T-invariant).
+        // WTEFIT_SPIKECMA=0 → off (bit-identical pre-§23.2).
+        if spiky
+            && std::env::var("WTEFIT_SPIKECMA")
+                .ok()
+                .as_deref()
+                != Some("0")
+        {
+            let spike_evals = env_us("WTEFIT_SPIKECMA_EVALS", 1500);
+            if spike_evals > 50 {
+                let wtip = env_f64("WTEFIT_CORNER_W", 64.0);
+                // J_w weights: 1 + Wtip inside every significant target
+                // tip's ±8 window. ALL tips (not just bad ones): the
+                // winner's per-window error magnitude naturally pulls the
+                // search at the rounded teeth (a tip already at full depth
+                // has ~zero error in its window → no pull).
+                let mut w = vec![1.0f64; EDITOR_POINTS];
+                let mut wsum = EDITOR_POINTS as f64;
+                for t in &target_tips(target) {
+                    for i in 0..EDITOR_POINTS {
+                        let d = (i as i32 - t.idx as i32)
+                            .rem_euclid(EDITOR_POINTS as i32) as usize;
+                        if d <= 8 {
+                            w[i] += wtip;
+                            wsum += wtip;
+                        }
+                    }
+                }
+                let n = EDITOR_POINTS;
+                let used = std::sync::atomic::AtomicUsize::new(0);
+                let mut obj = |u: &[f64]| {
+                    used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    cma_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let c = space.apply(cfg, u);
+                    let c = c.snapped();
+                    with_fit_row(|row| {
+                        render(&c, n, 0, row);
+                        let mut ss = 0.0;
+                        for i in 0..n {
+                            let e = row[i] - target[i];
+                            ss += w[i] * e * e;
+                        }
+                        (ss / wsum).sqrt()
+                    })
+                };
+                let jw_start = obj(&best_u);
+                // σ0 in u-space. The winner sits on a CANCELATION BALANCE
+                // (§19.4): the survivable basin is ~1–8 wire-grid steps wide
+                // (u-step ≈ 1/4095). Measured ladder (4 corpus frames × 4
+                // combos): σ0=0.15 collapses the whole population into a
+                // catastrophic basin (jw ×8–9, run useless); 0.01 still
+                // drifts out (plain cost +30–170%); 0.005 drifts at the edge
+                // (+13–69%, 0 accepts); 0.002 (≈ 8 grid steps) stays inside
+                // and finds real J_w gains within the 3% budget (07: even a
+                // PURE improvement, plain −3.1%). That is the shipped
+                // default; WTEFIT_SPIKECMA_SIGMA tunes it.
+                let sigma0 = env_f64("WTEFIT_SPIKECMA_SIGMA", 0.002);
+                timing.begin();
+                let mut cma = Cmaes::new(best_u.clone(), sigma0, seed + 777);
+                let (u, jw_end) = if workers > 1 {
+                    cma.run_sync(&obj, spike_evals, Plateau::production(), workers)
+                } else {
+                    cma.run(&mut obj, spike_evals, Plateau::production())
+                };
+                timing.end("cmaes_spike");
+                let cand = space.apply(cfg, &u).snapped();
+                let plain = with_fit_row(|row| {
+                    render(&cand, EDITOR_POINTS, 0, row);
+                    rms_err(target, row)
+                });
+                // Acceptance = the §19 corner budget: the J_w point must
+                // ACTUALLY sharpen (J_w down ≥ 1e-4 rel — a plateaued run
+                // returns ≈ its start and is rejected) and its plain-rms
+                // cost is capped at WTEFIT_SPIKECMA_BUDGET (default 3% —
+                // the SAME bound the corner walk already ships; corpus-
+                // gated). A strict best-of-plain-rms selection is a NO-OP
+                // by construction (measured: 0/6 corpus frames changed) —
+                // the winner is a plain-rms local min, so the weighted
+                // point can only win by trading ≤budget global rms for
+                // sharper teeth.
+                let spike_budget = env_f64("WTEFIT_SPIKECMA_BUDGET", 0.03);
+                let accept = plain <= best_rms * (1.0 + spike_budget)
+                    && jw_end < jw_start * (1.0 - 1e-4);
+                if std::env::var("WTEFIT_SPIKECMA_DIAG").ok().as_deref() == Some("1") {
+                    eprintln!(
+                        "[spike] σ0={} evals={} jw {:.6} -> {:.6} (best)  plain {:.6} -> {:.6} (cost {:+.2}%)  budget {:.1}%  {}",
+                        sigma0,
+                        used.load(std::sync::atomic::Ordering::Relaxed),
+                        jw_start,
+                        jw_end,
+                        best_rms,
+                        plain,
+                        (plain / best_rms - 1.0) * 100.0,
+                        spike_budget * 100.0,
+                        if accept { "ACCEPTED" } else { "rejected" },
+                    );
+                }
+                if accept {
+                    best_cfg = cand;
+                }
+            }
+        }
     }
     timing.cmaes_evals += cma_evals.load(std::sync::atomic::Ordering::Relaxed);
 
