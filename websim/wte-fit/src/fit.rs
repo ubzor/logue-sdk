@@ -2738,8 +2738,18 @@ fn fit_one(
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1e-3);
-            if rms_prev - best_cand.score < stop {
-                break; // no meaningful improvement
+            // Slot 0 ALWAYS commits: the 1..8-voices contract (JSON/TS/UI/
+            // make_seed, wire sc 1..8) has no 0-voice recipe — the skeleton
+            // must emit ≥1 source. Near-silent frames (the rhythmic tables:
+            // targetRms ~1e-2..1e-3, e.g. pack "wavetables 11" 89 Rhythmic 53
+            // with 8/16 selected frames) can improve by < stop on the FIRST
+            // voice; committing it anyway yields a tiny-gain voice that
+            // renders near-flat — the honest representation, and it keeps
+            // `prune_sources`' "never prune the last voice" universally true.
+            // Corpus (Roikat_6042) frames all already commit slot 0 (k≥1 in
+            // the shipped distribution) → the gate must be 64/64 identical.
+            if slot > 0 && rms_prev - best_cand.score < stop {
+                break; // no meaningful improvement (slots ≥2)
             }
             cfg.src[slot] = source_from_cand(best_cand);
             rms_prev = best_cand.score;
@@ -2752,7 +2762,8 @@ fn fit_one(
     }
     let k_sources = slot_tops.len();
     if k_sources == 0 {
-        // nothing to fit — modifiers + empty recipe
+        // Defensive only (slot 0 now always commits unless its rescan pool
+        // is empty — unreachable in practice): modifiers + empty recipe.
         return FitParts { cfg, slot_tops, snapshots };
     }
     if phase != Phase::Full {

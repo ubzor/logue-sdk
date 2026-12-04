@@ -82,10 +82,21 @@ const metrics = fits.map(({ fr, out }) => {
 
 // ---- store -----------------------------------------------------------------
 const prisma = new PrismaClient();
+// The pack = the folder the table dir lives in (table numbers are relative
+// to it). Upsert by absolute path: new packs appear automatically as their
+// first table lands, re-runs hit the existing row.
+const packPath = path.dirname(tableDir);
+const packName = path.basename(packPath);
+const pack = await prisma.pack.upsert({
+	where: { path: packPath },
+	update: { name: packName },
+	create: { name: packName, path: packPath },
+});
 const rec = await prisma.waveTableSeed.upsert({
 	where: { sourceDir: tableDir },
 	update: {
 		name: table,
+		packPath: pack.path,
 		selectedIndices: JSON.stringify(sel.indices),
 		method: sel.method,
 		waves: JSON.stringify(waves),
@@ -96,6 +107,7 @@ const rec = await prisma.waveTableSeed.upsert({
 	create: {
 		name: table,
 		sourceDir: tableDir,
+		packPath: pack.path,
 		selectedIndices: JSON.stringify(sel.indices),
 		method: sel.method,
 		waves: JSON.stringify(waves),
@@ -111,4 +123,4 @@ const rels = metrics.map((m) => m.rel);
 console.log(`\nseed: ${packet.length} B (wire v5, 16 waves, raw/deflate)`);
 console.log(`per-wave seed bytes: ${perSeed.join(' ')}`);
 console.log(`fit quality: mean rel ${mean(rels).toFixed(2)}%  worst ${Math.max(...rels).toFixed(2)}%  mean rmsErr ${mean(metrics.map((m) => m.rmsErr)).toFixed(5)}`);
-console.log(`db: id=${rec.id}  name="${rec.name}"  (upsert on sourceDir)`);
+console.log(`db: id=${rec.id}  name="${rec.name}"  pack="${packName}"  (upsert on sourceDir)`);

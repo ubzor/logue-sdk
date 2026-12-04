@@ -17,12 +17,34 @@ generator client {
 
 datasource db {
   provider = "sqlite"
-  url      = "file:./dev.db"
+  // WAL mode + 30 s busy-timeout: the fit batch (scripts/batch_tables.mjs)
+  // upserts a row every ~50 s while the API server reads concurrently —
+  // in the default rollback-journal mode a read racing a write gets
+  // "database is locked" (500 → the UI showed a false "store is empty").
+  // WAL is persistent (set once on the DB file); -wal/-shm are gitignored.
+  url      = "file:./dev.db?journal_mode=WAL&timeout=30"
+}
+
+/// A pack = one source-folder collection (e.g. the "wavetables 15" folder
+/// holding 100 numbered table folders). Seeds are linked to their pack: the
+/// pipeline upserts the pack by absolute path, so tables from different
+/// packs (folders) live side by side, each tied to its own folder.
+model Pack {
+  /// Pack folder basename (e.g. "wavetables 15").
+  name      String
+  /// Absolute path of the pack folder (unique — the pipeline upserts by it).
+  path      String  @unique
+  /// The tables (16-wave seeds) inside this pack.
+  seeds     WaveTableSeed[]
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  @@id([path])
 }
 
 model WaveTableSeed {
   id            Int      @id @default(autoincrement())
   /// Display name (the table folder's basename, e.g. "29 Vocal-ish 20").
+  /// Unique within a pack (table numbers are relative to the pack folder).
   name          String
   /// Absolute source folder path (unique — re-running the pipeline for the
   /// same folder UPSERTs the row).
@@ -38,6 +60,10 @@ model WaveTableSeed {
   packetBytes   Int
   /// JSON array of 16 per-wave fit summaries {idx,name,rmsErr,rel,maxErr,corr,k,ms}.
   metrics       String
+  /// The pack (source-folder collection) this table came from — the Pack's
+  /// absolute path. Derived by the pipeline: dirname(sourceDir).
+  packPath      String
+  pack          Pack     @relation(fields: [packPath], references: [path])
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 }

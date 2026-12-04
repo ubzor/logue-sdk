@@ -1,0 +1,217 @@
+{
+ "table": "56 Sweep 78",
+ "sourceDir": "/home/ubz/Downloads/wavetables 11/56 Sweep 78",
+ "nFrames": 64,
+ "k": 16,
+ "method": "fps",
+ "fixed": [
+  0,
+  63
+ ],
+ "fpsOrder": [
+  {
+   "idx": 37,
+   "minDist": 1.2644
+  },
+  {
+   "idx": 23,
+   "minDist": 1.2233
+  },
+  {
+   "idx": 34,
+   "minDist": 1.2003
+  },
+  {
+   "idx": 32,
+   "minDist": 1.1815
+  },
+  {
+   "idx": 43,
+   "minDist": 1.0713
+  },
+  {
+   "idx": 20,
+   "minDist": 0.9973
+  },
+  {
+   "idx": 29,
+   "minDist": 0.9297
+  },
+  {
+   "idx": 18,
+   "minDist": 0.872
+  },
+  {
+   "idx": 28,
+   "minDist": 0.7433
+  },
+  {
+   "idx": 24,
+   "minDist": 0.7429
+  },
+  {
+   "idx": 39,
+   "minDist": 0.7404
+  },
+  {
+   "idx": 15,
+   "minDist": 0.7081
+  },
+  {
+   "idx": 19,
+   "minDist": 0.701
+  },
+  {
+   "idx": 40,
+   "minDist": 0.6763
+  }
+ ],
+ "indices": [
+  0,
+  15,
+  18,
+  19,
+  20,
+  23,
+  24,
+  28,
+  29,
+  32,
+  34,
+  37,
+  39,
+  40,
+  43,
+  63
+ ],
+ "frames": [
+  {
+   "idx": 0,
+   "file": "Roikat_3445_00.wav",
+   "nearest": {
+    "idx": 63,
+    "dist": 0.1449
+   }
+  },
+  {
+   "idx": 15,
+   "file": "Roikat_3445_15.wav",
+   "nearest": {
+    "idx": 0,
+    "dist": 0.7081
+   }
+  },
+  {
+   "idx": 18,
+   "file": "Roikat_3445_18.wav",
+   "nearest": {
+    "idx": 19,
+    "dist": 0.701
+   }
+  },
+  {
+   "idx": 19,
+   "file": "Roikat_3445_19.wav",
+   "nearest": {
+    "idx": 18,
+    "dist": 0.701
+   }
+  },
+  {
+   "idx": 20,
+   "file": "Roikat_3445_20.wav",
+   "nearest": {
+    "idx": 19,
+    "dist": 0.8583
+   }
+  },
+  {
+   "idx": 23,
+   "file": "Roikat_3445_23.wav",
+   "nearest": {
+    "idx": 24,
+    "dist": 0.7429
+   }
+  },
+  {
+   "idx": 24,
+   "file": "Roikat_3445_24.wav",
+   "nearest": {
+    "idx": 23,
+    "dist": 0.7429
+   }
+  },
+  {
+   "idx": 28,
+   "file": "Roikat_3445_28.wav",
+   "nearest": {
+    "idx": 63,
+    "dist": 0.7433
+   }
+  },
+  {
+   "idx": 29,
+   "file": "Roikat_3445_29.wav",
+   "nearest": {
+    "idx": 63,
+    "dist": 0.9297
+   }
+  },
+  {
+   "idx": 32,
+   "file": "Roikat_3445_32.wav",
+   "nearest": {
+    "idx": 40,
+    "dist": 0.6786
+   }
+  },
+  {
+   "idx": 34,
+   "file": "Roikat_3445_34.wav",
+   "nearest": {
+    "idx": 39,
+    "dist": 0.7404
+   }
+  },
+  {
+   "idx": 37,
+   "file": "Roikat_3445_37.wav",
+   "nearest": {
+    "idx": 39,
+    "dist": 1.1256
+   }
+  },
+  {
+   "idx": 39,
+   "file": "Roikat_3445_39.wav",
+   "nearest": {
+    "idx": 34,
+    "dist": 0.7404
+   }
+  },
+  {
+   "idx": 40,
+   "file": "Roikat_3445_40.wav",
+   "nearest": {
+    "idx": 43,
+    "dist": 0.6763
+   }
+  },
+  {
+   "idx": 43,
+   "file": "Roikat_3445_43.wav",
+   "nearest": {
+    "idx": 40,
+    "dist": 0.6763
+   }
+  },
+  {
+   "idx": 63,
+   "file": "Roikat_3445_63.wav",
+   "nearest": {
+    "idx": 0,
+    "dist": 0.1449
+   }
+  }
+ ]
+}

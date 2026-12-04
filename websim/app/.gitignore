@@ -8,4 +8,6 @@ static/index.wasm
 static/setup-web-audio.js
 prisma/dev.db
 prisma/dev.db-journal
+prisma/dev.db-wal
+prisma/dev.db-shm
 scripts/seed/encoder.bundle.cjs

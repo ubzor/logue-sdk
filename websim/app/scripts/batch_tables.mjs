@@ -86,7 +86,13 @@ async function worker(wid) {
 		if (i >= todo.length) return;
 		const name = todo[i];
 		const dir = path.join(root, name);
-		const selPath = path.join(HERE, 'selection', `${name}.json`);
+		// Namespaced per pack (basename of the root dir): different packs
+		// number their tables identically ("01 Spike 9" exists in several
+		// packs), so a flat selection/<table>.json silently overwrote the
+		// previous pack's snapshot. The DB stays the source of truth
+		// (sourceDir-unique); these are the regenerable intermediates.
+		const selPath = path.join(HERE, 'selection', path.basename(root), `${name}.json`);
+		mkdirSync(path.dirname(selPath), { recursive: true });
 		const t0 = Date.now();
 		log(`[${i + 1}/${todo.length}] (w${wid}) START "${name}"`);
 		try {
