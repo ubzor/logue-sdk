@@ -1,0 +1,43 @@
+// Prisma schema — the local seed store for the Wavetable tab.
+//
+// One row = one 16-wave "seed": a wavetable folder (64 source frames)
+// reduced to 16 waves (first + last fixed, the rest by pure FPS — see
+// scripts/select.py), each wave fitted to a WaveConfig recipe (wtefit),
+// packed into the DEVICE wire-v5 16-wave document (`packet` = the «сид»,
+// the same bytes the «сид N B» badge reports) and mirrored as JSON
+// (`waves`) for one-click loading into the Wavetable component.
+//
+// SQLite file: prisma/dev.db (local app data; regenerated with
+// `npx prisma db push`). The JSON fields are strings because the SQLite
+// connector has no Json type.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model WaveTableSeed {
+  id            Int      @id @default(autoincrement())
+  /// Display name (the table folder's basename, e.g. "29 Vocal-ish 20").
+  name          String
+  /// Absolute source folder path (unique — re-running the pipeline for the
+  /// same folder UPSERTs the row).
+  sourceDir     String   @unique
+  /// JSON array of the 16 picked source-frame indices (sorted = slot order).
+  selectedIndices String
+  /// Selection method ("fps").
+  method        String
+  /// JSON array of 16 WaveConfig (slot order) — what the UI loads.
+  waves         String
+  /// The wire-v5 16-wave document (the «сид» for the device), raw bytes.
+  packet        Bytes
+  packetBytes   Int
+  /// JSON array of 16 per-wave fit summaries {idx,name,rmsErr,rel,maxErr,corr,k,ms}.
+  metrics       String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}

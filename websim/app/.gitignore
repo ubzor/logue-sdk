@@ -6,3 +6,6 @@ flyonui-patched/
 static/index.js
 static/index.wasm
 static/setup-web-audio.js
+prisma/dev.db
+prisma/dev.db-journal
+scripts/seed/encoder.bundle.cjs

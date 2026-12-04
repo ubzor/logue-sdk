@@ -13,6 +13,7 @@
   "dependencies": {
     "@iconify-json/tabler": "^1.2.46",
     "@iconify/tailwind4": "^1.2.3",
+    "@prisma/client": "^6.19.3",
     "@sveltejs/adapter-node": "^5.5.8",
     "@sveltejs/kit": "^2.70.4",
     "@sveltejs/vite-plugin-svelte": "^4.0.4",
@@ -27,6 +28,7 @@
   "devDependencies": {
     "@types/node": "^26.6.6",
     "@types/three": "^0.187.0",
+    "prisma": "^6.19.3",
     "svelte-check": "^4.7.8",
     "typescript": "^5.8.3"
   }

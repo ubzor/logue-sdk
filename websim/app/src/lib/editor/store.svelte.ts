@@ -178,6 +178,18 @@ export class EditorStore {
 		this.bump();
 	}
 
+	/**
+	 * Bulk-replace the whole document with a saved seed (16 WaveConfigs in
+	 * slot order) — the Seeds panel's one-click load from the local DB.
+	 * The document is ALWAYS exactly 16 waves (the wire format's fixed
+	 * slot count), so anything else is a corrupt record and is rejected.
+	 */
+	setWaves(waves: WaveConfig[]): void {
+		if (!Array.isArray(waves) || waves.length !== 16) return;
+		this.waves = waves;
+		this.bump();
+	}
+
 	// ---- wave-level ---------------------------------------------------------
 
 	setWaveName(waveIndex: number, name: string): void {

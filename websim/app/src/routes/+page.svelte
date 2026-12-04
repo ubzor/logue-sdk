@@ -12,6 +12,13 @@
 	import { audioReady } from '$lib/audio/glue-bridge';
 	import { editor, onDocChange } from '$lib/editor/store.svelte';
 	import { renderWave, EDITOR_FRAMES, EDITOR_POINTS } from '$lib/wavetable/render';
+	import Seeds from '$lib/components/Seeds.svelte';
+
+	// Debug hook (test-only, mirrors window.__importWave): direct access to
+	// the editor store for headless smoke assertions (seed loads, waves).
+	if (typeof window !== 'undefined') {
+		window.__editor = editor;
+	}
 
 	// ---- Wave Table Editor (inlined into the main page, bottom) ------------
 	// Clicking a line in the 3D view makes it ACTIVE; editing that wave in
@@ -362,6 +369,9 @@
 		class={tab === 'wavetable' ? '' : 'hidden'}
 	>
 		<div class="flex flex-col gap-3">
+		<!-- Local seed store: one click loads a saved 16-wave table (and
+		     pushes it to the engine via the editor.revision effect). -->
+		<Seeds />
 		<div class="flex items-center gap-3">
 			<span class="text-sm font-semibold tracking-wide">Wave Table Editor</span>
 			<span class="badge badge-soft badge-primary badge-sm font-mono text-xs">
