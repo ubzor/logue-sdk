@@ -8,7 +8,9 @@ import type { RequestHandler } from '@sveltejs/kit';
 const prisma = new PrismaClient();
 
 export const GET: RequestHandler = async () => {
-	const rows = await prisma.waveTableSeed.findMany({ orderBy: { createdAt: 'asc' } });
+	// Alphabetical by name (the leading "NN " table prefix makes this the
+	// table order too) — NOT createdAt: insertion order reads as "random".
+	const rows = await prisma.waveTableSeed.findMany({ orderBy: { name: 'asc' } });
 	return json(
 		rows.map((r) => ({
 			id: r.id,
