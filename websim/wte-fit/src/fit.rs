@@ -296,6 +296,12 @@ pub struct MetricsJson {
     pub target_clipped_pct: f64,
     #[serde(default)]
     pub fit_clipped_pct: f64,
+    /// Corner polish (REPORT §19): relative reduction of the corner-region
+    /// error (top-gradient target samples) bought by the final weighted
+    /// local search; 0 = the polish accepted nothing (or didn't run).
+    /// Additive — old .fit.json files lack it.
+    #[serde(default)]
+    pub corner_gain: f64,
 }
 
 /// The fixed JSON contract (the UI agent consumes this shape).
@@ -317,6 +323,334 @@ pub struct FitOutput {
     pub metrics: MetricsJson,
     pub budget: String,
     pub ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Corner polish (REPORT §19)
+// ---------------------------------------------------------------------------
+// The plain-rms objective is blind to single-sample-scale features: a sharp
+// tooth is a handful of samples out of 256, so the rms-optimal recipe leaves
+// tooth tips rounded — or worse, a non-linear warp's out-of-band splatter
+// lands on the tooth and flattens it (6042_11: half the tooth height is lost;
+// 6042_04: one tooth sits at 55% height). The target spectra say this is NOT
+// a spectrum ceiling (the inexpressible band carries ~0.5-7% of the target
+// power — the mechanism's span mostly covers the target); the smoothing is a
+// search/OBJECTIVE artifact. So after the final selection, a constrained
+// local search minimizes the target-GRADIENT-WEIGHTED objective (steep
+// target regions count more) and is accepted only when it improves the
+// weighted error AND the plain rms stays within a small budget: corners get
+// sharper, global quality is bounded.
+//
+// WTEFIT_CORNER=0 disables (bit-identity A-B vs the pre-§19 build).
+// WTEFIT_CORNER_BUDGET (default 2%) caps the plain-rms cost of the polish.
+// WTEFIT_CORNER_W (default 16) caps the max gradient weight.
+// Deterministic: the same CMA machinery as cmaes_polish (seeded RNG, the
+// run_sync fixed-slot replay at workers>1, §17).
+/// The fit's DEPTH RATIO at each significant target tip — the perceptual
+/// sharpness metric (REPORT §19.2). Target tips: local extrema with
+/// |depth| ≥ 0.15 against the local ±10 base (base = min/max of the window),
+/// min spacing 5 samples, capped at the 24 deepest (deterministic). For each
+/// tip, the ratio = (fit's same-sign depth in the same window) / (target's
+/// depth): a well-fit tip ≈ 1.0, a rounded or missing tip → 0..~0.6. Pure
+/// function of the two rows — cheap (24 × 256). Returns (tip index, ratio).
+fn tip_ratios(target: &[f64], row: &[f64]) -> Vec<(usize, f64)> {
+    let n = target.len();
+    // Depth and sign of the extremum AT i against the local ±10 base.
+    let tip_at = |x: &[f64], i: usize| -> (f64, i32) {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for j in 0..n {
+            let d = (j as i32 - i as i32).rem_euclid(n as i32) as usize;
+            if d <= 10 {
+                lo = lo.min(x[j]);
+                hi = hi.max(x[j]);
+            }
+        }
+        let up = x[i] - lo;
+        let dn = hi - x[i];
+        if up >= dn {
+            (up, 1)
+        } else {
+            (dn, -1)
+        }
+    };
+    // Candidate target tips: local extrema with depth ≥ 0.15.
+    let mut cand: Vec<(f64, usize)> = Vec::new();
+    for i in 0..n {
+        let v = target[i];
+        let is_ext = (v >= target[(i - 1 + n) % n] && v >= target[(i + 1) % n])
+            || (v <= target[(i - 1 + n) % n] && v <= target[(i + 1) % n]);
+        if !is_ext {
+            continue;
+        }
+        let (d, _) = tip_at(target, i);
+        if d >= 0.15 {
+            cand.push((d, i));
+        }
+    }
+    cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    let mut kept: Vec<usize> = Vec::new();
+    for (_, i) in cand {
+        if kept.len() >= 24 {
+            break;
+        }
+        if kept.iter().all(|&j| {
+            let d = (i as i32 - j as i32).rem_euclid(n as i32) as usize;
+            d > 5 && n - d > 5
+        }) {
+            kept.push(i);
+        }
+    }
+    let mut out = Vec::with_capacity(kept.len());
+    for &i in &kept {
+        let (dt, sign) = tip_at(target, i);
+        // Fit's depth in the same window: ±8 tip zone against the ±10 base.
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut tip_lo, mut tip_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for j in 0..n {
+            let d = (j as i32 - i as i32).rem_euclid(n as i32) as usize;
+            if d <= 10 {
+                lo = lo.min(row[j]);
+                hi = hi.max(row[j]);
+            }
+            if d <= 8 {
+                tip_lo = tip_lo.min(row[j]);
+                tip_hi = tip_hi.max(row[j]);
+            }
+        }
+        let df = if sign > 0 {
+            tip_hi - lo
+        } else {
+            hi - tip_lo
+        };
+        out.push((i, df / dt.max(1e-12)));
+    }
+    out
+}
+
+fn corner_polish(
+    cfg: &RenderCfg,
+    m: Metrics,
+    target: &[f64],
+    _budget: Budget,
+    timing: &mut FitTiming,
+) -> (RenderCfg, Metrics, f64) {
+    // Returns (cfg, metrics, corner_gain): corner_gain = the relative
+    // reduction of the corner-region error the polish bought (0 = the polish
+    // accepted nothing — the frame is untouched).
+    if std::env::var("WTEFIT_CORNER").ok().as_deref() == Some("0") {
+        return (cfg.clone(), m, 0.0);
+    }
+    let n = target.len();
+    let mut row = vec![0.0f64; n];
+    render(cfg, n, 0, &mut row);
+    let rms0 = rms_err(target, &row);
+    if rms0 < 0.015 {
+        // Already near-perfect: there is nothing to sharpen, and running the
+        // search would only risk the good recipe (quiet frames stay free).
+        return (cfg.clone(), m, 0.0);
+    }
+    let diag = std::env::var("WTEFIT_CORNER_DIAG")
+        .ok()
+        .as_deref()
+        == Some("1");
+    // Perceptual gate: the TARGET's significant tips (tooth extrema) vs the
+    // fit's depth at the same places. A tip is "bad" when the fit reaches
+    // < 85% of its depth — that is exactly what reads as "rounded /
+    // smoothed" in the UI (REPORT §19.2: tip DEPTH ratios track perception;
+    // 6042_13's tips are narrow and read as sharp, 6042_11's are wide and
+    // read as smeared).
+    let tips = tip_ratios(target, &row);
+    let bad: Vec<(usize, f64)> = tips.iter().copied().filter(|&(_, r)| r < 0.85).collect();
+    if diag {
+        eprintln!(
+            "[corner] rms0={} tips={} bad={:?}",
+            format!("{:.5}", rms0),
+            tips.len(),
+            bad
+        );
+    }
+    if bad.len() < 2 && !(bad.len() == 1 && bad[0].1 < 0.70) {
+        if diag {
+            eprintln!("[corner] GATE fail: fewer than 2 bad tips — skipped");
+        }
+        return (cfg.clone(), m, 0.0);
+    }
+    // J_w weights: every sample inside a BAD TIP's ±8 window counts
+    // (1 + Wtip) times — the search spends its plain-rms budget exactly where
+    // the teeth are rounded (REPORT §19.5). WTEFIT_CORNER_W (default 64).
+    let wtip = std::env::var("WTEFIT_CORNER_W")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64.0f64);
+    let mut w = vec![1.0f64; n];
+    let mut wsum = n as f64;
+    for &(ti, _) in &bad {
+        for i in 0..n {
+            let d = (i as i32 - ti as i32).rem_euclid(n as i32) as usize;
+            if d <= 8 {
+                w[i] += wtip;
+                wsum += wtip;
+            }
+        }
+    }
+    let jw = |row: &[f64]| -> f64 {
+        let mut ss = 0.0;
+        for i in 0..n {
+            let e = row[i] - target[i];
+            ss += w[i] * e * e;
+        }
+        ss / wsum
+    };
+    let jw0 = jw(&row);
+
+    // Acceptance budget: the plain-rms cost cap for the whole polish.
+    let budget_rel = std::env::var("WTEFIT_CORNER_BUDGET")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.03);
+
+    // The walk itself (REPORT §19.5): the winner sits on a CANCELATION
+    // BALANCE — the non-linear warps' splatter is cancelled by finely tuned
+    // additive amplitudes, so ANY single-parameter deviation is catastrophic
+    // in plain rms (measured on 6042_04: Additive Shape Mix 0.25 off the
+    // balanced 0.687 → rms ×6.7). CMA-ES cannot follow the gentle multi-step
+    // ridge to the sharper point: its σ=0.15 jumps land in the catastrophic
+    // basin and the plateau stop kills it after ~400 evals with 0 improvement
+    // (a single-grid-step probe, by contrast, finds pure-improvement moves —
+    // the shipped recipe is simply under-converged on the wire grid). A
+    // deterministic multi-scale coordinate walk does the job: fixed variable
+    // order, probes ±{1,2,4,8} wire-grid steps, keep the best probe that
+    // lowers J_w and stays inside the plain-rms budget, repeat over a few
+    // sweeps (a move in one param changes the optimum for the next). No RNG
+    // — deterministic by construction.
+    let space = VarSpace::build(cfg);
+    let ndim = space.vars.len();
+    if ndim == 0 {
+        return (cfg.clone(), m, 0.0);
+    }
+    // Raw (unnormalized) wire-grid step of each variable — the walk only
+    // ever lands on real grid points.
+    let grid_step = |i: usize| -> f64 {
+        match space.vars[i] {
+            Var::Source { f, .. } => {
+                [16.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 2.0 / 255.0][f as usize]
+            }
+            Var::Warp { stack, idx, param } => {
+                let wref = if stack == 0 {
+                    &cfg.out[idx]
+                } else {
+                    &cfg.src[stack - 1].warps[idx]
+                };
+                let meta = WARP_META[wref.type_idx as usize];
+                if param >= meta.params.len() || meta.params[param].is_enum {
+                    return 0.0;
+                }
+                if wref.type_idx == 4 && param == 0 {
+                    return 1.0; // Bitcrush Bits — integer 1..16
+                }
+                let pm = &meta.params[param];
+                (pm.hi - pm.lo) / 4095.0
+            }
+        }
+    };
+    let sweep_n = std::env::var("WTEFIT_CORNER_SWEEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    let mut u = norm_cfg(&space, cfg);
+    let mut best_jw = jw0;
+    let mut best_cfg = cfg.clone();
+    let mut rrow = vec![0.0f64; n];
+    let mut u2 = vec![0.0f64; ndim];
+    let mut probes = 0usize;
+    timing.begin();
+    for _sw in 0..sweep_n {
+        let mut moved = 0;
+        for i in 0..ndim {
+            let st = grid_step(i);
+            if st <= 0.0 {
+                continue;
+            }
+            let stn = st / (space.hi[i] - space.lo[i]);
+            let u_base = u[i];
+            let mut best_mv: Option<(f64, f64)> = None; // (jw, du)
+            for m in [1.0_f64, 2.0, 4.0, 8.0] {
+                for sgn in [1.0_f64, -1.0] {
+                    let du = sgn * m * stn;
+                    let nv = u_base + du;
+                    if nv < 0.0 || nv > 1.0 {
+                        continue;
+                    }
+                    probes += 1;
+                    u2.copy_from_slice(&u);
+                    u2[i] = nv;
+                    let c = space.apply(cfg, &u2).snapped();
+                    render(&c, n, 0, &mut rrow);
+                    let rr = rms_err(target, &rrow);
+                    if rr > rms0 * (1.0 + budget_rel) {
+                        continue;
+                    }
+                    let jj = jw(&rrow);
+                    if jj < best_jw - 1e-9 && best_mv.map_or(true, |b| jj < b.0) {
+                        best_mv = Some((jj, du));
+                    }
+                }
+            }
+            if let Some((jj, du)) = best_mv {
+                u[i] += du;
+                best_jw = jj;
+                best_cfg = space.apply(cfg, &u).snapped();
+                moved += 1;
+            }
+        }
+        if moved == 0 {
+            break;
+        }
+    }
+    timing.end("corner");
+
+    // Acceptance (validated in Python first, REPORT §19.5): the tip BADNESS
+    // improved meaningfully (≥2% relative) AND the plain rms cost stayed
+    // within budget — the teeth get sharper, the global fit is bounded.
+    let mut crow = vec![0.0f64; n];
+    render(&best_cfg, n, 0, &mut crow);
+    let rms1 = rms_err(target, &crow);
+    // Tip badness: Σ max(0, 1 − ratio) over the target's tips (0 = perfect).
+    let badness = |tips: &[(usize, f64)]| -> f64 {
+        tips.iter().map(|&(_, r)| (1.0 - r).max(0.0)).sum()
+    };
+    let b0 = badness(&tips);
+    let tips1 = tip_ratios(target, &crow);
+    let b1 = badness(&tips1);
+    if diag {
+        eprintln!(
+            "[corner] dims={} probes={} jw0={} best_jw={} (impr {}%) rms0={} rms1={} (cost {}%, budget {}%) badness {} -> {}",
+            ndim,
+            probes,
+            format!("{:.6}", jw0),
+            format!("{:.6}", best_jw),
+            (1.0 - best_jw / jw0) * 100.0,
+            format!("{:.5}", rms0),
+            format!("{:.5}", rms1),
+            (rms1 / rms0 - 1.0) * 100.0,
+            budget_rel * 100.0,
+            format!("{:.4}", b0),
+            format!("{:.4}", b1)
+        );
+    }
+    if b1 <= 0.98 * b0 && rms1 <= rms0 * (1.0 + budget_rel) {
+        let gain = (1.0 - b1 / b0.max(1e-12)).max(0.0);
+        if diag {
+            eprintln!("[corner] ACCEPTED gain={}", format!("{:.3}", gain));
+        }
+        let m1 = compute_metrics(target, &crow);
+        (best_cfg, m1, gain)
+    } else {
+        if diag {
+            eprintln!("[corner] REJECTED");
+        }
+        (cfg.clone(), m, 0.0)
+    }
 }
 
 pub fn fit_bytes(
@@ -396,6 +730,10 @@ pub fn fit_bytes_timed(
         skel.push((invert, mirror, r, p));
     }
     skel.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+    let t_pass1 = now_ms();
+    if std::env::var("WTEFIT_WALL").ok().as_deref() == Some("1") {
+        eprintln!("[wall] pass1(skeleton, 4 combos par) = {} ms", t_pass1 - t0);
+    }
     // Stage-1 tuning knobs (env-overridable for calibration; defaults ship):
     // a combo gets the full pipeline while its skeleton rms ≤ K·best + ABS.
     let k = std::env::var("WTEFIT_SYM_K").ok().and_then(|s| s.parse().ok()).unwrap_or(3.0);
@@ -444,8 +782,23 @@ pub fn fit_bytes_timed(
             render(&cfg, EDITOR_POINTS, 0, row);
             compute_metrics(&target, row) // NATURAL space (original wav)
         });
+        if std::env::var("WTEFIT_STAGE_RMS").ok().as_deref() == Some("1") {
+            eprintln!(
+                "[natural-rms] i={} m={} full-natural={:.5}",
+                invert, mirror, m.rms_err
+            );
+        }
         (cfg, m, tt)
     });
+    let t_pass2 = now_ms();
+    if std::env::var("WTEFIT_WALL").ok().as_deref() == Some("1") {
+        eprintln!(
+            "[wall] pass2(full, {} combos par) = {} ms (cum {} ms)",
+            n_full,
+            t_pass2 - t_pass1,
+            t_pass2 - t0
+        );
+    }
     let mut best: Option<(RenderCfg, Metrics, usize)> = None;
     for (cfg, m, t) in fulls {
         if timing.on {
@@ -466,6 +819,20 @@ pub fn fit_bytes_timed(
         }
     }
     let (cfg, m, _k) = best.unwrap();
+
+    // ---- Corner polish (REPORT §19) ----------------------------------------
+    // The winner of the symmetry/voice selection, sharpened: a constrained
+    // weighted local search (target-gradient weights, plain-rms budget
+    // gate). Runs once per fit, after all the parallel stages — deterministic
+    // and free on non-spiky frames (the gate).
+    let (cfg, m, corner_gain) = corner_polish(&cfg, m, &target, budget, timing);
+    if std::env::var("WTEFIT_WALL").ok().as_deref() == Some("1") {
+        eprintln!(
+            "[wall] corner+select = {} ms (total {} ms)",
+            now_ms() - t_pass2,
+            now_ms() - t0
+        );
+    }
 
     let name = source_name
         .map(|s| {
@@ -491,6 +858,7 @@ pub fn fit_bytes_timed(
             corr: m.corr,
             target_clipped_pct: m.target_clipped_pct,
             fit_clipped_pct: m.fit_clipped_pct,
+            corner_gain,
         },
         budget: budget.name().to_string(),
         ms: (now_ms() - t0).max(0.0) as u64,
@@ -1001,17 +1369,11 @@ impl FitCtx {
     }
 }
 
-/// 2×2 least squares: minimize Σ (r_i − g·s_i − b)².
-/// Returns (g, b, sse) with g,b clamped to the wire ranges [0,2] / [-1,1].
-fn lsq_gb(r: &[f64], s: &[f64]) -> (f64, f64, f64) {
-    let n = r.len() as f64;
-    let (mut s0, mut s1, mut t0, mut t1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for i in 0..r.len() {
-        s0 += s[i];
-        s1 += s[i] * s[i];
-        t0 += r[i];
-        t1 += r[i] * s[i];
-    }
+/// The closed-form solve of the 2×2 least squares (the tail of `lsq_gb`),
+/// factored out so the cross-slot rank row cache (REPORT §20) can reuse
+/// precomputed row sums with the IDENTICAL arithmetic and operand order.
+#[inline]
+fn lsq_solve(s0: f64, s1: f64, t0: f64, t1: f64, n: f64) -> (f64, f64) {
     let d = s1 * n - s0 * s0;
     let (mut g, mut b) = if d < 1e-12 * (1.0f64).max(s1 * n) {
         (0.0, t0 / n)
@@ -1023,12 +1385,166 @@ fn lsq_gb(r: &[f64], s: &[f64]) -> (f64, f64, f64) {
     };
     g = clampf(g, 0.0, 2.0);
     b = clampf(b, -1.0, 1.0);
+    (g, b)
+}
+
+/// The residual pass of the 2×2 least squares (the tail of `lsq_gb`).
+#[inline]
+fn lsq_sse(r: &[f64], s: &[f64], g: f64, b: f64) -> f64 {
     let mut sse = 0.0;
     for i in 0..r.len() {
         let e = r[i] - g * s[i] - b;
         sse += e * e;
     }
-    (g, b, sse)
+    sse
+}
+
+/// 2×2 least squares: minimize Σ (r_i − g·s_i − b)².
+/// Returns (g, b, sse) with g,b clamped to the wire ranges [0,2] / [-1,1].
+fn lsq_gb(r: &[f64], s: &[f64]) -> (f64, f64, f64) {
+    let n = r.len() as f64;
+    let (mut s0, mut s1, mut t0, mut t1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for i in 0..r.len() {
+        s0 += s[i];
+        s1 += s[i] * s[i];
+        t0 += r[i];
+        t1 += r[i] * s[i];
+    }
+    let (g, b) = lsq_solve(s0, s1, t0, t1, n);
+    (g, b, lsq_sse(r, s, g, b))
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slot single-source row cache for the skeleton rank scan (§20).
+//
+// The rank's per-(type, h, φ) single-source row is a pure function of those
+// three arguments (frame 0, g=1, b=0) — it does NOT depend on the slot's
+// residual, the target, the seed or the budget. Today it is re-rendered in
+// EVERY skeleton slot (30 × 254 × cphi rows × up to 8 slots ≈ 1 M renders,
+// the biggest bucket of a heavy frame: rank = 26 s of a 44 s T=1 frame).
+// The cache builds all rows ONCE per process (shared across every fit_one,
+// every frame, every server request) and, per slot, each (ty, q, ci) pays
+// only the residual dot + the sse pass over the cached row (~1 µs vs the
+// ~14 µs render+lsq).
+//
+// Bit-identity with the legacy path is by construction: the rows come from
+// the SAME `lut_row_fast`/`shape_row` code, the row sums (s0, s1) use the
+// SAME ascending-i accumulation as `lsq_gb`'s first pass, the per-slot t0
+// (Σ residual) is the same value the legacy loop recomputed inside every
+// `lsq_gb`, the dot t1 keeps the same ascending-i order, and `lsq_solve` /
+// `lsq_sse` are the extracted tails with identical arithmetic. Same scores
+// → same stable sort → same top_pairs cut → same downstream.
+//
+// `WTEFIT_RANKCACHE=0` restores the legacy path (bit-identical to §19).
+struct RankRows {
+    cphi: usize,
+    /// Flat rows [ty][q(1..254)][ci(0..15)] × 256 f64 (248 MB). NOISE rows
+    /// are stored at ci=0 only (the legacy loop evaluates noise ONCE per q —
+    /// phase does not enter the seed — so no duplicates, the pairs list
+    /// keeps its exact shape).
+    rows: Vec<f64>,
+    /// Per-row sums: Σ row, Σ row² (ascending i — `lsq_gb` first-pass order).
+    s0: Vec<f64>,
+    s1: Vec<f64>,
+}
+
+impl RankRows {
+    #[inline]
+    fn slot(ty: u8, q: u16, ci: usize) -> usize {
+        ((ty as usize) * 254 + (q as usize - 1)) * 16 + ci
+    }
+    #[inline]
+    fn row(&self, ty: u8, q: u16, ci: usize) -> &[f64] {
+        let s = Self::slot(ty, q, ci) * EDITOR_POINTS;
+        &self.rows[s..s + EDITOR_POINTS]
+    }
+    #[inline]
+    fn stats(&self, ty: u8, q: u16, ci: usize) -> (f64, f64) {
+        let s = Self::slot(ty, q, ci);
+        (self.s0[s], self.s1[s])
+    }
+}
+
+static RANK_ROWS: std::sync::OnceLock<RankRows> = std::sync::OnceLock::new();
+
+fn rankcache_enabled() -> bool {
+    std::env::var("WTEFIT_RANKCACHE").ok().as_deref() != Some("0")
+}
+
+/// Get-or-build the rank row cache for the given coarse-φ count. `None`
+/// when the cache is disabled or an already-built cache was made with a
+/// different cphi (a WTEFIT_COARSE_PHI calibration override — fall back to
+/// the legacy path rather than corrupt the scores).
+fn rank_rows(cphi: usize, luts: &Luts) -> Option<&'static RankRows> {
+    if !rankcache_enabled() {
+        return None;
+    }
+    if let Some(rr) = RANK_ROWS.get() {
+        return (rr.cphi == cphi).then_some(rr);
+    }
+    let n = EDITOR_POINTS;
+    let slots = 30usize * 254 * 16;
+    let mut rows = vec![0.0f64; slots * n];
+    let mut s0 = vec![0.0f64; slots];
+    let mut s1 = vec![0.0f64; slots];
+    // Per-type build fanned over the pool (fixed slots, ty-ordered — the
+    // rows are a pure function of (ty, q, ci, cphi): no RNG, no orderful
+    // state, deterministic by construction).
+    let per_ty: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> =
+        par_collect(30usize, fit_threads(), |tyi| {
+            let ty = tyi as u8;
+            let has_lut = ty != NOISE && ty != WAVE_PKT;
+            let mut r_rows: Vec<f64> = Vec::new();
+            let mut r_s0: Vec<f64> = Vec::new();
+            let mut r_s1: Vec<f64> = Vec::new();
+            for q in 1..255u16 {
+                let h = dq8_harmonic(q as u8);
+                let ncis = if ty == NOISE { 1 } else { cphi };
+                for ci in 0..ncis {
+                    let m = (ci * 256) / cphi;
+                    let phi = dq8_phase(m as u8);
+                    let mut r = [0.0f64; EDITOR_POINTS];
+                    if has_lut {
+                        luts.row_fast(ty, h, phi, &mut r);
+                    } else {
+                        // NOISE: ci=0 only → phi = dq8_phase(0) = 0.0 = the
+                        // legacy `ctx.shape_row(ty, h, 0.0, row)` exactly.
+                        // WAVE_PKT: the exact shape row at (h, phi).
+                        for i in 0..n {
+                            r[i] = shape(ty, FitCtx::t(i), h, phi, 0);
+                        }
+                    }
+                    // Row sums in the EXACT `lsq_gb` first-pass order.
+                    let (mut a0, mut a1) = (0.0f64, 0.0f64);
+                    for i in 0..n {
+                        a0 += r[i];
+                        a1 += r[i] * r[i];
+                    }
+                    r_rows.extend_from_slice(&r);
+                    r_s0.push(a0);
+                    r_s1.push(a1);
+                }
+            }
+            (r_rows, r_s0, r_s1)
+        });
+    let mut total = 0usize;
+    for (tyi, (r_rows, r_s0, r_s1)) in per_ty.into_iter().enumerate() {
+        let mut li = 0usize; // local index into THIS type's row list
+        for q in 1..255u16 {
+            let ncis = if tyi as u8 == NOISE { 1 } else { cphi };
+            for ci in 0..ncis {
+                let s = RankRows::slot(tyi as u8, q, ci);
+                rows[s * n..(s + 1) * n].copy_from_slice(&r_rows[li * n..(li + 1) * n]);
+                s0[s] = r_s0[li];
+                s1[s] = r_s1[li];
+                li += 1;
+            }
+        }
+        debug_assert_eq!(li, r_rows.len() / n);
+        total += li;
+    }
+    debug_assert_eq!(total, 29 * 254 * cphi + 254);
+    Some(RANK_ROWS.get_or_init(|| RankRows { cphi, rows, s0, s1 }))
 }
 
 /// Gaussian elimination inverse for a small n×n matrix (row ops, no pivot
@@ -1162,6 +1678,16 @@ fn fit_one(
             // slots, ty-ordered concat = the sequential pair order, so the
             // stable sort below sees identical input).
             let cphi = budget.coarse_phi();
+            // Cross-slot row cache (§20): the rows are slot-invariant —
+            // build once per process, per slot pay only the residual dot
+            // + sse pass. WTEFIT_RANKCACHE=0 → the legacy render loop.
+            let rr = rank_rows(cphi, &ctx.luts);
+            // The legacy loop recomputed Σ residual inside every lsq_gb
+            // (same ascending-i order → the same value); compute it once.
+            let mut t0 = 0.0f64;
+            for i in 0..EDITOR_POINTS {
+                t0 += residual[i];
+            }
             let by_ty: Vec<Vec<(f64, u8, u16, u16)>> =
                 par_collect(30usize, workers, |tyi| {
                     let ty = tyi as u8;
@@ -1169,34 +1695,43 @@ fn fit_one(
                     let has_lut = ty != NOISE && ty != WAVE_PKT;
                     for q in 1..255u16 {
                         let h = dq8_harmonic(q as u8);
-                        if ty == NOISE {
-                            // phase does not enter the noise seed — single evaluation
-                            let sse = with_fit_row(|row| {
-                                ctx.shape_row(ty, h, 0.0, row);
-                                lsq_gb(&residual, row).2
-                            });
-                            ps.push(((sse / EDITOR_POINTS as f64).sqrt(), ty, q, 0));
-                            continue;
-                        }
-                        let (best_sse, best_m) = with_fit_row(|row| {
-                            let mut best_sse = f64::INFINITY;
-                            let mut best_m = 0u16;
-                            for ci in 0..cphi {
-                                let m = (ci * 256) / cphi;
+                        let mut best_sse = f64::INFINITY;
+                        let mut best_m = 0u16;
+                        let ncis = if ty == NOISE { 1 } else { cphi };
+                        for ci in 0..ncis {
+                            let m = (ci * 256) / cphi;
+                            let sse = if let Some(rr) = rr {
+                                let row = rr.row(ty, q, ci);
+                                let (s0, s1) = rr.stats(ty, q, ci);
+                                let mut t1 = 0.0f64;
+                                for i in 0..EDITOR_POINTS {
+                                    t1 += residual[i] * row[i];
+                                }
+                                let (g, b) =
+                                    lsq_solve(s0, s1, t0, t1, EDITOR_POINTS as f64);
+                                lsq_sse(&residual, row, g, b)
+                            } else if ty == NOISE {
+                                // phase does not enter the noise seed — single evaluation
+                                with_fit_row(|row| {
+                                    ctx.shape_row(ty, h, 0.0, row);
+                                    lsq_gb(&residual, row).2
+                                })
+                            } else {
                                 let phi = dq8_phase(m as u8);
-                                if has_lut {
-                                    ctx.lut_row_fast(ty, h, phi, row);
-                                } else {
-                                    ctx.shape_row(ty, h, phi, row);
-                                }
-                                let (_, _, sse) = lsq_gb(&residual, row);
-                                if sse < best_sse {
-                                    best_sse = sse;
-                                    best_m = m as u16;
-                                }
+                                with_fit_row(|row| {
+                                    if has_lut {
+                                        ctx.lut_row_fast(ty, h, phi, row);
+                                    } else {
+                                        ctx.shape_row(ty, h, phi, row);
+                                    }
+                                    lsq_gb(&residual, row).2
+                                })
+                            };
+                            if sse < best_sse {
+                                best_sse = sse;
+                                best_m = m as u16;
                             }
-                            (best_sse, best_m)
-                        });
+                        }
                         ps.push(((best_sse / EDITOR_POINTS as f64).sqrt(), ty, q, best_m));
                     }
                     ps
@@ -1213,6 +1748,13 @@ fn fit_one(
             // EXACT shape rows: the LUT variant measured ~3% rms cost on the
             // corpus calibration frame (search-only precision is not free), and
             // the rescan is only ~1.3 s (top_pairs×256 exact evals).
+            // NOTE (§21): an on-demand (ty,q)→256-φ row cache was tried and
+            // REVERTED — the top-40 pairs are ~83% unique per slot/combo (the
+            // 4 symmetry combos' residuals rank different pairs), so the build
+            // cost ≈ the legacy render cost (17% hit rate, 0% measured server
+            // wall-time gain, 160 MB). The rank rows (§20) reuse 8× per slot
+            // because rank re-scans the FULL grid; rescan only re-scans its
+            // own top pairs, which do not repeat.
             timing.begin();
             // The top pairs are independent: fan them over the pool (fixed
             // slots keep the pair order, hence the sort/selection order).
@@ -1417,6 +1959,23 @@ fn fit_one(
 /// the main chain share the scope; `cfg` and the pool state are owned by the
 /// closure). The same shape inlined into `fit_one`'s body does not
 /// type-check against the shadowed outer `cfg`.
+/// TEMP diagnostic (WTEFIT_STAGE_RMS=1): render `cfg` and print its rms vs
+/// `target` for a named stage — locates where a collapsing combo degrades.
+fn stage_rms_probe(stage: &str, cfg: &RenderCfg, target: &[f64; EDITOR_POINTS]) {
+    if std::env::var("WTEFIT_STAGE_RMS").ok().as_deref() != Some("1") {
+        return;
+    }
+    let r = with_fit_row(|row| {
+        render(cfg, EDITOR_POINTS, 0, row);
+        rms_err(target, row)
+    });
+    eprintln!("[stage-rms] {stage} rms={r:.5} tid={}", thread_id());
+}
+
+fn thread_id() -> String {
+    format!("{:?}", std::thread::current().id())
+}
+
 fn fit_tail(
     ctx: &FitCtx,
     cfg: RenderCfg,
@@ -1499,21 +2058,26 @@ fn fit_tail(
             timing.begin();
             cfg = try_combine(&ctx, &cfg, target, k_sources, budget);
             timing.end("combine");
+            stage_rms_probe("combine", &cfg, target);
         }
 
         // ---- Step 4: warps -------------------------------------------------------
         timing.begin();
         cfg = add_warps(&ctx, &cfg, target, budget);
         timing.end("warps");
+        stage_rms_probe("warps", &cfg, target);
 
         // ---- Step 5: CMA-ES polish (+ multi-restart) -----------------------------
         cfg = cmaes_polish(&ctx, &cfg, &skeleton, &skeleton_cfgs, target, budget, seed, timing);
+        stage_rms_probe("cmaes", &cfg, target);
 
         // ---- Step 5b: B1 DFT rival (spectral-comb frames) -------------------------
         cfg = dft_rival(&cfg, target, k_sources, budget, seed, timing);
+        stage_rms_probe("dft_rival", &cfg, target);
 
         // ---- Step 5c: C1 cosine-part rival (cosine-comb frames, REPORT §13) -------
         cfg = cos_rival(&ctx, &cfg, target, budget, seed, timing);
+        stage_rms_probe("cos_rival", &cfg, target);
 
         // ---- Step 6: prune redundant sources, then degenerate warps --------------
         // Sources first (their per-source stacks die with them), warps second,
@@ -1583,6 +2147,7 @@ fn fit_tail(
             .map(|(_, _, c)| c.clone())
             .unwrap();
     }
+    stage_rms_probe("final", &cfg, target);
     cfg
 }
 

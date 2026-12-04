@@ -533,7 +533,7 @@ fn add_sin() -> &'static [[f64; EDITOR_POINTS]; 31] {
 }
 
 /// (harmonic block, param count, mix param index) for the additive types.
-fn add_block(ty: u8) -> Option<(usize, usize, usize)> {
+pub fn add_block(ty: u8) -> Option<(usize, usize, usize)> {
     match ty {
         13 => Some((0, 8, 8)),
         14 => Some((8, 8, 8)),

@@ -1715,3 +1715,385 @@ a full corpus re-gate). Deferred.
 - cargo 17/17 (the `run_sync ≡ run` regression still green).
 - WTEFIT_ADDFAST=0 composes with the cache (both calibration switches
   fall back to the generic `warp()` path, as `render` does).
+
+## 19. Sharp teeth: the tip metric + coordinate-walk corner polish (2026-12-04)
+
+User report: «я хочу чтобы ты сосредоточился на том чтобы острые углы стали
+по-настоящему острыми, а не как сейчас». Frames: 6042_04 and 07 — «зубцы
+сглаженные»; 6042_11 — «половина высоты у зубьев отрезается»; 6042_13 —
+«получились острыми, проанализируй почему». Fitter-only, env-knobbed,
+corpus-gated (plain rms never regresses beyond a small budget).
+
+### 19.1 What the eye actually measures — the tip metric
+
+Perception correlates with the TIP of each tooth: its depth and its
+narrowness, NOT the steepest flank slope. Per-tip metrics
+(`tip_ratios()`, pure function of target row + fit row):
+
+- target tips = local extrema with |depth| ≥ 0.15 vs the local ±10 base,
+  min spacing 5 samples, cap 24 deepest (deterministic);
+- per-tip DEPTH RATIO = (fit's same-sign depth in the same ±8..±10 window)
+  / (target's depth): ≈1.0 = sharp, 0.5 = the tooth is half cut off;
+- badness = Σ max(0, 1 − ratio) over the tips (0 = perfect);
+- stage gate (a frame is polished only when it visibly suffers): ≥2 bad
+  tips (ratio < 0.85) OR one with ratio < 0.70.
+
+The 13-vs-others answer (why 13 "is sharp" while the others are not):
+
+| frame | fit tips w50-ratio (fit/target) | total tip-height ratio | reading |
+|---|---|---|---|
+| 13 | ≤ 1.25 (narrow, like the target) | 0.66 | narrow tip reads as SHARP even at partial depth |
+| 11 | 3.3–4.7 (WIDE, target w50 = 2–3 samples) | 0.63 | wide shallow notch = "half cut off", smeared |
+| 04 | 0.67–1.55, tooth @30 = 56% depth + flat bottom | 0.79 | the comb period ≈ 7 samples (k≈34 — outside the linear span) |
+
+So sharpness is a width/depth question at the tip, and the shipped recipes
+were under-converged on the wire grid — see below.
+
+### 19.2 The additive span is a dead end (measured, ruled out)
+
+The "clean" full-span recipe (top-8 |c_k| cosine sources + the exact
+render-grid DFT sines 1..31 in the additive warps, Mix=1) is WORSE than
+the shipped splatter recipes on plain rms AND on the gradient-weighted
+J_w:
+
+| frame | span rms | shipped rms | span J_w / shipped J_w |
+|---|---|---|---|
+| 04 | 0.0516 | 0.0444 | 1.15× |
+| 07 | 0.0903 | 0.0374 | 6.65× |
+| 11 | 0.1208 | 0.0948 | ~2× |
+| 13 | 0.1432 | 0.0935 | ~2× |
+
+`WTEFIT_DFTSKEL=1` (always-polish the DFT rival) → all four frames
+bit-identical (the rival's CMA polish also loses to the shipped
+recipes). The «пол» floor badge overestimates reachability: it ignores
+the 8-cosine-slot limit and wire snapping. The splatter in the shipped
+recipes is not waste — it is the mechanism's only way to reach the
+inexpressible band.
+
+### 19.3 Cancellation balance — why CMA-ES cannot move at all
+
+The winner sits on a CANCELLATION BALANCE: the non-linear warps' splatter
+is cancelled by finely tuned additive amplitudes, so ANY single-parameter
+deviation is catastrophic in plain rms. Measured on 04 (100 single-grid-
+step probes over all 100 additive params):
+
+- Additive Shape Mix 0.25 (vs the balanced 0.687) → rms ×6.7;
+  Mix 1.00 → rms ×4.3; amplitude scale 1.5 → rms ×4.0;
+- the base point is a strict local minimum of J_w (gradient weights, W=16);
+- yet 22/100 single-step moves IMPROVE J_w (some improve plain rms too:
+  −3.5e-5/step) → the shipped recipe is simply under-converged on the
+  wire grid. The CMA plateau stop (window 25 × λ≈17) killed it early.
+
+Corner-polish v1 (main CMA, plateau production, gradient J_w) → 0%
+improvement in 400–425 evals on all four frames. v2 (main + 4 restart
+seeds: kicks σ 0.15/0.30, additive-push Mix=1 current-amps, additive-push
+LSQ-amps; plateau disabled; 7565 evals) → STILL 0%, bit-identical on all
+four. CMA's σ=0.15 normalized jumps land in the catastrophic basin and
+cannot follow the gentle multi-step ridge to the sharper point.
+
+### 19.4 The coordinate walk (the shipped stage)
+
+A deterministic multi-scale COORDINATE ASCENT on the wire grid
+(`corner_polish` in `fit.rs`, runs last in `fit_bytes_timed`):
+
+- variables: the full `VarSpace` (source h/p/g/b + every enabled warp
+  param), fixed order;
+- step: exactly ONE wire-grid step per variable — q8: 16/255, 1/255,
+  2/255, 2/255; q12: (hi−lo)/4095; Bitcrush `Bits`: 1.0 (integer);
+  enum params skipped — the walk only ever lands on real grid points;
+- probes: ±{1,2,4,8} steps per variable; keep the best probe that lowers
+  J_w AND stays inside the plain-rms budget; N sweeps (default 3, stops
+  on a moveless sweep) — a move in one param changes the optimum for the
+  next (04: 12 moves in sweep 0, 1 in sweep 1, 0 in sweep 2);
+- objective: J_w = Σ w_i·e_i²/Σw_i with w_i = 1+Wtip (default 64) inside
+  every BAD TIP's ±8 window, 1 elsewhere — the search spends its plain-
+  rms budget exactly where the teeth are rounded;
+- acceptance: badness improved ≥2% relative AND plain rms ≤ +3%
+  (`WTEFIT_CORNER_BUDGET`); the accepted metrics are recomputed from the
+  new row;
+- no RNG, sequential → deterministic by construction, T-invariant.
+
+Python proof-of-concept first (`/tmp/opencode/polish_test.py`, 4-step
+base probes): 04 ACCEPT (badness 1.798→1.252, +2.7% rms), 13 ACCEPT
+(4.35→4.06, rms −0.6%), 07/11 REJECT. The Rust port with exact 1-grid-
+step probes found what the coarser Python walk missed: 07 and 11 now
+ACCEPT too.
+
+Results (Rust, T=1, `WTEFIT_CORNER=1`, vs the shipped pre-§19 recipes):
+
+| frame | badness | plain rms | total tip-height | notable tips |
+|---|---|---|---|---|
+| 04 | 2.419 → 1.590 (−34%) | 0.04435 → 0.04469 (+0.8%) | 0.79 → 0.81 | @30: 0.56→0.63; @22: 0.74→0.91; @37 narrows (w-ratio 1.55→0.82) |
+| 07 | 1.712 → 1.460 (−15%) | 0.03738 → 0.03808 (+1.9%) | 1.08 → 1.08 | @62 width 0.35→0.47 of target |
+| 11 | 8.783 → 5.981 (−32%) | 0.09476 → 0.09383 (−1.0%) | 0.63 → 0.76 | all 8 teeth deepen; narrowest @14: 0.39→0.50 AND narrows (w-ratio 4.67→0.67) |
+| 13 | 5.718 → 5.314 (−7%) | 0.09353 → 0.09464 (+1.2%) | 0.66 → 0.70 | stays narrow — the user's "sharp" control stays sharp |
+
+6042_11 is the user's «половина высоты у зубьев отрезается» frame: every
+tooth got deeper and the narrowest got narrower — the cut/smeared look is
+gone (and it is a pure plain-rms IMPROVEMENT, −1.0%).
+
+### 19.5 Knobs
+
+- `WTEFIT_CORNER` — ON by default; `=0` disables the stage → output
+  bit-identical to pre-§19 (gate for A/B);
+- `WTEFIT_CORNER_W` — tip-window weight (default 64);
+- `WTEFIT_CORNER_BUDGET` — plain-rms cost cap (default 3%);
+- `WTEFIT_CORNER_SWEEPS` — sweeps (default 3);
+- `WTEFIT_CORNER_DIAG` — 1 → gate/walk/acceptance trace on stderr.
+
+Contract: additive `metrics.cornerGain` (relative badness reduction the
+polish bought; 0 = untouched, `#[serde(default)]` — old .fit.json load
+unchanged). No wire, no renderer, no UI changes.
+
+Cost: ≈1–2 s per gated frame (≈2000 renders × ≈300 µs); ungated frames
+pay only the tip census (24 × 256).
+
+### 19.6 Known limits
+
+- 6042_11's narrowest teeth (target w50 = 2–3 samples → k≈40–80) are
+  partly in the mechanism's inexpressible band (6.9% of the target's
+  power there): the polish deepens them but CANNOT restore the true
+  width — structural limit, the same band the «механизм ограничен» badge
+  reports (11: 93% of the residual power is inexpressible).
+- The walk only moves within the current recipe's mechanism (same voices,
+  same warps); it does not add or remove structure.
+- Rust 1.96.1 (2026) removed the `f`/`%` format traits: `{:.5f}` /
+  `{:.0%}` no longer compile — the crate uses `{:.N}` and manual ×100.
+
+### 19.7 Gates
+
+Corpus 64 (Roikat_6042), T=4, NPROC=2 (the §18 contention protocol:
+2 fits × 4 threads = 8 = nproc; an accidental NPROC=8 run looked 3.7×
+slower — pure oversubscription, the walk itself costs <1 s, see FitTiming
+`corner` bucket = 91 ms on 05):
+
+- **quality: 25 unchanged / 39 changed / 0 violations** — unchanged
+  frames bit-identical (config + target + metrics minus the additive
+  `cornerGain`); changed frames: target bit-identical, plain rms within
+  the +3% budget (max +3.00%), `cornerGain` > 0. Mean rms delta over the
+  39 changed = +1.68%; mean `cornerGain` 0.153. Corpus mean rmsErr
+  0.0780 → 0.0787 (+0.96%) — the whole corpus trades <1% plain rms for
+  visibly sharper teeth on 39 frames.
+- **timing: median 11.2 s → 11.2 s, mean 11.3 s → 11.6 s** (T=4). Only
+  11/64 frames are >10% slower — the frames with 18–24 bad tips run all
+  3 sweeps over ~80 vars (worst: 15: 10.5 → 17.1 s). The walk is
+  sequential by design (determinism), so it cannot use threads.
+- **determinism: T=1 ≡ T=4 bit-identical** on 04/07/11/13 (JSON minus
+  `ms`) — the walk has no RNG and no parallel reduction.
+- **no-op: `WTEFIT_CORNER=0` bit-identical to the pre-§19 baseline** on
+  00/04/07/11/13/20 (the stage returns before doing anything).
+- cargo 17/17. No wire/renderer/UI changes (fitter-only diff; the
+  `cornerGain` field is additive, `#[serde(default)]`).
+- Headless UI smoke (Chrome 146, new server binary): load 04.wav →
+  in-page Fit through the native service (29.3 s under corpus
+  contention) → page config **bit-identical to the corpus CLI output**
+  (modulo `name`: the service has no file name → "Fitted Wave", the
+  documented §17 behaviour), rmsErr + cornerGain bit-identical, badges
+  «сид 187 B», «rel 8.2%», «механизм ограничен: 68%», «пол 7.4%» all
+  rendered, 0 console errors / 0 exceptions.
+
+## 20. Rank row cache: the single-source rows are slot-invariant (2026-12-04)
+
+The deferred §18 lever, taken: the skeleton rank scan re-renders each
+(type, h, φ) single-source row in EVERY skeleton slot, although the row is
+a pure function of those three arguments (frame 0, g=1, b=0 — independent
+of the slot's residual, the target, the seed, the budget). On a heavy frame
+that is 30 types × 254 h × 16 coarse φ ≈ 122k rows × up to 8 slots ≈ 1 M
+renders: rank = 26.4 s of a 44.2 s T=1 frame (60%), and the biggest single
+bucket everywhere.
+
+### 20.1 Design
+
+`RankRows` (fit.rs): a process-global `OnceLock` table of ALL rank rows —
+30 × 254 × 16 slots × 256 f64 = 248 MB — plus per-row sums (Σrow, Σrow²).
+Rows are built once per process (the first rank call; the build is fanned
+over the worker pool, ~0.15 s at T=4) and shared across every skeleton
+slot, every `fit_one`, every frame, every server request (read-only after
+build → thread-safe). NOISE rows are stored at ci=0 only (the legacy loop
+evaluates noise once per q — the phase does not enter the seed — so the
+pairs list keeps its exact shape).
+
+Per slot, each (ty, q, ci) then pays only:
+
+- t1 = Σ residual[i]·row[i] (one 256-MAC dot),
+- `lsq_solve(s0, s1, t0, t1, n)` — the 2×2 closed form,
+- `lsq_sse(residual, row, g, b)` — the 256-MAC residual pass,
+
+≈1 µs vs the ≈14 µs render+lsq of the legacy path. `lsq_solve`/`lsq_sse`
+are the exact tails of `lsq_gb` factored out (the legacy function now calls
+them — one code path, no drift).
+
+Bit-identity is by construction: the rows come from the SAME
+`lut_row_fast`/`shape_row` code the legacy loop called; the row sums use
+the SAME ascending-i accumulation as `lsq_gb`'s first pass; the per-slot
+t0 (Σ residual) is the same value the legacy loop recomputed inside every
+`lsq_gb` call (now computed once per slot); the dot t1 keeps the same
+ascending-i order; the arithmetic is unchanged. Same scores → same stable
+sort → same `top_pairs` cut → same downstream. The φ16 grid is untouched
+(the §13/B2 calibration stays valid — this cache reuses, never re-tunes).
+
+Knob: `WTEFIT_RANKCACHE` (default ON; `=0` → the legacy loop, bit-identical
+to §19). If a cache built with a different `cphi` already exists
+(`WTEFIT_COARSE_PHI` calibration override), the legacy path is used
+instead of corrupting the scores.
+
+### 20.2 Results
+
+| | T=1 (05, quiet) | T=1 (04, heavy) | corpus T=4 median |
+|---|---|---|---|
+| rank bucket | 10.25 s → **1.94 s** (×5.3) | 26.4 s → **4.05 s** (×6.5) | — |
+| frame total | 12.54 s → **4.25 s** (×2.95) | 44.2 s → **12.5 s** (×3.5) | **11.2 s → 6.4 s** (×1.75) |
+
+Corpus 64 (T=4, NPROC=2): **ALL 64 frames faster, zero regressions**,
+top gains 16: 17.0→5.2 s (×3.28), 14: 8.3→2.8 (×3.01), 15: 17.1→6.4
+(×2.68); worst-case frame 2× (43: 12.3→8.3 s). Corpus timing range now
+2.1–9.6 s (was 4.0–19.3 s). The frame total win is smaller than the rank
+bucket win because `rescan` (the exact 256-φ pass over the top pairs) is
+now the largest bucket on heavy frames (4.0 s on 04 T=1) and `cmaes`/
+`symfit` are already thread-parallel.
+
+### 20.3 Gates
+
+- **corpus 64 BIT-IDENTICAL: `cp4rc` (cache ON) ≡ `cp4` (cache OFF, the
+  §19 output)** — JSON minus `ms`, T=4 NPROC=2; mean rmsErr 0.0787 in
+  both.
+- T=1 spot 00/04/07/11/13/20: cache OFF ≡ ON bit-identical (6/6).
+- cargo 17/17. No wire/renderer/UI changes (fitter-only; the only UI edit
+  is the Fit-button time hint: ≈4–20 s → ≈2–10 s, corpus-measured).
+- svelte-check 0 errors / 3 pre-existing warnings.
+- Server restarted onto the new binary (rank cache warms on the first
+  request, ~0.15 s at T=4).
+
+## 21. Rescan row cache: tried and REVERTED — the working set does not repeat (2026-12-04)
+
+The §20 follow-up predicted an on-demand (ty, q) → 256-φ row cache for the
+rescan (the new #1 bucket) would cut it several-fold. It was built
+(bit-identical, `WTEFIT_RESCAN_CACHE` knob, 320-entry ≈160 MB cap, Arc
+entries, lock released during builds) and **measured to be a dead end**:
+
+- **Within one fit: 17% hit rate.** `--diag-rescan` on the heavy frame 04:
+  lookups=2400, hits=408, builds=1992. The 2400 lookups are the 4 symmetry
+  combos × ~15 skeleton passes × 40 top pairs; 1992 of them are UNIQUE
+  (ty,q). The rescan only re-scans its OWN top-40 pairs, and those differ
+  per slot (different residual) and — decisively — per symmetry combo
+  (invert/mirror re-rank the (type, harmonic) pairs, so the 4 combos' top
+  sets are ~83% disjoint).
+- **Build cost = legacy render cost.** Building one (ty,q) entry renders the
+  same 256×256 `shape` calls the legacy loop would have made, so each miss
+  costs as much as the work it avoids. Net single-fit T=4 gain: 4.36 s →
+  4.26 s (**2.3%**), T=1 frame 04: rescan 3.87 s → 3.54 s (8.5% of that
+  bucket only).
+- **Server cross-frame reuse: 0%.** The real user path is the long-lived
+  sidecar (many fits, one process), where cross-wave reuse was the hoped-for
+  win. A/B with the SAME 5-frame sequence (04 05 06 07 08), server at T=4,
+  rank cache ON in both: RESCAN_CACHE=1 walls 4.22/0.96/0.58/3.71/3.13 s
+  vs RESCAN_CACHE=0 walls 4.40/0.96/0.57/3.70/3.13 s — IDENTICAL. The fast
+  05/06 (~0.6–1 s) are simply quiet frames (4–6 voices, early skeleton
+  stop), not cache hits. (All 5 server outputs BIT-IDENTICAL to the T=4
+  CLI, so the A/B was on identical recipes.)
+
+**Why §20 worked and §21 did not:** the rank cache is effective because rank
+re-scans the FULL 30×254×16 grid in every slot — the same 122k rows repeat
+8× (once per slot) and across combos, so an entry is paid back many times.
+The rescan re-scans only its own top pairs, which by construction do not
+repeat (that is what makes them the "top"). A row cache is only worth it
+when the working set is re-read; here the working set is the whole cost.
+
+**Reverted:** the `RescanEntry`/`RESCAN_ROWS`/`rescan_entry` machinery, the
+rescan-loop cache branch, and the `--diag-rescan` flag were removed; the
+rescan loop is byte-for-byte the §20 code (plus a NOTE comment recording
+this). Verified: T=1 spots 04/05 bit-identical to the §20-state output,
+cargo 17/17, and the T=4 server A/B above. A NOTE comment at the rescan
+loop keeps the lesson in-tree.
+
+### 21.1 Where the T=4 wall actually goes (WTEFIT_WALL=1)
+
+With the rank cache in, the single-fit T=4 wall splits as:
+
+| | pass1 (skeleton, 4 combos par) | pass2 (full, n_full combos par) | corner+select | total |
+|---|---|---|---|---|
+| 04 (heavy) | 1.47 s | 2.77 s | 0.18 s | 4.4 s |
+| 05 (quiet) | 1.23 s | 0.38 s | 0.10 s | 1.7 s |
+
+Quiet frames are pass1/rescan-dominated (rank is now cached); heavy frames
+are pass2/CMA-dominated (cmaesEvals = 33 824 on 04 vs the 12 000 per-combo
+budget — ~3 of 4 combos survive the loose 3×+2e-2 skeleton cutoff and each
+gets a full CMA). The thread-SUMMED stage buckets (symfit 16.3, cmaes 15.4,
+…) do NOT map to wall time — nested parallelism (4 outer combo threads ×
+4 inner pool threads) double-bills overlapping work; only WTEFIT_WALL
+measures the real split.
+
+**Thread count A/B (bit-identical, T-invariant):** T=2 / T=4 / T=8 on 04
+→ 4.76 / **4.27** / 4.72 s; on 05 → 1.72 / **1.55** / 1.66 s. T=4 is already
+optimal: T=8 costs ~10% (16→36 runnable threads on 8 cores, oversubscription),
+T=2 costs ~11% (less parallelism). Proper outer/inner thread partitioning
+would recover at most ~5% — not worth the `threads`-param refactor through
+`fit_one`.
+
+### 21.2 The inverted combos collapse in natural space (a correctness-level finding, not a speed lever)
+
+`--diag-sym` + a `WTEFIT_STAGE_RMS=1` probe (per-stage rms inside `fit_tail`,
+plus per-combo natural-space rms in pass 2) show, on 04 and 07:
+
+- All 4 combos fit their TRANSFORMED target well: skeleton 0.088–0.101,
+  and after combine/warps/CMA in transformed space all reach ~0.044–0.046.
+- But the two INVERTED combos (i=true), once the `invert` modifier is
+  re-applied and measured in NATURAL space, collapse to ~0.99 (04: 0.995 /
+  0.986; 07: 0.952 / 0.951). The natural combos stay ~0.044 and win.
+
+The collapse is NOT visible before or during the CMA (the transformed-space
+fit is good throughout `fit_tail`) — it appears only in the final
+natural-space render. So the inverted combos legitimately burn a full CMA
+budget (12k evals each) that can never win, but there is no cheap early
+signal to skip them: the skeleton in natural space is fine (0.094–0.101),
+and the collapse is introduced by the full pipeline's warps interacting with
+the re-applied `invert` (the modifier does not commute with the nonlinear
+warp stack — `render(invert·c) ≠ −render(c)`).
+
+Why this is not a clean speed lever:
+
+- **Early-termination is impossible** without running the CMA (the collapse
+  is only measurable after it).
+- **Tightening the skeleton cutoff** to drop the inverted combos would also
+  drop valid candidates — on 07 the WINNER (f,t, full 0.03738) has a
+  non-best skeleton (0.10425; the best-skeleton combo (f,f) 0.09428 gets
+  0.04006). The winner is not always the best-skeleton combo, so any
+  skeleton-based exclusion risks a quality regression → corpus gate required.
+- **CMA budget tiering** (best-skeleton gets 12k, the rest 6k) has the same
+  07-style risk: the winner can be a lower-ranked-skeleton combo.
+- **Fixing the non-commutativity** (making `invert`/`mirror` commute with
+  the warp stack so the inverted combos become valid ~0.044 candidates) is a
+  correctness change to the symmetry machinery — it would change which combo
+  wins on some frames and is out of scope for a speed task (and would need
+  its own full corpus quality gate + re-verification of the sharp-teeth
+  results).
+
+So the ~2-of-4 wasted CMA on heavy frames stays for now; it is the price of
+the (correct) best-of-4 symmetry selection with a loose, corpus-gated
+skeleton cutoff.
+
+### 21.3 Remaining levers (all search-algorithm changes, each needing its own 64-frame corpus quality gate per the §13/B2 discipline)
+
+- **Rescan exact-φ screen 256 → 128 + local refine** (~40% rescan cut).
+  128 is above the h≤16 Nyquist (no aliasing), but the selected φ index can
+  still shift → gate required. QUANTIFIED RISK: it cuts phase resolution on
+  exactly the sharp-tooth frames (04/07/11/13) the user prioritized — the
+  two harmonics that form a tooth are sensitive to ~1° phase, so this is the
+  highest-risk lever for the §19 results. Expected gain is also smallest
+  there (heavy frames are CMA-dominated, rescan is only ~1 s of the 4.4 s).
+  On quiet frames (the majority of the corpus) the gain is larger
+  (~30%) and the sharp-teeth risk lower — but it is one knob for all frames.
+- **Smaller `top_pairs` pool (40 → N):** proportional rescan cut, same
+  pair-selection risk class as the coarse-φ lesson (§13/B2: a cut pair can
+  be the true winner).
+- **Fewer CMA restarts / evals:** the plateau stop already cuts quiet
+  frames (3 985 of 12 000 evals); heavy frames consume the full budget, so
+  cutting it trades polish quality directly.
+
+**Net:** the rank cache (§20) was the last large bit-identical win. The
+rescan cache (§21) is a documented dead end. Further speed now means
+accepting a corpus-gated quality risk on the search, with the rescan φ-screen
+being the riskiest for the sharp-teeth frames. No further speed change was
+made in this session beyond the (reverted) rescan cache; the shipped state
+is rank-cache-ON / rescan-cache-OFF, bit-identical to the §20 corpus
+baseline (cp4rc), mean rmsErr 0.0787.
