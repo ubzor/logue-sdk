@@ -42,7 +42,6 @@ inline void Osc::init(float *)
       v.w0 = 0.f;
       for (uint8_t ui = 0; ui < kUnisonMax; ui++)
         v.ph[ui] = 0.f; // unison phasors: start at 0 (idle voice is silent)
-      v.unison_count = 0U; // idle (set from params_ on noteOn)
       v.breath_dev = 1.f;
       v.breath_target = 1.f;
       v.note = 0;
@@ -144,7 +143,6 @@ inline void Osc::reset()
       Voice &v = voice_[vi];
       for (uint8_t ui = 0; ui < kUnisonMax; ui++)
         v.ph[ui] = 0.f; // unison phasors: zero on stop
-      v.unison_count = 0U;
       v.breath_dev = 1.f;
       v.breath_target = 1.f;
       v.active = false;
@@ -194,14 +192,11 @@ inline void Osc::reset()
     v.gen = ++gen_counter_; // monotonically increasing (steal ordering)
     v.w0 = w0;
     // (glide removed: no glide_to / glide_from / glide_dist / glide_active)
-    // ---- UNISON: cache this voice's oscillator count + RANDOM PHASES ---------
+    // ---- UNISON: RANDOM PER-OSC PHASES ---------------------------------------
     // The voice is a UNISON of N identical oscillators (N = params_.unison_count,
-    // 1..kUnisonMax, UNISON knob). Cache N on the voice so the audio path can
-    // iterate 0..N-1 without re-reading params_ every sample. (The old fixed
+    // 1..kUnisonMax, UNISON knob) — N is read LIVE by the audio path (K-rate,
+    // osc_mix.h), so only the START PHASES are per-voice state. (The old fixed
     // A/B dual-phasor + its cross-FM / ring-mod state is gone.)
-    v.unison_count = params_.unison_count;
-    if (v.unison_count < 1U) v.unison_count = 1U;
-    if (v.unison_count > kUnisonMax) v.unison_count = kUnisonMax;
     // (1) RANDOM PER-OSC PHASES: every oscillator of the unison starts at its
     //     OWN random phase (osc_white() in [0,1)). Starting all N phasors at 0
     //     would make them PHASE-LOCKED and in-phase (a single comb-tooth at

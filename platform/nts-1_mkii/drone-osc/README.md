@@ -222,9 +222,13 @@ The A-H-R envelope (2 s / 2 s) gates each voice in the accumulation loop
 Key facts about the path:
 
 * **Unison (UNISON)** sets the number of identical oscillators per voice
-  (N = 1..6). **Detune (DET)** spreads them symmetrically around the note:
-  osc i sits at (i - (N-1)/2) * DET cents (per-osc factors unison_det_f_[i],
-  cached at K-rate). N = 1 is a single clean osc (the old A/B pair is gone);
+  (N = 1..6), applied K-rate: the audio path reads it live, so a knob change
+  re-voices ALREADY-SOUNDING notes on the next block (new voices come back
+  from their noteOn-random frozen phases, surplus voices drop out of the
+  sum; the level is N-independent — the mix is the average, sum / N).
+  **Detune (DET)** spreads them symmetrically around the note: osc i sits at
+  (i - (N-1)/2) * DET cents (per-osc factors unison_det_f_[i], cached at
+  K-rate). N = 1 is a single clean osc (the old A/B pair is gone);
   N > 1 widens the cluster into a chorus-like beat. The random-walk detune
   (RATE-gated) shifts the WHOLE cluster uniformly.
 * **Ring-mod / Cross-FM (RMOD / FM1 / FM2 / FMAB / FMBB) are NO-OPS now**: the

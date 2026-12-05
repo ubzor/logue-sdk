@@ -668,7 +668,9 @@ public:
     float   w0 = 0.f;              // current base phase increment (fixed per note)
     float   ph[kUnisonMax] = {};   // unison phasors, osc 0..N-1 (phase 0..1)
     float   jit[kUnisonMax] = {};  // per-osc phase jitter offsets (JIT knob)
-    uint8_t  unison_count = 0U;    // cached N (0 = idle); set from params_ on noteOn
+    // (N = params_.unison_count is K-rate and read live by the audio path —
+    //  there is no per-voice count cache any more; only the start phases are
+    //  per-voice state, randomized below in voiceStart.)
     float   breath_dev = 0.f;    // per-voice breath deviation [-1, +1] (tracks breath_target)
     float   breath_target = 0.f; // per-voice breath target (redrawn on rw_[3] tick)
     AhEnvelope eg;            // per-voice A-H-R envelope

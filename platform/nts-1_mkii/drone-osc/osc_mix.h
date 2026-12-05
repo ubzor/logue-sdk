@@ -441,9 +441,13 @@ inline void Osc::process(const float *__restrict in, float *__restrict out, uint
 
         // Current base phase increment (always v.w0, the fixed per-note rate).
         const float vw0 = v.w0;
-        // This voice's unison count (cached on noteOn; 0 = idle, treated as 1
-        // so a stale/edge voice still produces one osc instead of none).
-        uint8_t N = v.unison_count;
+        // This voice's unison count, read LIVE from the K-rate snapshot p:
+        // an UNISON knob change re-voices ALREADY-SOUNDING notes on the next
+        // block (no per-voice cache any more). The mix divides by N (mean), so
+        // the level is N-independent: new voices come back from their frozen
+        // noteOn-random phases, surplus voices simply drop out of the sum.
+        // The clamps guard the raw param (0..255) against stale/edge values.
+        uint8_t N = p.unison_count;
         if (N < 1U) N = 1U;
         if (N > kUnisonMax) N = kUnisonMax;
         // Per-osc detune for this voice: the static unison spread

@@ -464,9 +464,11 @@ inline void Osc::apply_edit_param(uint8_t idx, int32_t value)
     // 2). Changing N re-computes the per-osc detune factors (update_det_factors)
     // because the spread (i - (N-1)/2) * DETU depends on N. N = 1 = a single
     // osc (the old A/B pair is gone); N > 1 = a widening, chorus-like spread.
-    // The per-voice unison_count cache is updated on noteOn (voiceStart), so
-    // changing N here only takes full effect on the NEXT noteOn; the detune
-    // factors (shared, K-rate) update immediately for the in-flight voices.
+    // N is K-rate: the audio path reads params_.unison_count live (osc_mix.h),
+    // so changing it RE-VOICES ALREADY-SOUNDING notes on the next block — new
+    // voices come back from their noteOn-random frozen phases, surplus voices
+    // drop out of the (mean) sum; the level is N-independent (mix = sum / N).
+    // The detune factors (shared, K-rate) update in the same apply pass.
     case UNISON:
     {
       int32_t n = (int32_t)(param_10bit_to_f32(value) * (float)(kUnisonMax - 1U) + 0.5f) + 1;
